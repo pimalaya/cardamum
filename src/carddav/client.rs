@@ -225,8 +225,33 @@ fn probe_carddav_context_root(host: &mut CarddavHost, server: &Url) {
     if let Ok(output) = host.pump(probe)
         && let Some(root) = output.redirect_url.and_then(https_only)
     {
+        if let Some(warning) = origin_moved(server, &root) {
+            warn!("{warning}");
+        }
+
         host.context.base_url = root;
     }
+}
+
+/// The warning a probe moving the DAV root off the configured origin
+/// gives, none when `root` stays on the origin of `server`.
+///
+/// The credential follows the base URL, so a move to another origin is
+/// told by origin alone (scheme, host and port, never a path or a
+/// userinfo).
+fn origin_moved(server: &Url, root: &Url) -> Option<String> {
+    let from = server.origin();
+    let to = root.origin();
+
+    if from == to {
+        return None;
+    }
+
+    let from = from.ascii_serialization();
+    let to = to.ascii_serialization();
+    Some(format!(
+        "the .well-known/carddav probe moved the DAV root from {from} to {to}, which now receives the credential"
+    ))
 }
 
 /// `target` when its scheme is `https`, none otherwise.
@@ -480,7 +505,8 @@ mod tests {
     use url::Url;
 
     use super::{
-        CarddavHost, https_only, parse_carddav_server, probe_carddav_context_root, propfind_home,
+        CarddavHost, https_only, origin_moved, parse_carddav_server, probe_carddav_context_root,
+        propfind_home,
     };
     use crate::http_script::{self, Script};
 
@@ -601,6 +627,40 @@ mod tests {
                 ),
                 "{endpoints:?}"
             );
+        }
+    }
+
+    #[test]
+    fn a_probe_moving_to_another_origin_is_told_by_origin_alone() {
+        let server = Url::parse("https://dav.example.org/").unwrap();
+        let cases = [
+            ("https://dav.example.org/dav/", None),
+            ("https://DAV.example.org:443/dav/", None),
+            (
+                "https://alice:secret@other.example/dav/?token=x",
+                Some("https://other.example"),
+            ),
+            (
+                "https://dav.example.org:8443/dav/",
+                Some("https://dav.example.org:8443"),
+            ),
+        ];
+
+        for (root, moved) in cases {
+            let root = Url::parse(root).unwrap();
+            let warning = origin_moved(&server, &root);
+
+            match moved {
+                None => assert_eq!(warning, None, "{root}"),
+                Some(to) => {
+                    let warning = warning.unwrap();
+                    assert!(warning.contains("https://dav.example.org to "), "{warning}");
+                    assert!(warning.contains(to), "{warning}");
+                    assert!(!warning.contains("secret"), "{warning}");
+                    assert!(!warning.contains("/dav/"), "{warning}");
+                    assert!(!warning.contains("token"), "{warning}");
+                }
+            }
         }
     }
 }

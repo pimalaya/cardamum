@@ -52,15 +52,15 @@ impl JmapCommand {
 mod tests {
     use anyhow::Result;
     use clap::Parser;
-    use io_jmap::{client::JmapClientStd, rfc8620::session::JmapSession};
+    use io_jmap::rfc8620::session::JmapSession;
     use pimalaya_cli::{error::partial_outcome_of, printer::CapturePrinter};
     use secrecy::SecretString;
     use serde_json::{Value, json};
 
     use crate::{
         cli::{Cli, Command},
-        jmap::client::JmapClient,
-        script::{self, Script},
+        http_script::{self, Script},
+        jmap::client::{JmapClient, JmapHost},
     };
 
     /// Runs `cardamum jmap <args>` over a JMAP server answering `status`
@@ -77,10 +77,10 @@ mod tests {
             200 => "application/json",
             _ => "application/problem+json",
         };
-        let response = script::response(status, content_type, &body.to_string());
+        let response = http_script::response(status, content_type, &body.to_string());
         let (script, _) = Script::new([response]);
         let auth = SecretString::from("Bearer token");
-        let client = JmapClient::new(JmapClientStd::from_parts(script, auth, session));
+        let client = JmapClient::new(JmapHost::from_parts(script, auth, session));
         let line = ["cardamum", "jmap"].into_iter().chain(args.iter().copied());
         let Some(Command::Jmap(cmd)) = Cli::try_parse_from(line).unwrap().cmd else {
             panic!("not a jmap command: {args:?}");

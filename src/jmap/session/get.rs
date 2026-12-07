@@ -6,7 +6,7 @@ use core::fmt;
 
 use anyhow::{Result, anyhow};
 use clap::Parser;
-use io_jmap::rfc8620::session::JmapSession;
+use io_jmap::{client::JmapClient as _, rfc8620::session::JmapSession};
 use pimalaya_cli::{fields::Fields, printer::Printer, sanitize};
 use schemars::JsonSchema;
 use serde::Serialize;
@@ -24,6 +24,7 @@ impl JmapSessionGetCommand {
         let session = client
             .session()
             .ok_or_else(|| anyhow!("JMAP session is not available"))?
+            .as_ref()
             .clone();
 
         printer.out(JmapSessionGetOutput(session))

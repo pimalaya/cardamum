@@ -6,6 +6,7 @@ use core::fmt;
 
 use anyhow::Result;
 use clap::Parser;
+use io_webdav::client::WebdavClient as _;
 use pimalaya_cli::{output::Bytes, printer::Printer};
 use schemars::JsonSchema;
 use serde::Serialize;
@@ -33,7 +34,7 @@ pub struct CarddavGetCommand {
 impl CarddavGetCommand {
     pub fn execute(self, printer: &mut impl Printer, mut client: CarddavClient) -> Result<()> {
         let body = client
-            .read_card(&self.addressbook_id, &self.card_id)
+            .card_read(&self.addressbook_id, &self.card_id)
             .map_err(card_refusal)?;
 
         let contents = CardContents::new(body.data);
@@ -78,13 +79,15 @@ impl fmt::Display for CarddavGetOutput {
 #[cfg(test)]
 mod tests {
     use clap::Parser;
-    use io_webdav::{client::WebdavClientStd, rfc4918::WebdavAuth};
     use pimalaya_cli::printer::CapturePrinter;
     use serde_json::Value;
     use url::Url;
 
     use super::CarddavGetCommand;
-    use crate::{carddav::client::CarddavClient, script::Script};
+    use crate::{
+        carddav::client::{CarddavClient, CarddavHost},
+        http_script::Script,
+    };
 
     /// The JSON `carddav get book c1.vcf` prints over a server answering
     /// the card `body`.
@@ -97,8 +100,7 @@ mod tests {
         let (script, _) = Script::new([[head.as_bytes(), body].concat()]);
         let base = Url::parse("https://dav.example.org/").unwrap();
         let home = base.join("/dav/").unwrap();
-        let inner =
-            WebdavClientStd::from_parts(script, WebdavAuth::None, base, None, None, Some(home));
+        let inner = CarddavHost::from_parts(script, base, Some(home));
 
         let cmd = CarddavGetCommand::try_parse_from(["get", "book", "c1.vcf"]).unwrap();
         let mut printer = CapturePrinter::default();

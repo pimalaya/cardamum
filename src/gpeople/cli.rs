@@ -57,23 +57,22 @@ impl GpeopleCommand {
 mod tests {
     use anyhow::Result;
     use clap::Parser;
-    use io_gpeople::v1::client::GpeopleClientStd;
     use pimalaya_cli::{error::partial_outcome_of, printer::CapturePrinter};
     use serde_json::{Value, json};
 
     use crate::{
         cli::{Cli, Command},
-        gpeople::client::GpeopleClient,
-        script::{self, Requests, Script},
+        gpeople::client::{GpeopleClient, GpeopleHost},
+        http_script::{self, Requests, Script},
     };
 
     /// Runs `cardamum gpeople <args>` over a People server answering
     /// `status` with `body`, returning its result, what it printed and the
     /// requests it sent.
     fn run(args: &[&str], status: u16, body: Value) -> (Result<()>, Option<Value>, Requests) {
-        let response = script::response(status, "application/json", &body.to_string());
+        let response = http_script::response(status, "application/json", &body.to_string());
         let (script, requests) = Script::new([response]);
-        let client = GpeopleClient::over(GpeopleClientStd::new(script, "token"));
+        let client = GpeopleClient::over(GpeopleHost::scripted_token(script, "token"));
         let line = ["cardamum", "gpeople"]
             .into_iter()
             .chain(args.iter().copied());

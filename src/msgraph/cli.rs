@@ -53,23 +53,21 @@ impl MsgraphCommand {
 mod tests {
     use anyhow::Result;
     use clap::Parser;
-    use io_msgraph::v1::client::MsgraphClientStd;
     use pimalaya_cli::{error::partial_outcome_of, printer::CapturePrinter};
     use serde_json::{Value, json};
 
     use crate::{
         cli::{Cli, Command},
-        msgraph::client::MsgraphClient,
-        script::{self, Script},
+        http_script::{self, Script},
+        msgraph::client::{MsgraphClient, MsgraphHost},
     };
 
     /// Runs `cardamum msgraph <args>` over a Graph server answering
     /// `status` with `body`, returning its result and what it printed.
     fn run(args: &[&str], status: u16, body: Value) -> (Result<()>, Option<Value>) {
-        let response = script::response(status, "application/json", &body.to_string());
+        let response = http_script::response(status, "application/json", &body.to_string());
         let (script, _) = Script::new([response]);
-        let client =
-            MsgraphClient::over(MsgraphClientStd::new(script, "token", Default::default()));
+        let client = MsgraphClient::over(MsgraphHost::scripted_me(script, "token"));
         let line = ["cardamum", "msgraph"]
             .into_iter()
             .chain(args.iter().copied());
@@ -152,10 +150,9 @@ mod tests {
 
         for line in lines {
             let answer = json!({"id": "AAMk", "displayName": "Ada", "xUnmodeled": {"kept": true}});
-            let response = script::response(200, "application/json", &answer.to_string());
+            let response = http_script::response(200, "application/json", &answer.to_string());
             let (script, requests) = Script::new([response]);
-            let client =
-                MsgraphClient::over(MsgraphClientStd::new(script, "token", Default::default()));
+            let client = MsgraphClient::over(MsgraphHost::scripted_me(script, "token"));
             let argv = ["cardamum", "msgraph"]
                 .into_iter()
                 .chain(line.iter().copied());
@@ -171,6 +168,35 @@ mod tests {
                 "{line:?}: {request}"
             );
             assert_eq!(printer.into_single().unwrap(), answer, "{line:?}");
+        }
+    }
+
+    /// A page token off the Graph origin is refused before anything is
+    /// sent, the credential never leaving for it.
+    #[test]
+    fn a_page_token_off_the_graph_origin_is_refused_unsent() {
+        let off = "https://evil.example.org/v1.0/me/contacts?$skiptoken=1";
+
+        let cases: [[&str; 4]; 3] = [
+            ["contact-folders", "list", "--page-token", off],
+            ["contact-folders", "child-folders", "--page-token", off],
+            ["contacts", "list", "--page-token", off],
+        ];
+
+        for args in cases {
+            let (script, requests) = Script::new([]);
+            let client = MsgraphClient::over(MsgraphHost::scripted_me(script, "token"));
+            let line = ["cardamum", "msgraph"]
+                .into_iter()
+                .chain(args.iter().copied());
+            let Some(Command::Msgraph(cmd)) = Cli::try_parse_from(line).unwrap().cmd else {
+                panic!("not a msgraph command: {args:?}");
+            };
+
+            let result = cmd.execute(&mut CapturePrinter::default(), client);
+
+            assert!(result.is_err(), "{args:?}");
+            assert!(requests.lock().unwrap().is_empty(), "{args:?}");
         }
     }
 }

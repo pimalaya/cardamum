@@ -142,7 +142,6 @@ mod tests {
 mod report_tests {
     use anyhow::{Result, anyhow};
     use clap::Parser;
-    use io_webdav::{client::WebdavClientStd, rfc4918::WebdavAuth};
     use pimalaya_cli::{error::partial_outcome_of, printer::CapturePrinter};
     use serde_json::{Value, json};
     use url::Url;
@@ -150,21 +149,20 @@ mod report_tests {
     use super::{CardContents, CarddavCardEntriesOutput, EntryRow};
     use crate::{
         carddav::{
-            client::CarddavClient,
+            client::{CarddavClient, CarddavHost},
             report::{multiget::CarddavReportMultigetCommand, query::CarddavReportQueryCommand},
         },
         error::ItemError,
-        script::{self, Script},
+        http_script::{self, Script},
     };
 
     /// A client over a CardDAV server answering `body` with a 207, its
     /// home set already discovered.
     fn answering(body: &str) -> CarddavClient {
-        let (script, _) = Script::new([script::response(207, "application/xml", body)]);
+        let (script, _) = Script::new([http_script::response(207, "application/xml", body)]);
         let base = Url::parse("https://dav.example.org/").unwrap();
         let home = base.join("/dav/").unwrap();
-        let inner =
-            WebdavClientStd::from_parts(script, WebdavAuth::None, base, None, None, Some(home));
+        let inner = CarddavHost::from_parts(script, base, Some(home));
         CarddavClient::new(inner)
     }
 

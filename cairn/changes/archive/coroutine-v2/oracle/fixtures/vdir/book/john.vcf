@@ -1,0 +1,8 @@
+BEGIN:VCARD
+VERSION:3.0
+UID:john
+FN:John Smith
+N:Smith;John;;;
+EMAIL:john@example.com
+NICKNAME:Johnny
+END:VCARD

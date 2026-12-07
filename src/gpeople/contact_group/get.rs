@@ -4,7 +4,7 @@
 
 use anyhow::Result;
 use clap::Parser;
-use io_gpeople::v1::{query::to_field_mask, rest::contact_groups::GpeopleGroupField};
+use io_gpeople::v1::{rest::contact_groups::GpeopleGroupField, send::to_field_mask};
 use pimalaya_cli::printer::Printer;
 
 use crate::gpeople::{client::GpeopleClient, render::GpeopleContactGroupGetOutput};
@@ -31,7 +31,7 @@ impl GpeopleContactGroupGetCommand {
             GpeopleGroupField::GroupType,
             GpeopleGroupField::MemberCount,
         ];
-        let mut pairs = vec![("groupFields", to_field_mask(&fields))];
+        let mut pairs = vec![("groupFields", to_field_mask(&fields)?)];
         if let Some(max) = self.max_members {
             pairs.push(("maxMembers", max.to_string()));
         }

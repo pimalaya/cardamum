@@ -5,7 +5,7 @@
 
 use anyhow::{Result, bail};
 use clap::Parser;
-use io_webdav::rfc6352::addressbook::CarddavAddressbookPatch;
+use io_webdav::{client::WebdavClient as _, rfc6352::addressbook::CarddavAddressbookPatch};
 use pimalaya_cli::printer::Printer;
 
 use crate::{carddav::client::CarddavClient, shared::receipt::IdReceipt};
@@ -45,7 +45,7 @@ impl CarddavProppatchCommand {
             color: self.color.map(Some),
         };
 
-        client.update_addressbook(&patch)?;
+        client.addressbook_update(&patch)?;
 
         printer.out(IdReceipt {
             id: self.id,

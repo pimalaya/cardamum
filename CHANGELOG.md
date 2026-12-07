@@ -6,6 +6,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## [Unreleased]
 
+### Changed
+
+- Changed the minimum Rust version to 1.92.
+- Changed every network backend (CardDAV, JMAP, Microsoft Graph, Google People) to wait one minute at most for the connect, the TLS handshake, each read and each write, each socket operation its own budget. A read or a write already waited a minute; a connect slower than that now fails.
+- Changed CardDAV, JMAP, Microsoft Graph and Google People to send a read (`GET`, `PROPFIND`, `REPORT`) again once, on a new connection, when the reused connection it went out on closed before any answer. A write (`PUT`, `DELETE`, `PROPPATCH`, `MKCOL`, `POST`, `PATCH`) is never sent twice, its first attempt possibly landed: it fails with the network error, where CardDAV sent it again.
+- Changed JMAP to send each request to the origin the session names for it (`apiUrl`, `uploadUrl`, `downloadUrl`, RFC 8620 section 2), keeping one connection per origin, and to refuse a session read over `https` naming another scheme.
+- Changed Microsoft Graph, Google People and a CardDAV `home` to connect at their first request rather than when their client is built, so in a REPL or MCP session an offline account fails its first command instead of the session's start.
+- Changed the redirects a CardDAV discovery or a JMAP session discovery reads to 301, 302, 303, 307 and 308 alone, and the refused CardDAV redirect to read `WebDAV server returned unexpected redirect to <url>`.
+- Changed the errors of the backend libraries to read as their chain, one level per message, the causes in `sources`, and a vdir filesystem failure to read `Vdir filesystem request on <path> failed`, its cause in io-free's words (`Permission denied on path` for `Permission denied (os error 13)`). Codes and exit statuses are unchanged.
+- Changed the ALPN identifiers of each HTTP backend to be offered under native-tls too, where only rustls offered them.
+- Changed the vdir backend to flush each file it writes and its directory before reporting the write done, staging it on a temporary file named at random that is never replaced.
+- Changed the `rustls-ring`, `rustls-aws` and `native-tls` features to enable pimalaya-stream's alone, the io-* crates declaring no TLS feature any more.
+
+### Fixed
+
+- Fixed a proxy URL's username and password being sent percent-encoded, so `al%40ice` now authenticates as `al@ice`.
+
+### Security
+
+- Fixed a proxy named `https://`, in `proxy.url` or in a proxy environment variable, being reached as a plain HTTP proxy, its `Proxy-Authorization` sent in clear: Cardamum speaks no TLS to a proxy, so such a URL is now refused. A proxy speaking plain HTTP is named `http://`.
+- Fixed a connection taking its proxy from the environment skipping a first proxy variable (`all_proxy` before `https_proxy`, lowercase before uppercase) that is not a proxy URL, going on to the next variable and finally connecting directly: the connection now fails naming the variable.
+- Fixed proxy credentials that could never authenticate being sent anyway, a SOCKS5 username without a password sending an empty password: they are now refused before connecting.
+
 ## [1.0.0] - 2026-11-26
 
 Cardamum 1 is the first stable release: a low-level CLI over a unified contacts API, the same commands on CardDAV, JMAP, Microsoft Graph, Google People, vdir and pimdir, the protocol-specific ones beside them, plain text for a glance and `--json` for scripts, frontends and AI agents. The offline side is the pimdir store Neverest syncs, which Cardamum reads and queues its writes into, and card editing is left to a composer such as tcard.

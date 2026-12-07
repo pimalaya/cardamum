@@ -4,7 +4,9 @@
 
 use anyhow::Result;
 use clap::Parser;
-use io_msgraph::v1::rest::users::contact_folders::MsgraphContactFolder;
+use io_msgraph::v1::{
+    client::MsgraphClient as _, rest::users::contact_folders::MsgraphContactFolder,
+};
 use pimalaya_cli::printer::Printer;
 
 use crate::msgraph::{

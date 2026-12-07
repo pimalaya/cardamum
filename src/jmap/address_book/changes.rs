@@ -5,7 +5,9 @@
 
 use anyhow::Result;
 use clap::Parser;
-use io_jmap::rfc9610::address_book::changes::JmapAddressBookChangesOptions;
+use io_jmap::{
+    client::JmapClient as _, rfc9610::address_book::changes::JmapAddressBookChangesOptions,
+};
 use pimalaya_cli::printer::Printer;
 
 use crate::jmap::{client::JmapClient, render::JmapChangesOutput};

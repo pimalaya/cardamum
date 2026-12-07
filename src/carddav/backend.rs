@@ -1,11 +1,11 @@
 //! # CardDAV backend
 //!
 //! Maps the unified addressbook and card operations onto
-//! [`io_webdav::client::WebdavClientStd`] calls (RFC 6352).
+//! [`io_webdav::client::WebdavClient`] calls (RFC 6352).
 
 use anyhow::{Context, Error, Result};
 use io_webdav::{
-    client::{WebdavClientStd, WebdavClientStdError},
+    client::{WebdavClient as _, WebdavClientError},
     rfc4918::{send::WebdavSendError, typed::WebdavUnreadableEntry},
     rfc6352::{
         addressbook::{CarddavAddressbook, CarddavAddressbookPatch},
@@ -15,7 +15,9 @@ use io_webdav::{
 use pimalaya_config::secret::SecretResolver;
 
 use crate::{
-    carddav::client::{is_missing, names_precondition, refused, rejects_card, row_code},
+    carddav::client::{
+        CarddavHost, is_missing, names_precondition, refused, rejects_card, row_code,
+    },
     config::CarddavConfig,
     error::{self, ErrorCode, ItemError},
     shared::{
@@ -31,7 +33,7 @@ use crate::{
 /// Wraps a connected io-webdav client whose addressbook home-set is
 /// already resolved.
 pub struct CarddavBackend {
-    pub inner: WebdavClientStd,
+    pub inner: CarddavHost,
 }
 
 impl CarddavBackend {
@@ -46,7 +48,7 @@ impl CarddavBackend {
 
     /// Lists every addressbook under the discovered home-set.
     pub fn list_addressbooks(&mut self) -> Result<Vec<Addressbook>> {
-        let addressbooks = self.inner.list_addressbooks()?;
+        let addressbooks = self.inner.addressbook_list()?;
         Ok(addressbooks.into_iter().map(into_addressbook).collect())
     }
 
@@ -72,7 +74,7 @@ impl CarddavBackend {
             ..Default::default()
         };
 
-        if let Err(err) = self.inner.create_addressbook(&wire) {
+        if let Err(err) = self.inner.addressbook_create(&wire) {
             return Err(self.create_error(id, err));
         }
 
@@ -87,12 +89,12 @@ impl CarddavBackend {
     /// status a server forbidding any `MKCOL` (iCloud) may answer too: on
     /// either status the listing tells, its own failure leaving the refusal
     /// as it was.
-    fn create_error(&mut self, id: &str, err: WebdavClientStdError) -> Error {
+    fn create_error(&mut self, id: &str, err: WebdavClientError) -> Error {
         if !matches!(refused(&err), Some((403 | 405, _))) {
             return err.into();
         }
 
-        match self.inner.list_addressbooks() {
+        match self.inner.addressbook_list() {
             Ok(books) if books.iter().any(|book| book.id == id) => {
                 error::addressbook_duplicate(id, err.into())
             }
@@ -114,7 +116,7 @@ impl CarddavBackend {
         };
 
         self.inner
-            .update_addressbook(&patch)
+            .addressbook_update(&patch)
             .map_err(|err| addressbook_error(id, err))?;
         Ok(())
     }
@@ -122,7 +124,7 @@ impl CarddavBackend {
     /// Deletes the addressbook collection identified by `id`.
     pub fn delete_addressbook(&mut self, id: &str) -> Result<()> {
         self.inner
-            .delete_addressbook(id)
+            .addressbook_delete(id)
             .map_err(|err| addressbook_error(id, err))?;
         Ok(())
     }
@@ -141,7 +143,7 @@ impl CarddavBackend {
         let opts = CarddavCardListOptions::default();
         let listed = self
             .inner
-            .list_cards(addressbook_id, &opts)
+            .card_list(addressbook_id, &opts)
             .map_err(|err| addressbook_error(addressbook_id, err))?;
 
         let cards = listed
@@ -167,7 +169,7 @@ impl CarddavBackend {
     pub fn get_card(&mut self, addressbook_id: &str, card_id: &str) -> Result<Card> {
         let body = self
             .inner
-            .read_card(addressbook_id, card_id)
+            .card_read(addressbook_id, card_id)
             .map_err(|err| card_error(addressbook_id, card_id, err))?;
 
         Ok(Card {
@@ -187,7 +189,7 @@ impl CarddavBackend {
         let id = fresh_card_id()?;
         let created = self
             .inner
-            .create_card(addressbook_id, &id, contents)
+            .card_create(addressbook_id, &id, contents)
             .map_err(|err| match lacks_collection(&err) {
                 true => error::addressbook_not_found(addressbook_id, err.into()),
                 false => card_write_error(err),
@@ -212,7 +214,7 @@ impl CarddavBackend {
             Some(etag) => Some(etag.to_string()),
             None => {
                 self.inner
-                    .read_card(addressbook_id, card_id)
+                    .card_read(addressbook_id, card_id)
                     .map_err(|err| card_error(addressbook_id, card_id, err))
                     .with_context(|| {
                         format!("Cannot read the current version of card `{card_id}`")
@@ -222,7 +224,7 @@ impl CarddavBackend {
         };
 
         self.inner
-            .update_card(addressbook_id, card_id, contents, if_match.as_deref())
+            .card_update(addressbook_id, card_id, contents, if_match.as_deref())
             .map_err(card_write_error)?;
         Ok(CardUpdateOutcome::default())
     }
@@ -235,7 +237,7 @@ impl CarddavBackend {
         if_match: Option<&str>,
     ) -> Result<()> {
         self.inner
-            .delete_card(addressbook_id, card_id, if_match)
+            .card_delete(addressbook_id, card_id, if_match)
             .map_err(|err| card_error(addressbook_id, card_id, err))?;
         Ok(())
     }
@@ -309,8 +311,8 @@ fn truncated() -> ItemError {
 ///
 /// The server's answer stays the cause, its typed error kept for the
 /// readers of [`crate::error::code`].
-fn card_write_error(err: WebdavClientStdError) -> Error {
-    let WebdavClientStdError::Send(WebdavSendError::HttpStatus { status, body }) = &err else {
+fn card_write_error(err: WebdavClientError) -> Error {
+    let WebdavClientError::Send(WebdavSendError::HttpStatus { status, body }) = &err else {
         return err.into();
     };
 
@@ -331,7 +333,7 @@ fn card_write_error(err: WebdavClientStdError) -> Error {
 /// Whether the `PUT` creating a card found no collection to create it in:
 /// 404 or 410, or 409 naming no precondition, the missing parent of RFC
 /// 4918 §9.7.1 (a 409 naming one is a `no-uid-conflict`).
-fn lacks_collection(err: &WebdavClientStdError) -> bool {
+fn lacks_collection(err: &WebdavClientError) -> bool {
     match refused(err) {
         Some((409, body)) => !names_precondition(body),
         _ => is_missing(err),
@@ -340,7 +342,7 @@ fn lacks_collection(err: &WebdavClientStdError) -> bool {
 
 /// The failure of a request on the card `card_id`, `card-not-found` when
 /// the server holds no such card.
-fn card_error(addressbook_id: &str, card_id: &str, err: WebdavClientStdError) -> Error {
+fn card_error(addressbook_id: &str, card_id: &str, err: WebdavClientError) -> Error {
     match is_missing(&err) {
         true => error::card_not_found(addressbook_id, card_id, err.into()),
         false => err.into(),
@@ -350,7 +352,7 @@ fn card_error(addressbook_id: &str, card_id: &str, err: WebdavClientStdError) ->
 /// The failure of a request on the address book `id`,
 /// `addressbook-not-found` naming it when the server holds no such
 /// collection, its answer in `sources`.
-fn addressbook_error(id: &str, err: WebdavClientStdError) -> Error {
+fn addressbook_error(id: &str, err: WebdavClientError) -> Error {
     match is_missing(&err) {
         true => error::addressbook_not_found(id, err.into()),
         false => err.into(),
@@ -368,14 +370,13 @@ fn fresh_card_id() -> Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use io_webdav::{client::WebdavClientStd, rfc4918::WebdavAuth};
     use pimalaya_cli::error::{code_of, with_code};
     use url::Url;
 
-    use super::CarddavBackend;
+    use super::{CarddavBackend, CarddavHost};
     use crate::{
         error::{self, ErrorCode},
-        script::{self, Script},
+        http_script::{self, Script},
     };
 
     const CARD: &[u8] = b"BEGIN:VCARD\r\nVERSION:4.0\r\nUID:c1\r\nFN:Jane\r\nEND:VCARD\r\n";
@@ -383,11 +384,10 @@ mod tests {
     /// The backend over a CardDAV server answering `status` with `body`,
     /// its home set already discovered.
     fn answering(status: u16, body: &str) -> CarddavBackend {
-        let (script, _) = Script::new([script::response(status, "application/xml", body)]);
+        let (script, _) = Script::new([http_script::response(status, "application/xml", body)]);
         let base = Url::parse("https://dav.example.org/").unwrap();
         let home = base.join("/dav/").unwrap();
-        let inner =
-            WebdavClientStd::from_parts(script, WebdavAuth::None, base, None, None, Some(home));
+        let inner = CarddavHost::from_parts(script, base, Some(home));
         CarddavBackend { inner }
     }
 
@@ -531,13 +531,12 @@ mod tests {
     /// `status`, then listing [`BOOKS`] in its home set.
     fn refusing_mkcol(status: u16) -> CarddavBackend {
         let (script, _) = Script::new([
-            script::response(status, "application/xml", ""),
-            script::response(207, "application/xml", BOOKS),
+            http_script::response(status, "application/xml", ""),
+            http_script::response(207, "application/xml", BOOKS),
         ]);
         let base = Url::parse("https://dav.example.org/").unwrap();
         let home = base.join("/dav/").unwrap();
-        let inner =
-            WebdavClientStd::from_parts(script, WebdavAuth::None, base, None, None, Some(home));
+        let inner = CarddavHost::from_parts(script, base, Some(home));
         CarddavBackend { inner }
     }
 
@@ -758,13 +757,12 @@ END:VCARD&#13;
         };
 
         let (script, requests) = Script::new([
-            script::response(201, "text/plain", ""),
-            script::response(207, "application/xml", BOOKS),
+            http_script::response(201, "text/plain", ""),
+            http_script::response(207, "application/xml", BOOKS),
         ]);
         let base = Url::parse("https://dav.example.org/").unwrap();
         let home = base.join("/dav/").unwrap();
-        let inner =
-            WebdavClientStd::from_parts(script, WebdavAuth::None, base, None, None, Some(home));
+        let inner = CarddavHost::from_parts(script, base, Some(home));
 
         let config = "home = \"https://dav.example.org/dav/\"\nauth = \"none\"";
         let account = AccountConfig {
@@ -817,11 +815,10 @@ END:VCARD&#13;
             shared::{addressbook::create::AddressbookCreateCommand, client::AddressbookClient},
         };
 
-        let (script, requests) = Script::new([script::response(201, "text/plain", "")]);
+        let (script, requests) = Script::new([http_script::response(201, "text/plain", "")]);
         let base = Url::parse("https://dav.example.org/").unwrap();
         let home = base.join("/dav/").unwrap();
-        let inner =
-            WebdavClientStd::from_parts(script, WebdavAuth::None, base, None, None, Some(home));
+        let inner = CarddavHost::from_parts(script, base, Some(home));
 
         let config = "home = \"https://dav.example.org/dav/\"\nauth = \"none\"";
         let account = AccountConfig {
@@ -867,5 +864,38 @@ END:VCARD&#13;
             assert_eq!(err.to_string(), "Addressbook `nope` not found");
             assert!(format!("{err:#}").contains(&status.to_string()), "{err:#}");
         }
+    }
+
+    /// A card write lost with its kept connection fails with its network
+    /// error, written once: the read before it went through, the `PUT`
+    /// is never sent again.
+    #[test]
+    fn a_card_write_lost_with_its_connection_is_not_sent_again() {
+        let card = String::from_utf8(CARD.to_vec()).unwrap();
+        let read = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/vcard\r\nETag: \"1\"\r\n\
+             Content-Length: {}\r\n\r\n{card}",
+            card.len()
+        );
+        let (script, requests) = Script::new([read.into_bytes(), Vec::new()]);
+        let base = Url::parse("https://dav.example.org/").unwrap();
+        let home = base.join("/dav/").unwrap();
+        let inner = CarddavHost::from_parts(script, base, Some(home));
+        let mut backend = CarddavBackend { inner };
+
+        let updated = backend.update_card("book", "c1.vcf", CARD.to_vec(), None);
+
+        assert!(updated.is_err());
+        let requests = requests.lock().unwrap();
+        let methods: Vec<_> = requests
+            .iter()
+            .map(|request| {
+                String::from_utf8_lossy(request)
+                    .split(' ')
+                    .next()
+                    .map(str::to_owned)
+            })
+            .collect();
+        assert_eq!(methods, [Some("GET".to_owned()), Some("PUT".to_owned())]);
     }
 }

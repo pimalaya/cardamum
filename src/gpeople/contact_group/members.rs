@@ -7,6 +7,7 @@ use core::fmt;
 
 use anyhow::{Result, bail};
 use clap::Parser;
+use io_gpeople::v1::client::GpeopleClient as _;
 use pimalaya_cli::printer::Printer;
 use schemars::JsonSchema;
 use serde::Serialize;
@@ -38,9 +39,8 @@ impl GpeopleContactGroupMembersCommand {
         }
 
         let resource_name = format!("contactGroups/{}", self.group_id);
-        let modified = client
-            .contact_group_members_modify(&resource_name, &self.add, &self.remove)?
-            .response;
+        let modified =
+            client.contact_group_member_modify(&resource_name, &self.add, &self.remove)?;
 
         if !modified.not_found_resource_names.is_empty() {
             bail!(

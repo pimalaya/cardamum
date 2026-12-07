@@ -4,6 +4,7 @@
 
 use anyhow::Result;
 use clap::Parser;
+use io_webdav::client::WebdavClient as _;
 use pimalaya_cli::printer::Printer;
 
 use crate::{
@@ -33,7 +34,7 @@ pub struct CarddavDeleteCommand {
 impl CarddavDeleteCommand {
     pub fn execute(self, printer: &mut impl Printer, mut client: CarddavClient) -> Result<()> {
         client
-            .delete_card(
+            .card_delete(
                 &self.addressbook_id,
                 &self.card_id,
                 self.if_match.as_deref(),

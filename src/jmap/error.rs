@@ -11,7 +11,7 @@ use std::fmt;
 
 use anyhow::Error;
 use io_jmap::{
-    client::JmapClientStdError,
+    client::JmapClientError,
     rfc8620::{
         error::{JmapMethodError, JmapRequestError},
         send::JmapSendError,
@@ -164,8 +164,8 @@ pub(crate) fn refusal(cause: &(dyn std::error::Error + 'static)) -> Option<Refus
 /// The method error of a chain cause: one in the chain, or the one the
 /// typed `ContactCard/query` call holds without naming it as its source.
 fn method_error<'a>(cause: &'a (dyn std::error::Error + 'static)) -> Option<&'a JmapMethodError> {
-    match cause.downcast_ref::<JmapClientStdError>() {
-        Some(JmapClientStdError::ContactCardQuery(
+    match cause.downcast_ref::<JmapClientError>() {
+        Some(JmapClientError::ContactCardQuery(
             JmapContactCardQueryError::QueryMethod(err) | JmapContactCardQueryError::GetMethod(err),
         )) => Some(err),
         Some(_) => None,
@@ -176,8 +176,8 @@ fn method_error<'a>(cause: &'a (dyn std::error::Error + 'static)) -> Option<&'a 
 /// The send error of a chain cause: one met by a typed call, or the one a
 /// raw send ends with, which io-jmap's client wraps transparently.
 fn send_error<'a>(cause: &'a (dyn std::error::Error + 'static)) -> Option<&'a JmapSendError> {
-    match cause.downcast_ref::<JmapClientStdError>() {
-        Some(JmapClientStdError::Send(err)) => Some(err),
+    match cause.downcast_ref::<JmapClientError>() {
+        Some(JmapClientError::Send(err)) => Some(err),
         Some(_) => None,
         None => cause.downcast_ref::<JmapSendError>(),
     }
@@ -405,7 +405,7 @@ mod tests {
     fn a_query_method_error_is_a_refusal() {
         let forbidden = JmapMethodError::Forbidden { description: None };
         let err =
-            JmapClientStdError::ContactCardQuery(JmapContactCardQueryError::QueryMethod(forbidden));
+            JmapClientError::ContactCardQuery(JmapContactCardQueryError::QueryMethod(forbidden));
 
         assert_eq!(refusal_code(&err), Some(ErrorCode::PermissionDenied));
         let refusal = refusal(&err).unwrap();

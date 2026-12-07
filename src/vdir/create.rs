@@ -5,7 +5,7 @@
 
 use anyhow::{Result, bail};
 use clap::Parser;
-use io_vdir::collection::VdirCollection;
+use io_vdir::{client::VdirClient as _, collection::VdirCollection};
 use pimalaya_cli::printer::Printer;
 
 use crate::{
@@ -39,7 +39,7 @@ pub struct VdirCollectionCreateCommand {
 }
 
 impl VdirCollectionCreateCommand {
-    pub fn execute(self, printer: &mut impl Printer, client: VdirClient) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, mut client: VdirClient) -> Result<()> {
         if !is_dir_name(&self.id) {
             bail!("Collection id `{}` is not one directory name", self.id);
         }
@@ -54,7 +54,7 @@ impl VdirCollectionCreateCommand {
             color: self.color,
         };
 
-        client.create_collection(collection)?;
+        client.collection_create(&collection)?;
 
         printer.out(IdReceipt {
             id: self.id,

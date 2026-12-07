@@ -404,15 +404,14 @@ pub fn pimdir_page(
 
 #[cfg(all(test, feature = "msgraph"))]
 mod tests {
-    use io_msgraph::v1::client::MsgraphClientStd;
     use io_pimdir::search::query::PimdirQuery;
     use serde_json::json;
 
     use crate::{
         backend::Backend,
         config::{AccountConfig, Config},
-        msgraph::backend::MsgraphBackend,
-        script::{self, Script},
+        http_script::{self, Script},
+        msgraph::{backend::MsgraphBackend, client::MsgraphHost},
         shared::{
             card::search::{CardSearch, CardSearchSort, matched_page},
             client::AddressbookClient,
@@ -422,7 +421,7 @@ mod tests {
     /// A Graph answer listing `value`, one page.
     fn page(value: serde_json::Value) -> Vec<u8> {
         let body = json!({ "value": value }).to_string();
-        script::response(200, "application/json", &body)
+        http_script::response(200, "application/json", &body)
     }
 
     /// A search of `query` over every address book of the account.
@@ -459,7 +458,7 @@ mod tests {
             AddressbookClient::new(Config::default(), "work".into(), account, Backend::Auto)
                 .unwrap();
         client.open_msgraph(MsgraphBackend {
-            inner: MsgraphClientStd::new(script, "token", Default::default()),
+            inner: MsgraphHost::scripted_me(script, "token"),
         });
 
         let found = matched_page(&mut client, &search("elodie")).unwrap();

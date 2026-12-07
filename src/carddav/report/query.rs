@@ -7,11 +7,14 @@ use std::num::NonZeroU32;
 
 use anyhow::{Result, anyhow};
 use clap::{Parser, ValueEnum};
-use io_webdav::rfc6352::{
-    card::list::CarddavCardListOptions,
-    filter::{
-        CarddavFilter, CarddavFilterTest, CarddavMatchType, CarddavPropCond, CarddavPropFilter,
-        CarddavTextMatch,
+use io_webdav::{
+    client::WebdavClient as _,
+    rfc6352::{
+        card::list::CarddavCardListOptions,
+        filter::{
+            CarddavFilter, CarddavFilterTest, CarddavMatchType, CarddavPropCond, CarddavPropFilter,
+            CarddavTextMatch,
+        },
     },
 };
 use pimalaya_cli::printer::Printer;
@@ -75,7 +78,7 @@ impl CarddavReportQueryCommand {
             limit: self.limit,
             filter: self.filter()?,
         };
-        let ok = client.list_cards(&self.addressbook_id, &opts)?;
+        let ok = client.card_list(&self.addressbook_id, &opts)?;
 
         let output = CarddavCardEntriesOutput {
             rows: ok.cards.into_iter().map(EntryRow::from).collect(),

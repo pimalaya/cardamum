@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use anyhow::{Error, Result, anyhow, bail};
 use base64_codec::codec::Base64Codec;
 use io_jmap::{
-    client::{JmapClientStd, JmapClientStdConnectOptions},
+    client::JmapClient as _,
     rfc9610::{
         JMAP_CONTACTS_CAPABILITY,
         address_book::{
@@ -42,9 +42,10 @@ use secrecy::{ExposeSecret, SecretString};
 use serde_json::Value;
 
 use crate::{
-    config::{JmapAuthConfig, JmapConfig, ProxyConfig, parse_server},
+    config::{JmapAuthConfig, JmapConfig, ProxyConfig},
     error::{self, ErrorCode},
     jmap::{
+        client::{JmapHost, parse_jmap_server},
         error::{JmapSetError, format_set_error, set_error, set_error_message},
         project,
     },
@@ -57,7 +58,7 @@ use crate::{
 
 /// The unified-API backend, over an io-jmap client with a live session.
 pub struct JmapBackend {
-    pub inner: JmapClientStd,
+    pub inner: JmapHost,
 }
 
 impl JmapBackend {
@@ -67,14 +68,10 @@ impl JmapBackend {
     /// one credential command from several of its backends spawns it once.
     pub fn new(config: JmapConfig, resolver: &mut SecretResolver) -> Result<Self> {
         let http_auth = jmap_http_auth(config.auth, resolver)?;
-        let url = parse_server(&config.server, "https", &["http", "https", "jmap", "jmaps"])?;
-        let options = JmapClientStdConnectOptions {
-            tls: config.tls.into_tls(config.alpn),
-            proxy: ProxyConfig::resolve(config.proxy, resolver)?,
-        };
-
-        let mut inner = JmapClientStd::connect(&url, http_auth, options)?;
-        inner.session_get(&url)?;
+        let url = parse_jmap_server(&config.server)?;
+        let tls = config.tls.into_tls(config.alpn);
+        let proxy = ProxyConfig::resolve(config.proxy, resolver)?;
+        let inner = JmapHost::connect(&url, http_auth, tls, proxy)?;
 
         Ok(Self { inner })
     }
@@ -621,17 +618,22 @@ fn card_write_error(verb: &str, err: &JmapContactCardSetItemError, unmapped: &[S
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use pimalaya_config::secret::{Secret, SecretResolver};
     use secrecy::{ExposeSecret, SecretString};
     use serde_json::Value;
 
     use super::jmap_http_auth;
-    use crate::config::JmapAuthConfig;
+    use crate::{
+        config::JmapAuthConfig,
+        jmap::client::{JmapContext, JmapHost},
+    };
 
     /// The backend over a JMAP server answering each request with the next
     /// of `bodies`, and the requests it receives.
-    fn scripted(bodies: &[&str]) -> (super::JmapBackend, crate::script::Requests) {
-        use io_jmap::{client::JmapClientStd, rfc8620::session::JmapSession};
+    fn scripted(bodies: &[&str]) -> (super::JmapBackend, crate::http_script::Requests) {
+        use io_jmap::rfc8620::session::JmapSession;
 
         let session: JmapSession = serde_json::from_value(serde_json::json!({
             "username": "", "accounts": {}, "capabilities": {},
@@ -642,10 +644,10 @@ mod tests {
         .unwrap();
         let responses = bodies
             .iter()
-            .map(|body| crate::script::response(200, "application/json", body));
-        let (script, requests) = crate::script::Script::new(responses);
+            .map(|body| crate::http_script::response(200, "application/json", body));
+        let (script, requests) = crate::http_script::Script::new(responses);
         let auth = SecretString::from("Bearer token");
-        let inner = JmapClientStd::from_parts(script, auth, session);
+        let inner = JmapHost::from_parts(script, auth, session);
 
         (super::JmapBackend { inner }, requests)
     }
@@ -882,11 +884,11 @@ mod tests {
     fn scripted_limited(
         max_get: u64,
         bodies: &[String],
-    ) -> (super::JmapBackend, crate::script::Requests) {
+    ) -> (super::JmapBackend, crate::http_script::Requests) {
         let bodies: Vec<&str> = bodies.iter().map(String::as_str).collect();
         let (mut backend, requests) = scripted(&bodies);
         let core = serde_json::json!({"maxObjectsInGet": max_get});
-        let session = backend.inner.session.as_mut().unwrap();
+        let session = Arc::get_mut(backend.inner.context.session.as_mut().unwrap()).unwrap();
         session
             .capabilities
             .insert("urn:ietf:params:jmap:core".into(), core);
@@ -922,7 +924,7 @@ mod tests {
 
     /// The `position` and `limit` each `ContactCard/query` a server
     /// received asked for.
-    fn query_windows(requests: &crate::script::Requests) -> Vec<(Value, Value)> {
+    fn query_windows(requests: &crate::http_script::Requests) -> Vec<(Value, Value)> {
         let requests = requests.lock().unwrap();
         requests
             .iter()
@@ -1039,10 +1041,14 @@ mod tests {
     /// next of `responses`, whole HTTP answers.
     fn answering(responses: Vec<Vec<u8>>) -> super::JmapBackend {
         let (mut backend, _) = scripted(&[]);
-        let session = backend.inner.session.take().unwrap();
-        let (script, _) = crate::script::Script::new(responses);
+        let session = backend.inner.context.session.take();
+        let (script, _) = crate::http_script::Script::new(responses);
         let auth = SecretString::from("Bearer token");
-        let inner = io_jmap::client::JmapClientStd::from_parts(script, auth, session);
+        let context = JmapContext {
+            http_auth: auth,
+            session,
+        };
+        let inner = JmapHost::scripted(script, context);
         super::JmapBackend { inner }
     }
 
@@ -1052,7 +1058,7 @@ mod tests {
     /// the account holds.
     #[test]
     fn a_refused_listing_carries_its_code() {
-        use crate::{error::ErrorCode, script::response};
+        use crate::{error::ErrorCode, http_script::response};
 
         let refusing = |status| {
             let refusal = response(status, "application/json", "{}");
@@ -1084,7 +1090,7 @@ mod tests {
 
         let with_contacts = |contacts: Value| {
             let (mut backend, requests) = scripted(&[]);
-            let session = backend.inner.session.as_mut().unwrap();
+            let session = Arc::get_mut(backend.inner.context.session.as_mut().unwrap()).unwrap();
             let account = serde_json::json!({
                 "name": "a", "isPersonal": true, "isReadOnly": false,
                 "accountCapabilities": {"urn:ietf:params:jmap:contacts": contacts},

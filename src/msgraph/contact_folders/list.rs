@@ -4,8 +4,9 @@
 
 use anyhow::Result;
 use clap::Parser;
-use io_msgraph::v1::rest::users::contact_folders::{
-    MsgraphContactFolder, list::MsgraphContactFoldersListParams,
+use io_msgraph::v1::{
+    client::MsgraphClient as _,
+    rest::users::contact_folders::{MsgraphContactFolder, list::MsgraphContactFolderListParams},
 };
 use pimalaya_cli::{clap::args::PageTokenArg, output::Paginated, printer::Printer};
 
@@ -37,12 +38,12 @@ impl MsgraphContactFolderListCommand {
         let page = match &self.page_token.token {
             Some(link) => client.page_get::<MsgraphContactFolder>(link, None)?,
             None => {
-                let params = MsgraphContactFoldersListParams {
+                let params = MsgraphContactFolderListParams {
                     top: self.top,
                     ..Default::default()
                 };
 
-                client.contact_folders_list(&params)?
+                client.contact_folder_list(&params)?
             }
         }
         .response;

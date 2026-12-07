@@ -1,0 +1,9 @@
+BEGIN:VCARD
+VERSION:4.0
+UID:jane
+FN:Jane Doe
+N:Doe;Jane;;;
+EMAIL;TYPE=work:jane@example.org
+TEL;TYPE=cell:+33600000001
+ORG:Acme
+END:VCARD

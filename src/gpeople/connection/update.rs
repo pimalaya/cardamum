@@ -5,7 +5,10 @@
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use io_gpeople::v1::rest::people::{GpeoplePerson, vcard::GPEOPLE_PERSON_VCARD_FIELDS};
+use io_gpeople::v1::{
+    client::GpeopleClient as _,
+    rest::people::{GpeoplePerson, vcard::GPEOPLE_PERSON_VCARD_FIELDS},
+};
 use pimalaya_cli::printer::Printer;
 
 use crate::gpeople::{
@@ -44,7 +47,6 @@ impl GpeopleConnectionUpdateCommand {
             person.etag = client
                 .person_get(&resource_name, GPEOPLE_PERSON_VCARD_FIELDS, &[])
                 .map_err(person_refusal)?
-                .response
                 .etag;
         }
 
@@ -52,8 +54,7 @@ impl GpeopleConnectionUpdateCommand {
 
         let updated = client
             .contact_update(&person, &fields, GPEOPLE_PERSON_VCARD_FIELDS, &[])
-            .map_err(person_refusal)?
-            .response;
+            .map_err(person_refusal)?;
 
         printer.out(GpeoplePersonOutput(updated))
     }

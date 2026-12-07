@@ -227,9 +227,6 @@ fn connect_carddav(
     let mut client = open_carddav_client(carddav_config.clone(), resolver)
         .map_err(|err| unauthenticated(err, auth))?;
 
-    // NOTE: the `home` route connects without a request, so nothing it did
-    // proves the credential. The other commands need no such request, their
-    // own first one being authenticated.
     if carddav_config.home.is_some() {
         propfind_home(&mut client).map_err(|err| unauthenticated(err.into(), auth))?;
     }

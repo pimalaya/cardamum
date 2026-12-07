@@ -4,6 +4,7 @@
 
 use anyhow::Result;
 use clap::Parser;
+use io_gpeople::v1::client::GpeopleClient as _;
 use pimalaya_cli::printer::Printer;
 
 use crate::{gpeople::client::GpeopleClient, shared::receipt::IdReceipt};

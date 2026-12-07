@@ -88,9 +88,14 @@ Every network backend block SHALL take a `tls` table spelled as pimalaya-config'
 - THEN that backend runs native-tls trusting `/dav.pem` and presenting the account's client certificate, and every other network backend of the account native-tls trusting `/ca.pem`
 
 ### Requirement: A proxy is set per account and per backend
-An account's `proxy` SHALL apply to every network backend of that account (CardDAV, JMAP, Microsoft Graph, Google People) whose own block names no `proxy`, and a backend's own `proxy` SHALL win over it. With neither, the connection SHALL read the `all_proxy` and `https_proxy` environment variables, honouring `no_proxy`.
+An account's `proxy` SHALL apply to every network backend of that account (CardDAV, JMAP, Microsoft Graph, Google People) whose own block names no `proxy`, and a backend's own `proxy` SHALL win over it. With neither, the connection SHALL read the first of `all_proxy` and `https_proxy` that is set, lowercase before uppercase, an empty value counting as unset, honouring `no_proxy`; a value that is not a proxy URL SHALL fail the connection naming the variable, never fall through to the next one or to a direct connection.
 
-`proxy.url` SHALL take `socks5://`, `socks5h://` or `http://`. `proxy.username` and `proxy.password` SHALL override the URL's user info, the password being a secret like any credential; a password without a username SHALL be rejected.
+`proxy.url` SHALL take `socks5://`, `socks5h://` or `http://`. `https://` SHALL be refused, in `proxy.url` and in the environment alike, TLS to a proxy not being supported. The credentials of a proxy URL SHALL be percent-decoded, and refused when they could never authenticate (a SOCKS5 username without a password). `proxy.username` and `proxy.password` SHALL override the URL's user info, the password being a secret like any credential; a password without a username SHALL be rejected.
+
+#### Scenario: An https proxy in the environment
+- GIVEN `https_proxy=https://proxy.corp:3128` and an account naming no `proxy`
+- WHEN a command reaches a network backend
+- THEN it fails naming `https_proxy` and that TLS to the proxy is not supported, nothing connected
 
 ### Requirement: A missing configuration meets a person with the welcome
 When no configuration exists at the first `-c` path or the default location, and stderr is a terminal with `--json` off, a bare `cardamum`, every command resolving an account and `account list` SHALL print pimalaya-cli's welcome on stderr and exit 1, printing nothing on stdout. The welcome SHALL frame Cardamum in one sentence, name the missing path, give the commands creating it from config.sample.toml (copied from share/doc/cardamum next to the binary when it is installed, downloaded with `curl` otherwise), invite the reader to edit it, and give the `addressbook list` command carrying the `-c` paths. Otherwise the missing-configuration error SHALL stand, as the failure object under `--json`.
@@ -118,7 +123,15 @@ The configuration SHALL hold no colour and no table shape. The tables v0.3 read 
 - THEN it fails with ``unknown field `discover` ``
 
 ### Requirement: A CardDAV account names its ALPN identifiers
-`carddav.alpn` SHALL list the ALPN protocol identifiers offered during the TLS handshake, `["http/1.1"]` by default, as `jmap`, `msgraph` and `gpeople` do.
+`carddav.alpn` SHALL list the ALPN protocol identifiers offered during the TLS handshake, `["http/1.1"]` by default, as `jmap`, `msgraph` and `gpeople` do. The identifiers are offered under rustls and native-tls alike, and an empty list offers none.
 
 ### Requirement: One sample configuration, with a section per backend
 config.sample.toml SHALL take Himalaya's shape: one `[accounts.example]` table with `default = true` active, then each key commented on its own line as `#key = value`, a tab and a one-line note, an alternative value in brackets at the end of the note, and an alternative auth as its own paragraph. The account keys come first (card, addressbook, `proxy` and `tls` as flat keys), then one section per backend under a one-line heading (CardDAV, JMAP, Microsoft Graph, Google People, vdir, pimdir), the per-backend `alpn`, `tls` and `proxy` keys shown once under a Network heading. Provider settings live in the README's recipes. A test SHALL parse the sample as written and once per rank fully uncommented, each field taking its value of that rank and a replacing paragraph standing in for the one above it from rank 2, through the loader `-c` uses, `example` resolving as the default account and, uncommented, declaring a backend.
+
+### Requirement: A JMAP server names its scheme
+`jmap.server` SHALL take the schemes `http`, `https`, `jmap` and `jmaps`. Cardamum SHALL read `jmap` as `http` and `jmaps` as `https` before the session is read, the host, the port and the path kept, and SHALL refuse any other scheme naming the four allowed. A `jmap` or `jmaps` server naming no host SHALL be refused before anything is sent, and a host that is not ASCII with the Punycode hint `https` gives.
+
+#### Scenario: A server spelled with the JMAP scheme
+- GIVEN an account holding `jmap.server = "jmaps://mail.example.org"`
+- WHEN a command reaches JMAP
+- THEN the session is read at `https://mail.example.org/.well-known/jmap`

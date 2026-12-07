@@ -7,7 +7,10 @@ use std::fmt;
 
 use anyhow::Result;
 use clap::Parser;
-use io_webdav::rfc6352::{addressbook::CarddavAddressbook, card::CarddavCardRef};
+use io_webdav::{
+    client::WebdavClient as _,
+    rfc6352::{addressbook::CarddavAddressbook, card::CarddavCardRef},
+};
 use pimalaya_cli::{
     columns::Columns,
     fields::Fields,
@@ -42,7 +45,7 @@ impl CarddavPropfindCommand {
     pub fn execute(self, printer: &mut impl Printer, mut client: CarddavClient) -> Result<()> {
         match self.addressbook_id {
             None => {
-                let books = client.list_addressbooks()?;
+                let books = client.addressbook_list()?;
                 printer.out(CarddavPropfindOutput::Addressbooks(
                     CarddavPropfindAddressbooksOutput {
                         rows: books.into_iter().map(AddressbookRow::from).collect(),
@@ -50,7 +53,7 @@ impl CarddavPropfindCommand {
                 ))
             }
             Some(id) => {
-                let enumerated = client.enum_cards(&id)?;
+                let enumerated = client.card_enum(&id)?;
                 printer.out(CarddavPropfindOutput::Cards(CarddavPropfindCardsOutput {
                     rows: enumerated.refs.into_iter().map(CardRefRow::from).collect(),
                     truncated: enumerated.truncated,
@@ -272,18 +275,20 @@ Sync token:  data:,1
 
     /// The request `carddav propfind` sends, given `addressbook_id` or not.
     fn sent(addressbook_id: Option<&str>) -> String {
-        use io_webdav::{client::WebdavClientStd, rfc4918::WebdavAuth};
         use pimalaya_cli::printer::CapturePrinter;
         use url::Url;
 
-        use crate::script::{self, Script};
+        use crate::{
+            carddav::client::CarddavHost,
+            http_script::{self, Script},
+        };
 
         let empty = r#"<d:multistatus xmlns:d="DAV:"/>"#;
-        let (script, requests) = Script::new([script::response(207, "application/xml", empty)]);
+        let (script, requests) =
+            Script::new([http_script::response(207, "application/xml", empty)]);
         let base = Url::parse("https://dav.example.org/").unwrap();
         let home = base.join("/dav/").unwrap();
-        let inner =
-            WebdavClientStd::from_parts(script, WebdavAuth::None, base, None, None, Some(home));
+        let inner = CarddavHost::from_parts(script, base, Some(home));
 
         let command = CarddavPropfindCommand {
             addressbook_id: addressbook_id.map(str::to_string),

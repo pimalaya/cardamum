@@ -1,7 +1,7 @@
 //! # Microsoft Graph backend
 //!
 //! The Graph arm of the unified-API client, mapping the addressbook and card
-//! operations onto [`io_msgraph::v1::client::MsgraphClientStd`] calls and
+//! operations onto [`io_msgraph::v1::client::MsgraphClient`] calls and
 //! projecting contacts onto vCard documents through io-msgraph's `vcard`
 //! feature.
 //!
@@ -18,21 +18,20 @@ use std::collections::VecDeque;
 
 use anyhow::{Error, Result, bail};
 use io_msgraph::v1::{
-    client::{MsgraphClientStd, MsgraphClientStdConnectOptions, MsgraphClientStdError},
+    client::{MsgraphClient as _, MsgraphClientError},
     rest::users::{
-        contact_folders::{MsgraphContactFolder, list::MsgraphContactFoldersListParams},
+        contact_folders::{MsgraphContactFolder, list::MsgraphContactFolderListParams},
         contacts::{
-            MsgraphContact, list::MsgraphContactsListParams, vcard::MSGRAPH_CONTACT_STASH_EXPAND,
+            MsgraphContact, list::MsgraphContactListParams, vcard::MSGRAPH_CONTACT_STASH_EXPAND,
         },
     },
 };
 use pimalaya_config::secret::SecretResolver;
-use secrecy::ExposeSecret;
 
 use crate::{
     config::{MsgraphConfig, ProxyConfig},
     error,
-    msgraph::client::{is_folder_taken, is_missing},
+    msgraph::client::{MsgraphHost, is_folder_taken, is_missing},
     shared::{
         addressbook::{Addressbook, AddressbookDiff},
         card::{Card, CardUpdateOutcome},
@@ -46,7 +45,7 @@ pub const CONTACTS_FOLDER: &str = "contacts";
 
 /// Microsoft Graph backend of the unified-API client.
 pub struct MsgraphBackend {
-    pub inner: MsgraphClientStd,
+    pub inner: MsgraphHost,
 }
 
 impl MsgraphBackend {
@@ -56,12 +55,9 @@ impl MsgraphBackend {
     /// one credential command from several of its backends spawns it once.
     pub fn new(config: MsgraphConfig, resolver: &mut SecretResolver) -> Result<Self> {
         let token = resolver.resolve(config.auth.token)?;
-        let options = MsgraphClientStdConnectOptions {
-            tls: config.tls.into_tls(config.alpn),
-            proxy: ProxyConfig::resolve(config.proxy, resolver)?,
-            user_id: config.user_id,
-        };
-        let inner = MsgraphClientStd::connect(token.expose_secret(), options)?;
+        let tls = config.tls.into_tls(config.alpn);
+        let proxy = ProxyConfig::resolve(config.proxy, resolver)?;
+        let inner = MsgraphHost::connect(&token, config.user_id, tls, proxy);
         Ok(Self { inner })
     }
 
@@ -80,15 +76,15 @@ impl MsgraphBackend {
             default: true,
         }];
 
-        let params = MsgraphContactFoldersListParams::default();
+        let params = MsgraphContactFolderListParams::default();
         let mut parents: VecDeque<Option<String>> = VecDeque::from([None]);
 
         while let Some(parent) = parents.pop_front() {
             let mut page = match parent {
-                None => self.inner.contact_folders_list(&params)?.response,
+                None => self.inner.contact_folder_list(&params)?.response,
                 Some(id) => {
                     self.inner
-                        .contact_child_folders_list(&id, &params)
+                        .contact_child_folder_list(&id, &params)
                         .map_err(|err| folder_error(&id, err))?
                         .response
                 }
@@ -206,7 +202,7 @@ impl MsgraphBackend {
         take: Option<usize>,
     ) -> Result<Vec<Card>> {
         let top = take.map_or(PAGE_SIZE, |take| take.min(PAGE_SIZE as usize) as u32);
-        let params = MsgraphContactsListParams {
+        let params = MsgraphContactListParams {
             top: Some(top),
             skip: (skip > 0).then(|| u32::try_from(skip).unwrap_or(u32::MAX)),
             expand: Some(MSGRAPH_CONTACT_STASH_EXPAND),
@@ -215,7 +211,7 @@ impl MsgraphBackend {
 
         let mut current = self
             .inner
-            .contacts_list(folder(addressbook_id), &params)
+            .contact_list(folder(addressbook_id), &params)
             .map_err(|err| folder_error(addressbook_id, err))?
             .response;
 
@@ -265,12 +261,12 @@ impl MsgraphBackend {
         let held = match folder(addressbook_id) {
             Some(id) => parent == Some(id),
             None => {
-                let params = MsgraphContactFoldersListParams {
+                let params = MsgraphContactFolderListParams {
                     top: Some(1),
                     select: Some("parentFolderId"),
                     ..Default::default()
                 };
-                let folders = self.inner.contact_folders_list(&params)?.response;
+                let folders = self.inner.contact_folder_list(&params)?.response;
 
                 match folders.value.first() {
                     Some(folder) => {
@@ -404,7 +400,7 @@ fn into_vcard_text(contents: Vec<u8>) -> Result<String> {
 
 /// The failure of a request on the contact `card_id`, `card-not-found`
 /// when Graph holds no such contact.
-fn card_error(addressbook_id: &str, card_id: &str, err: MsgraphClientStdError) -> Error {
+fn card_error(addressbook_id: &str, card_id: &str, err: MsgraphClientError) -> Error {
     match is_missing(&err) {
         true => error::card_not_found(addressbook_id, card_id, err.into()),
         false => err.into(),
@@ -414,7 +410,7 @@ fn card_error(addressbook_id: &str, card_id: &str, err: MsgraphClientStdError) -
 /// The failure of a request on the contact folder `id`,
 /// `addressbook-not-found` naming it when Graph holds no such folder or
 /// the id cannot name one, Graph's answer in `sources`.
-fn folder_error(id: &str, err: MsgraphClientStdError) -> Error {
+fn folder_error(id: &str, err: MsgraphClientError) -> Error {
     match is_missing(&err) {
         true => error::addressbook_not_found(id, err.into()),
         false => err.into(),
@@ -423,23 +419,22 @@ fn folder_error(id: &str, err: MsgraphClientStdError) -> Error {
 
 #[cfg(test)]
 mod tests {
-    use io_msgraph::v1::client::MsgraphClientStd;
     use pimalaya_cli::error::{code_of, with_code};
     use serde_json::json;
 
-    use super::{CONTACTS_FOLDER, MsgraphBackend};
+    use super::{CONTACTS_FOLDER, MsgraphBackend, MsgraphHost};
     use crate::{
         error::{self, ErrorCode},
-        script::{self, Script},
+        http_script::{self, Script},
     };
 
     /// The backend over a Graph server answering `status` with an error
     /// envelope of `code`.
     fn refusing(status: u16, code: &str) -> MsgraphBackend {
         let body = json!({"error": {"code": code, "message": "Refused"}}).to_string();
-        let (script, _) = Script::new([script::response(status, "application/json", &body)]);
+        let (script, _) = Script::new([http_script::response(status, "application/json", &body)]);
         MsgraphBackend {
-            inner: MsgraphClientStd::new(script, "token", Default::default()),
+            inner: MsgraphHost::scripted_me(script, "token"),
         }
     }
 
@@ -492,14 +487,14 @@ mod tests {
 
     /// The backend over a Graph server answering each request with the
     /// next of `responses`, and the requests it receives.
-    fn scripted(responses: Vec<Vec<u8>>) -> (MsgraphBackend, script::Requests) {
+    fn scripted(responses: Vec<Vec<u8>>) -> (MsgraphBackend, http_script::Requests) {
         let (script, requests) = Script::new(responses);
-        let inner = MsgraphClientStd::new(script, "token", Default::default());
+        let inner = MsgraphHost::scripted_me(script, "token");
         (MsgraphBackend { inner }, requests)
     }
 
     /// The methods of the requests a server received, in order.
-    fn methods(requests: &script::Requests) -> Vec<String> {
+    fn methods(requests: &http_script::Requests) -> Vec<String> {
         let requests = requests.lock().unwrap();
         requests
             .iter()
@@ -528,7 +523,7 @@ mod tests {
         assert_eq!(code_of(&err), Some(ErrorCode::PreconditionFailed));
         assert_eq!(methods(&requests), ["GET"]);
 
-        let patched = script::response(200, "application/json", "{}");
+        let patched = http_script::response(200, "application/json", "{}");
         let (mut backend, requests) = scripted(vec![contact_in(FOLDER), patched]);
         backend
             .update_card(FOLDER, "AAMk", CARD.to_vec(), Some("\"k1\""))
@@ -549,7 +544,7 @@ mod tests {
         );
         assert_eq!(methods(&requests), ["GET"]);
 
-        let deleted = script::response(204, "application/json", "");
+        let deleted = http_script::response(204, "application/json", "");
         let (mut backend, requests) = scripted(vec![contact_in(FOLDER), deleted.clone()]);
         backend.delete_card(FOLDER, "AAMk", Some("k1")).unwrap();
         assert_eq!(methods(&requests), ["GET", "DELETE"]);
@@ -564,7 +559,7 @@ mod tests {
         let body = format!(
             r#"{{"id":"AAMk","changeKey":"k1","displayName":"Ada","parentFolderId":"{parent}"}}"#
         );
-        script::response(200, "application/json", &body)
+        http_script::response(200, "application/json", &body)
     }
 
     /// A contact Graph holds outside the named folder is a card not found
@@ -575,8 +570,8 @@ mod tests {
     fn a_contact_of_another_folder_is_not_found() {
         let missing = Some(ErrorCode::CardNotFound);
         let folders = r#"{"value":[{"id":"AAMkF","parentFolderId":"AAMkC"}]}"#;
-        let folders = script::response(200, "application/json", folders);
-        let done = script::response(204, "application/json", "");
+        let folders = http_script::response(200, "application/json", folders);
+        let done = http_script::response(204, "application/json", "");
 
         for (book, parent) in [("AAMkF", "AAMkG"), (CONTACTS_FOLDER, "AAMkF")] {
             let answers = || vec![contact_in(parent), folders.clone(), done.clone()];
@@ -607,7 +602,7 @@ mod tests {
         assert_eq!(card.addressbook_id, CONTACTS_FOLDER);
         assert_eq!(methods(&requests), ["GET", "GET"]);
 
-        let none = script::response(200, "application/json", r#"{"value":[]}"#);
+        let none = http_script::response(200, "application/json", r#"{"value":[]}"#);
         let (mut backend, _) = scripted(vec![contact_in("AAMkC"), none]);
         backend.get_card(CONTACTS_FOLDER, "AAMk").unwrap();
 
@@ -663,7 +658,7 @@ mod tests {
     #[test]
     fn the_contacts_folder_is_the_default() {
         let folders = r#"{"value":[{"id":"AAMkF","displayName":"Friends"}]}"#;
-        let folders = script::response(200, "application/json", folders);
+        let folders = http_script::response(200, "application/json", folders);
         let (mut backend, _) = scripted(vec![folders, folder_page(&[], None)]);
         let books = backend.list_addressbooks().unwrap();
 
@@ -682,7 +677,7 @@ mod tests {
         if let Some(next) = next {
             body["@odata.nextLink"] = json!(next);
         }
-        script::response(200, "application/json", &body.to_string())
+        http_script::response(200, "application/json", &body.to_string())
     }
 
     /// Every contact folder is an address book whatever its depth: each
@@ -741,11 +736,11 @@ mod tests {
             );
             body["@odata.nextLink"] = json!(next);
         }
-        script::response(200, "application/json", &body.to_string())
+        http_script::response(200, "application/json", &body.to_string())
     }
 
     /// The request lines a server received, in order.
-    fn request_lines(requests: &script::Requests) -> Vec<String> {
+    fn request_lines(requests: &http_script::Requests) -> Vec<String> {
         let requests = requests.lock().unwrap();
         requests
             .iter()
@@ -779,5 +774,26 @@ mod tests {
         let lines = request_lines(&requests);
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert!(lines[0].contains("%24skip=4"), "{lines:?}");
+    }
+
+    /// A next link off the Graph origin, in a folder or a contact listing,
+    /// is refused, the credential never sent there.
+    #[test]
+    fn a_next_link_off_the_graph_origin_is_refused_unsent() {
+        let off = r#""@odata.nextLink":"https://evil.example.org/v1.0/me/contactFolders?$skip=1""#;
+        let page = |value: &str| {
+            let body = format!(r#"{{"value":[{value}],{off}}}"#);
+            http_script::response(200, "application/json", &body)
+        };
+
+        let folder = r#"{"id":"F1","displayName":"Friends"}"#;
+        let (mut backend, requests) = scripted(vec![page(folder)]);
+        assert!(backend.list_addressbooks().is_err());
+        assert_eq!(methods(&requests), ["GET"]);
+
+        let contact = r#"{"id":"C1","displayName":"Jane"}"#;
+        let (mut backend, requests) = scripted(vec![page(contact)]);
+        assert!(backend.list_cards("F1", 0, None).is_err());
+        assert_eq!(methods(&requests), ["GET"]);
     }
 }

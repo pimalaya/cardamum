@@ -6,7 +6,10 @@ use std::collections::BTreeMap;
 
 use anyhow::Result;
 use clap::Parser;
-use io_jmap::rfc9610::address_book::set::{JmapAddressBookSetArgs, JmapAddressBookUpdate};
+use io_jmap::{
+    client::JmapClient as _,
+    rfc9610::address_book::set::{JmapAddressBookSetArgs, JmapAddressBookUpdate},
+};
 use pimalaya_cli::printer::Printer;
 
 use crate::{
@@ -60,15 +63,15 @@ impl JmapAddressBookUpdateCommand {
 #[cfg(test)]
 mod tests {
     use clap::Parser;
-    use io_jmap::{client::JmapClientStd, rfc8620::session::JmapSession};
+    use io_jmap::rfc8620::session::JmapSession;
     use pimalaya_cli::printer::CapturePrinter;
     use secrecy::SecretString;
     use serde_json::{Value, json};
 
     use super::JmapAddressBookUpdateCommand;
     use crate::{
-        jmap::client::JmapClient,
-        script::{self, Script},
+        http_script::{self, Script},
+        jmap::client::{JmapClient, JmapHost},
     };
 
     /// An update prints the id alone, whatever the server answers: the
@@ -89,10 +92,10 @@ mod tests {
                 "accountId": "a1", "oldState": "s1", "newState": "s2",
                 "updated": {"b7": updated},
             }, "c0"]], "sessionState": "s"});
-            let response = script::response(200, "application/json", &body.to_string());
+            let response = http_script::response(200, "application/json", &body.to_string());
             let (script, _) = Script::new([response]);
             let auth = SecretString::from("Bearer token");
-            let client = JmapClient::new(JmapClientStd::from_parts(script, auth, session));
+            let client = JmapClient::new(JmapHost::from_parts(script, auth, session));
 
             let args = ["update", "b7", "-n", "Work"];
             let cmd = JmapAddressBookUpdateCommand::try_parse_from(args).unwrap();

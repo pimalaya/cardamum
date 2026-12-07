@@ -6,7 +6,7 @@ use core::fmt;
 
 use anyhow::Result;
 use clap::Parser;
-use io_vdir::item::VdirItemKind;
+use io_vdir::{client::VdirClient as _, item::VdirItemKind};
 use pimalaya_cli::{output::Bytes, printer::Printer};
 use schemars::JsonSchema;
 use serde::Serialize;
@@ -32,9 +32,9 @@ pub struct VdirItemGetCommand {
 }
 
 impl VdirItemGetCommand {
-    pub fn execute(self, printer: &mut impl Printer, client: VdirClient) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, mut client: VdirClient) -> Result<()> {
         let path = client.collection_path(&self.collection)?;
-        let item = client.get_item(path, &self.id)?;
+        let item = client.item_get(&path, &self.id)?;
         let contents = CardContents::new(item.contents);
 
         // NOTE: an item that is not UTF-8 goes out as its bytes in text,

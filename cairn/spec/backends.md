@@ -6,7 +6,7 @@ status: current
 
 # Backends
 
-Each backend is a `<Proto>Client` wrapper over the io-* `*Std` client (or, for the local stores, over the store handle), paired with a `src/<proto>/backend.rs` adapter implementing the unified operations and converting io-* results into the CLI's own shared types ([`Addressbook`](../../src/shared/addressbook/types.rs), [`Card`](../../src/shared/card/types.rs)). Cardamum owns these types: no aggregator library sits between it and the io-* crates, because the unified layer is a product decision with a single owner (the org's aggregator-retirement rule).
+Each backend is a `<Proto>Client` wrapper over cardamum's own host, which implements the library's client trait (for pimdir, over the store handle), paired with a `src/<proto>/backend.rs` adapter implementing the unified operations and converting io-* results into the CLI's own shared types ([`Addressbook`](../../src/shared/addressbook/types.rs), [`Card`](../../src/shared/card/types.rs)). Cardamum owns these types: no aggregator library sits between it and the io-* crates, because the unified layer is a product decision with a single owner (the org's aggregator-retirement rule).
 
 Every backend sits behind its own cargo feature (`carddav`, `jmap`, `msgraph`, `gpeople`, `vdir`, `pimdir`), so a build ships only the protocols it needs.
 
@@ -14,7 +14,7 @@ Every backend sits behind its own cargo feature (`carddav`, `jmap`, `msgraph`, `
 The shared adapters SHALL cover, per backend: `list_addressbooks`, `create_addressbook`, `update_addressbook`, `delete_addressbook`, `list_cards`, `get_card`, `create_card`, `update_card` and `delete_card`. A backend that cannot model an operation SHALL fail with a clear message naming the limit rather than emulating it or silently succeeding.
 
 ### Requirement: Network backends
-CardDAV, JMAP, Microsoft Graph and Google People SHALL each adapt their io-* high-level client. CardDAV reuses io-webdav's addressbook and card verbs over the resolved addressbook home set. JMAP reuses io-jmap's RFC 9610 `AddressBook` and `ContactCard` methods. Microsoft Graph maps contact folders, at every depth (each folder's `childFolders` listed in turn, every page read), to addressbooks, keyed by folder id and named by display name, over io-msgraph's `contact_folders` / `contacts` surface. Google People maps contact groups to addressbooks over io-people's `contactGroups` / `gpeople` surface.
+CardDAV, JMAP, Microsoft Graph and Google People SHALL each call the methods of their library's client trait (`WebdavClient`, `JmapClient`, `MsgraphClient`, `GpeopleClient`), implemented on cardamum's HTTP host. CardDAV reuses io-webdav's addressbook and card verbs over the resolved addressbook home set. JMAP reuses io-jmap's RFC 9610 `AddressBook` and `ContactCard` methods. Microsoft Graph maps contact folders, at every depth (each folder's `childFolders` listed in turn, every page read), to addressbooks, keyed by folder id and named by display name, over io-msgraph's `contact_folders` / `contacts` surface. Google People maps contact groups to addressbooks over io-people's `contactGroups` / `gpeople` surface.
 
 ### Requirement: A shared update never creates
 The unified `card update` and `addressbook update` SHALL fail when the target does not exist, rather than creating it. On a backend whose write verb is create-or-replace (CardDAV `PUT`, a filesystem write), the adapter SHALL establish that the target exists before writing: CardDAV reads the card's current version and guards the write with the ETag it returns, and vdir locates the item. An unknown id then fails on that read rather than creating anything. The wildcard `If-Match: *` SHALL NOT be used for this: RFC 9110 §13.1.1 defines it, but iCloud rejects it with `412` even for a resource that exists. A protocol-specific command SHALL keep its verb's native semantics instead: `carddav put` stays create-or-replace, gated only by the preconditions the caller passes.
@@ -94,7 +94,7 @@ The unified `card list` on JMAP SHALL ask the server the window it prints (`posi
 - THEN it exits 1 coded `card-not-found`, one `GET` sent and no `DELETE`
 
 ### Requirement: Local storage backends
-vdir and pimdir SHALL adapt io-vdir and io-pimdir. vdir stores each addressbook as an immediate subdirectory of `vdir.root` and each card as a `.vcf` file inside it, byte-faithfully. The unified card verbs (`card read`, `update`, `delete`) SHALL act on a `.vcf` item alone: an id naming an `.ics` item the collection also holds is `card-not-found`, as is an id no item can have (`a/b`), never read as a card, rewritten beside a `.vcf` or removed. A listed file opening no `BEGIN:VCARD` SHALL be a `card-unreadable` entry, not a row of nulls. pimdir is an offline cache a sync engine populates through io-pimdir, which holds both the store and the engine, and follows the cache requirements below.
+vdir SHALL call io-vdir's `VdirClient` trait, implemented on `VdirHost`; pimdir SHALL adapt io-pimdir's blocking client. vdir stores each addressbook as an immediate subdirectory of `vdir.root` and each card as a `.vcf` file inside it, byte-faithfully. The unified card verbs (`card read`, `update`, `delete`) SHALL act on a `.vcf` item alone: an id naming an `.ics` item the collection also holds is `card-not-found`, as is an id no item can have (`a/b`), never read as a card, rewritten beside a `.vcf` or removed. A listed file opening no `BEGIN:VCARD` SHALL be a `card-unreadable` entry, not a row of nulls. pimdir is an offline cache a sync engine populates through io-pimdir, which holds both the store and the engine, and follows the cache requirements below.
 
 ### Requirement: vdir refuses an unknown addressbook
 A vdir addressbook id SHALL name an addressbook only when it is one directory name, one path segment that is neither `.` nor `..` and holds no separator (a trailing one included), naming a directory under the home. Every vdir command naming another SHALL fail before anything is read or written, coded `addressbook-not-found`: `addressbook update`, `addressbook delete` and every `card` read and write with ``Addressbook `<id>` not found``, `vdir delete`, `vdir rename` and every `vdir item` command with ``Collection `<id>` not found``. A new name that is not one directory name SHALL be refused before anything is written: `addressbook create` and `vdir create` uncoded, the new name of `vdir rename` by io-vdir.
@@ -307,7 +307,7 @@ When the backend `auto` resolves to is one the build leaves out, the unified com
 The `[carddav]` block SHALL resolve the addressbook home set through one of two routes. `home` short-circuits all discovery and is used as the home set directly. `server` connects to the given context root, then walks current-user-principal (RFC 5397) and addressbook-home-set (RFC 6352). A block naming neither SHALL fail naming both.
 
 ### Requirement: account check proves a CardDAV home
-`account check` on a `[carddav]` block naming `home` SHALL send the home one authenticated `PROPFIND` of depth 0, asking for `DAV:resourcetype`, once connected, and SHALL fail the `carddav` row when it is refused, with the message and the code the `server` route's discovery fails with on the same answer: io-webdav's `WebDAV server returned HTTP <status>`, a 401 carrying no code and a 403 `permission-denied` ("A server's refusal carries its code"). The `home` route connects without a request, so nothing else in the check proves the credential. The request SHALL be the check's alone, the other commands sending none: the first request each sends is authenticated, so a refused credential fails it, and the `home` route exists to save the discovery round trips. The `server` route sends none either, its walk proving the credential.
+`account check` on a `[carddav]` block naming `home` SHALL send the home one authenticated `PROPFIND` of depth 0, asking for `DAV:resourcetype`, once connected, and SHALL fail the `carddav` row when it is refused, with the message and the code the `server` route's discovery fails with on the same answer: io-webdav's `WebDAV server returned HTTP <status>`, a 401 carrying no code and a 403 `permission-denied` ("A server's refusal carries its code"). The `home` route sends nothing, and opens no connection, until its first request, so nothing else in the check proves the credential. The request SHALL be the check's alone, the other commands sending none: the first request each sends is authenticated, so a refused credential fails it, and the `home` route exists to save the discovery round trips. The `server` route sends none either, its walk proving the credential.
 
 #### Scenario: A made-up token against a CardDAV home
 - GIVEN an account whose `carddav.home` names a server answering its token 401
@@ -315,7 +315,7 @@ The `[carddav]` block SHALL resolve the addressbook home set through one of two 
 - THEN it exits 3, the `carddav` row `ok: false`, `code` `null` and its `error` naming HTTP 401, as with `carddav.server` naming the same server
 
 ### Requirement: CardDAV probes a bare origin before walking
-Because a bare origin is not necessarily the context root (Fastmail serves contacts under `/dav/` and 404s everything else), the `server` route SHALL probe `.well-known/carddav` and follow its redirect before the principal walk whenever the server names no path and its scheme is `https` (the probe opens TLS, which a plain `http` port never answers), and SHALL follow it only when its target is `https`, ignoring any other with a warning: whoever serves the domain's web root would otherwise choose where the credential goes, `http` included. A `server` naming no scheme (no `://`) SHALL read as `https://` followed by it; one naming a scheme SHALL read as written, refused when it does not parse or names another scheme than `http` or `https`, never prefixed, so `https://host:99999` is refused rather than read as the host `https`.
+Because a bare origin is not necessarily the context root (Fastmail serves contacts under `/dav/` and 404s everything else), the `server` route SHALL probe `.well-known/carddav` and follow its redirect before the principal walk whenever the server names no path and its scheme is `https` (the probe opens TLS, which a plain `http` port never answers), and SHALL follow it only when its target is `https`, ignoring any other with a warning: whoever serves the domain's web root would otherwise choose where the credential goes, `http` included. A `server` naming no scheme (no `://`) SHALL read as `https://` followed by it; one naming a scheme SHALL read as written, refused when it does not parse or names another scheme than `http` or `https`, never prefixed, so `https://host:99999` is refused rather than read as the host `https`. The probe SHALL run on the account's HTTP host, as io-http's `http_well_known`, sending no credential, and SHALL read as a redirect a 301, 302, 303, 307 or 308 only.
 
 ### Requirement: A CardDAV id addresses its own resource
 An address book or card id a CardDAV command names SHALL be refused, before the account's secret is resolved or anything connects, when io-webdav refuses it (`rfc4918::check_collection_id`, `check_resource_id`: empty, or holding an empty, `.` or `..` segment once split on `/` and `\` and percent-decoded, an address book id's trailing slashes and an absolute id's leading one aside), such an id addressing the home set, its parent or the server root: an address book id coded `addressbook-not-found`, ``Addressbook `<id>` not found``, a card id coded `card-not-found`, ``Card `<id>` not found in address book `<book>` ``, io-webdav's reason in `sources`, as vdir refuses an id that is not one directory name. Every unified command naming one SHALL refuse it so (`addressbook update` and `delete`, `card list`, `read`, `add`, `update` and `delete`), and every `carddav` command (`propfind`, `proppatch`, `get`, `put`, `delete`, `report query`, `multiget`, `sync` and `raw`). The name of an address book to create, its id on CardDAV, SHALL be refused the same way, uncoded as vdir refuses a new name: `addressbook create` and `carddav mkcol` with ``Addressbook name `<name>` names no CardDAV collection``, or ``Addressbook name cannot be empty``.
@@ -345,10 +345,44 @@ That last case is why the rule exists rather than being an optimization. A serve
 
 A command that must read before the editor SHALL drop that connection before spawning the composer, so the write after it opens a fresh one. `card update -i` is the only such command: it reads the card to seed the editor with it.
 
-### Requirement: A closed CardDAV connection is reopened
-Every CardDAV request SHALL run through io-webdav's client: one of its methods, or `WebdavClientStd::run` for a request it has no method for (the `carddav report raw` REPORT, the `PROPFIND` `account check` sends a `carddav.home`). A request meeting a connection the server closed before answering it (a keep-alive timed out, `Connection: close`) is then sent again once on a fresh connection, as io-webdav sends its own. No command SHALL write to or read from the client's stream by hand.
+A host SHALL open no connection when it is built. A protocol command on Graph, on People or on a `carddav.home` therefore connects at its first request; JMAP and a `carddav.server` send their discovery when the client is built.
+
+### Requirement: A request lost with a reused connection is sent again only when it is safe
+Every request of a network backend SHALL run through the host: a method of the library's client trait, or the trait's `run` for a request it has no method for (the `carddav report raw` REPORT, the `PROPFIND` `account check` sends a `carddav.home`). A request whose reused connection is lost before any byte of its response SHALL be sent again once on a new connection when its method is safe (GET, HEAD, OPTIONS, TRACE, PROPFIND, REPORT), on CardDAV, JMAP, Graph and People alike. A write (PUT, DELETE, PROPPATCH, MKCOL, POST, PATCH) lost that way SHALL be written once and fail with the network error that lost it: its first attempt may have landed. No command SHALL write to or read from a connection by hand.
+
+#### Scenario: A card write lost with its connection
+- GIVEN a CardDAV server closing the connection as a `PUT` arrives on it
+- WHEN `cardamum card update` sends that `PUT`
+- THEN the command fails with the network error, the `PUT` written once
 
 #### Scenario: A raw report after the server closed the connection
 - GIVEN a CardDAV home set `/dav/` whose server closed the connection the client holds
 - WHEN `cardamum --json carddav report raw "My Book" '<x/>'` runs
 - THEN the REPORT is sent on that connection, then the same request on a fresh one, whose multistatus prints, where the command failed with `reached unexpected EOF`
+
+### Requirement: Network deadlines
+Every network host SHALL bound the connect to each resolved address, the TLS handshake, each read and each write at one minute, from one constant, src/net.rs `NET_TIMEOUT`. A deadline passing SHALL fail the command, and nothing SHALL be sent again for it.
+
+#### Scenario: A server that accepts and never answers
+- GIVEN a JMAP server accepting the connection and sending nothing
+- WHEN a command reaches it
+- THEN the command fails about one minute later, exit 1
+
+### Requirement: The HTTP host keeps one connection per origin and follows no redirect itself
+The HTTP host SHALL keep at most one idle connection per origin and SHALL check it before reusing it, opening another when the server closed it. It SHALL hand a 3xx back to the coroutine that sent the request and never follow it itself, and SHALL decide a redirect a coroutine asks about as that coroutine proposes: the JMAP session discovery follows one with the credential within its origin and stops at another, the CardDAV discoveries stop, the `.well-known/carddav` probe reports its target. Only a 301, 302, 303, 307 or 308 whose `Location` resolves is a redirect.
+
+#### Scenario: A REPL session outliving its connection
+- GIVEN a REPL session whose CardDAV server closed the idle connection
+- WHEN the next command writes a card
+- THEN the host finds the connection closed before writing, opens another and sends the write once
+
+### Requirement: A credential stays on its server's origins
+A credential SHALL go only to the origin the configuration names and to the origins that server's own session names. JMAP sends to `jmap.server`, then to the origins of the session it read there, a session read over `https` and naming another scheme being refused. Microsoft Graph and Google People send to their API origin alone: a page link, a delta link or a `request` URL off it SHALL be refused before anything is sent. CardDAV sends to the origin of `carddav.server` or `carddav.home`, or to the `https` target its `.well-known/carddav` probe was redirected to, and a discovery that would go on at another origin SHALL fail naming it.
+
+#### Scenario: A Graph page link naming another host
+- GIVEN Graph answering a folder listing whose `@odata.nextLink` names another host
+- WHEN `cardamum addressbook list` runs
+- THEN it fails, and nothing was sent to that host
+
+### Requirement: A vdir write is flushed and staged
+A card or a metadata file the vdir backend writes SHALL be staged on a temporary file named after fresh random bytes, flushed, renamed, and its directory flushed, before the write is reported done. A temporary file left behind SHALL never be replaced: the write fails naming it. A directory flush that fails SHALL fail the write although the item is already renamed in place, as io-vdir reports it, so a `card add` retried after such a failure, its id minted anew, may store the card twice.

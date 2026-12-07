@@ -1,0 +1,265 @@
+[
+  {
+    "host": "graph.microsoft.com",
+    "method": "GET",
+    "target": "/v1.0/me/contactFolders/F1/childFolders",
+    "prefix": true,
+    "body": {
+      "value": [
+        {
+          "id": "F2",
+          "displayName": "Child",
+          "parentFolderId": "F1"
+        }
+      ]
+    }
+  },
+  {
+    "host": "graph.microsoft.com",
+    "method": "GET",
+    "target": "/v1.0/me/contactFolders/F1/contacts/delta",
+    "prefix": true,
+    "body": {
+      "value": [
+        {
+          "id": "C1",
+          "displayName": "Jane Doe",
+          "givenName": "Jane",
+          "surname": "Doe",
+          "emailAddresses": [
+            {
+              "address": "jane@example.org",
+              "name": "Jane Doe"
+            }
+          ],
+          "changeKey": "K1"
+        },
+        {
+          "id": "C3",
+          "@removed": {
+            "reason": "deleted"
+          }
+        }
+      ],
+      "@odata.deltaLink": "https://graph.microsoft.com/v1.0/me/contactFolders/F1/contacts/delta?$deltatoken=D3"
+    }
+  },
+  {
+    "host": "graph.microsoft.com",
+    "method": "GET",
+    "target": "/v1.0/me/contactFolders/F1/contacts",
+    "prefix": true,
+    "body": {
+      "value": [
+        {
+          "id": "C1",
+          "displayName": "Jane Doe",
+          "givenName": "Jane",
+          "surname": "Doe",
+          "emailAddresses": [
+            {
+              "address": "jane@example.org",
+              "name": "Jane Doe"
+            }
+          ],
+          "businessPhones": [
+            "+33100000001"
+          ],
+          "jobTitle": "Engineer",
+          "companyName": "Acme",
+          "parentFolderId": "F1",
+          "changeKey": "K1"
+        },
+        {
+          "id": "C2",
+          "displayName": "John Smith",
+          "givenName": "John",
+          "surname": "Smith",
+          "emailAddresses": [
+            {
+              "address": "john@example.com"
+            }
+          ],
+          "parentFolderId": "F1",
+          "changeKey": "K2"
+        }
+      ]
+    }
+  },
+  {
+    "host": "graph.microsoft.com",
+    "method": "GET",
+    "target": "/v1.0/me/contactFolders/F1",
+    "prefix": true,
+    "body": {
+      "id": "F1",
+      "displayName": "Friends",
+      "parentFolderId": "F0"
+    }
+  },
+  {
+    "host": "graph.microsoft.com",
+    "method": "GET",
+    "target": "/v1.0/me/contactFolders",
+    "prefix": false,
+    "body": {
+      "value": [
+        {
+          "id": "F1",
+          "displayName": "Friends",
+          "parentFolderId": "F0"
+        },
+        {
+          "id": "F4",
+          "displayName": "Work",
+          "parentFolderId": "F0"
+        }
+      ]
+    }
+  },
+  {
+    "host": "graph.microsoft.com",
+    "method": "GET",
+    "target": "/v1.0/me/contacts/C1",
+    "prefix": true,
+    "body": {
+      "id": "C1",
+      "displayName": "Jane Doe",
+      "givenName": "Jane",
+      "surname": "Doe",
+      "emailAddresses": [
+        {
+          "address": "jane@example.org",
+          "name": "Jane Doe"
+        }
+      ],
+      "businessPhones": [
+        "+33100000001"
+      ],
+      "jobTitle": "Engineer",
+      "companyName": "Acme",
+      "parentFolderId": "F1",
+      "changeKey": "K1"
+    }
+  },
+  {
+    "host": "graph.microsoft.com",
+    "method": "GET",
+    "target": "/v1.0/me/contacts?",
+    "prefix": true,
+    "body": {
+      "value": [
+        {
+          "id": "C1",
+          "displayName": "Jane Doe",
+          "emailAddresses": [
+            {
+              "address": "jane@example.org"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "host": "graph.microsoft.com",
+    "method": "GET",
+    "target": "/v1.0/me",
+    "prefix": false,
+    "body": {
+      "id": "u1",
+      "displayName": "Oracle User",
+      "mail": "oracle@example.org",
+      "userPrincipalName": "oracle@example.org"
+    }
+  },
+  {
+    "host": "graph.microsoft.com",
+    "method": "PATCH",
+    "target": "/v1.0/me/contactFolders/F1",
+    "body": {
+      "id": "F1",
+      "displayName": "Renamed",
+      "parentFolderId": "F0"
+    }
+  },
+  {
+    "host": "graph.microsoft.com",
+    "method": "PATCH",
+    "target": "/v1.0/me/contacts/C1",
+    "body": {
+      "id": "C1",
+      "displayName": "Jane Doe",
+      "givenName": "Jane",
+      "surname": "Doe",
+      "jobTitle": "Chief",
+      "parentFolderId": "F1",
+      "changeKey": "K5"
+    }
+  },
+  {
+    "host": "graph.microsoft.com",
+    "method": "POST",
+    "target": "/v1.0/me/contactFolders/F1/contacts",
+    "status": 201,
+    "body": {
+      "id": "C9",
+      "displayName": "Bob Builder",
+      "emailAddresses": [
+        {
+          "address": "bob@example.org"
+        }
+      ],
+      "parentFolderId": "F1",
+      "changeKey": "K9"
+    }
+  },
+  {
+    "host": "graph.microsoft.com",
+    "method": "POST",
+    "target": "/v1.0/me/contactFolders",
+    "status": 201,
+    "body": {
+      "id": "F9",
+      "displayName": "Friends",
+      "parentFolderId": "F0"
+    }
+  },
+  {
+    "host": "graph.microsoft.com",
+    "method": "DELETE",
+    "target": "/v1.0/me/",
+    "prefix": true,
+    "status": 204,
+    "text": ""
+  },
+  {
+    "host": "graph.microsoft.com",
+    "method": "GET",
+    "target": "/v1.0/me/contactFolders?",
+    "prefix": true,
+    "body": {
+      "value": [
+        {
+          "id": "F1",
+          "displayName": "Friends",
+          "parentFolderId": "F0"
+        },
+        {
+          "id": "F4",
+          "displayName": "Work",
+          "parentFolderId": "F0"
+        }
+      ]
+    }
+  },
+  {
+    "host": "graph.microsoft.com",
+    "method": "GET",
+    "target": "/v1.0/me/contactFolders/",
+    "prefix": true,
+    "body": {
+      "value": []
+    }
+  }
+]

@@ -25,16 +25,18 @@ Each backend sits behind its own cargo feature, and a network backend needs a TL
 
 | Feature       | What it pulls in                                                     |
 |---------------|----------------------------------------------------------------------|
-| `carddav`     | io-webdav: the CardDAV backend                                       |
-| `jmap`        | io-jmap and the vcard-rs JSContact codec                             |
-| `msgraph`     | io-msgraph: the Microsoft Graph contacts API                         |
-| `gpeople`     | io-gpeople: the Google People API                                    |
-| `vdir`        | io-vdir: the local vdir home                                         |
-| `pimdir`      | io-pimdir: the local pimdir store                                    |
-| `rustls-ring` | the default TLS provider                                             |
-| `rustls-aws`  | Rustls with the aws-lc crypto provider                               |
-| `native-tls`  | the platform TLS stack                                               |
+| `carddav`     | io-webdav (`client`) on the HTTP host: the CardDAV backend          |
+| `jmap`        | io-jmap (`client`) on the HTTP host and the vcard-rs JSContact codec |
+| `msgraph`     | io-msgraph (`client`) on the HTTP host: the Graph contacts API       |
+| `gpeople`     | io-gpeople (`client`) on the HTTP host: the Google People API        |
+| `vdir`        | io-vdir (`client`) on pimalaya-stream's `FsHost`: the vdir home      |
+| `pimdir`      | io-pimdir: the local pimdir store, its own blocking client           |
+| `rustls-ring` | the default TLS provider, on pimalaya-stream alone                   |
+| `rustls-aws`  | Rustls with the aws-lc crypto provider, on pimalaya-stream alone     |
+| `native-tls`  | the platform TLS stack, on pimalaya-stream alone                     |
 | `vendored`    | SQLite and OpenSSL built from source rather than linked              |
+
+The four network features run io-http's layer over pimalaya-stream's `NetHost` (src/http.rs), the protocol crates taking their `client` feature and never `std`.
 
 The unified client is fully cfg-gated, so a change touching a feature gate or an import is checked against the feature matrix before it lands, the default build hiding what a single-backend build breaks. The CI `features` job runs clippy over every set, each backend alone included; locally:
 

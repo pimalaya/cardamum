@@ -11,8 +11,11 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::Parser;
+use io_free::io::Io;
+use io_http::coroutine::Http;
 use io_webdav::{
-    rfc4918::{GETETAG, collection_path, report::WebdavReport},
+    client::WebdavClient as _,
+    rfc4918::{GETETAG, WebdavMultistatus, collection_path, report::webdav_report},
     rfc6352::addressbook::ADDRESS_DATA,
 };
 use pimalaya_cli::{columns::Columns, printer::Printer, sanitize};
@@ -55,17 +58,26 @@ impl CarddavReportRawCommand {
         let body = read_xml(&self.xml)?;
 
         let home = client
+            .context
             .addressbook_home_set
             .clone()
             .ok_or_else(|| anyhow!("Addressbook home-set is not resolved"))?;
         let path = collection_path(home.path(), &self.addressbook_id);
-        let base_url = client.base_url.clone();
-        let user_agent = client.user_agent.clone();
-        let auth = client.auth().clone();
+        let base_url = client.context.base_url.clone();
+        let user_agent = client.context.user_agent.clone();
+        let http_auth = client.context.http_auth.clone();
 
-        let coroutine: WebdavReport =
-            WebdavReport::new(&base_url, &auth, &user_agent, &path, self.depth, body);
-        let multistatus = client.run(coroutine)?;
+        let io = Io::<Http>::new();
+        let report = webdav_report::<WebdavMultistatus, _>(
+            io,
+            &base_url,
+            http_auth.as_ref(),
+            &user_agent,
+            &path,
+            self.depth,
+            body,
+        );
+        let multistatus = client.run(report)?;
 
         printer.out(CarddavReportRawOutput {
             sync_token: multistatus.sync_token,
@@ -178,15 +190,14 @@ impl fmt::Display for CarddavReportRawOutput {
 
 #[cfg(test)]
 mod tests {
-    use io_webdav::{client::WebdavClientStd, rfc4918::WebdavAuth};
     use pimalaya_cli::{error::code_of, printer::CapturePrinter};
     use url::Url;
 
     use super::CarddavReportRawCommand;
     use crate::{
-        carddav::client::CarddavClient,
+        carddav::client::{CarddavClient, CarddavHost, propfind_home},
         error::{ErrorCode, code},
-        script::{self, Requests, Script},
+        http_script::{self, Requests, Script},
     };
 
     /// The card the server answers, each line ending in a CRLF.
@@ -215,7 +226,7 @@ END:VCARD&#13;
 
     /// The server's answer: [`MULTISTATUS`], status 207.
     fn multistatus() -> Vec<u8> {
-        script::response(207, "application/xml", MULTISTATUS)
+        http_script::response(207, "application/xml", MULTISTATUS)
     }
 
     /// A client whose home set is `/dav/`, over a server answering
@@ -229,8 +240,7 @@ END:VCARD&#13;
     fn client_over(script: Script) -> CarddavClient {
         let base = Url::parse("https://dav.example.org/").unwrap();
         let home = base.join("/dav/").unwrap();
-        let inner =
-            WebdavClientStd::from_parts(script, WebdavAuth::None, base, None, None, Some(home));
+        let inner = CarddavHost::from_parts(script, base, Some(home));
         CarddavClient::new(inner)
     }
 
@@ -281,14 +291,13 @@ END:VCARD&#13;
         }
     }
 
-    /// A REPORT meeting a connection the server closed (a keep-alive timed
-    /// out) is resent once on a fresh one, which answers it.
+    /// A REPORT meeting a kept connection the server closed (a keep-alive
+    /// timed out) is resent once on a fresh one, which answers it.
     #[test]
     fn a_raw_report_is_resent_after_the_server_closed_the_connection() {
-        let (closed, sent_closed) = script::closed();
-        let (fresh, sent_fresh) = Script::new([multistatus()]);
-        let mut client = client_over(closed);
-        client.set_reconnect(script::reconnect(fresh));
+        let (script, sent) = Script::new([multistatus(), Vec::new(), multistatus()]);
+        let mut client = client_over(script);
+        propfind_home(&mut client).unwrap();
 
         let mut printer = CapturePrinter::default();
         report("My Book").execute(&mut printer, client).unwrap();
@@ -296,12 +305,11 @@ END:VCARD&#13;
         let output = printer.into_single().unwrap();
         assert_eq!(output["responses"][0]["dataBytes"], CARD.len(), "{output}");
 
-        let sent_closed = sent_closed.lock().unwrap();
-        let sent_fresh = sent_fresh.lock().unwrap();
-        assert_eq!(sent_fresh.len(), 1);
-        assert_eq!(*sent_fresh, *sent_closed);
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 3);
+        assert_eq!(sent[2], sent[1]);
 
-        let request = String::from_utf8_lossy(&sent_fresh[0]);
+        let request = String::from_utf8_lossy(&sent[2]);
         assert!(
             request.starts_with("REPORT /dav/My%20Book/ HTTP/1.1\r\n"),
             "{request}"
@@ -313,7 +321,7 @@ END:VCARD&#13;
     /// `permission-denied`, its message io-webdav's.
     #[test]
     fn a_refused_raw_report_is_coded() {
-        let (script, _) = Script::new([script::response(403, "text/plain", "Forbidden")]);
+        let (script, _) = Script::new([http_script::response(403, "text/plain", "Forbidden")]);
         let mut printer = CapturePrinter::default();
         let err = report("book")
             .execute(&mut printer, client_over(script))

@@ -1,8 +1,8 @@
 //! # cardamum
 //!
 //! CLI to manage contacts. It writes no protocol or storage logic of its
-//! own: it drives the sans-I/O io-* libraries below it, consuming their
-//! blocking clients and rendering what they return.
+//! own: it is an io-free host, running the coroutines of the sans-I/O io-*
+//! libraries below it on hosts of its own and rendering what they return.
 //!
 //! ## Layout
 //!
@@ -44,6 +44,13 @@
 //! io-msgraph, people over io-gpeople, vdir over io-vdir and pimdir over
 //! io-pimdir, each behind its own cargo feature.
 //!
+//! The hosts: [`http`] runs io-http's layer over pimalaya-stream's
+//! `NetHost`, one connection per origin, and serves the four network
+//! backends, each implementing its library's client trait over the context
+//! it gives the host; [`vdir::host`] answers io-vdir's filesystem requests
+//! with pimalaya-stream's `FsHost`; [`net`] holds their one deadline.
+//! io-pimdir's blocking client does its own I/O, as before.
+//!
 //! The cross-backend layer is owned here, not by a per-domain
 //! aggregator crate, per the org's aggregator-retirement decision: the
 //! interface aggregates, the protocol crates stay leaf libraries, and a
@@ -78,15 +85,13 @@ mod config;
 mod error;
 #[cfg(feature = "gpeople")]
 mod gpeople;
-#[cfg(feature = "jmap")]
-mod jmap;
-mod json_schema;
-mod mcp;
-#[cfg(feature = "msgraph")]
-mod msgraph;
-#[cfg(feature = "pimdir")]
-mod pimdir;
-mod repl;
+#[cfg(any(
+    feature = "carddav",
+    feature = "gpeople",
+    feature = "jmap",
+    feature = "msgraph"
+))]
+mod http;
 #[cfg(all(
     test,
     any(
@@ -96,7 +101,23 @@ mod repl;
         feature = "msgraph"
     )
 ))]
-mod script;
+mod http_script;
+#[cfg(feature = "jmap")]
+mod jmap;
+mod json_schema;
+mod mcp;
+#[cfg(feature = "msgraph")]
+mod msgraph;
+#[cfg(any(
+    feature = "carddav",
+    feature = "gpeople",
+    feature = "jmap",
+    feature = "msgraph"
+))]
+mod net;
+#[cfg(feature = "pimdir")]
+mod pimdir;
+mod repl;
 mod session;
 mod shared;
 #[cfg(feature = "vdir")]

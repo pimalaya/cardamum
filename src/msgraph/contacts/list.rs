@@ -4,7 +4,10 @@
 
 use anyhow::Result;
 use clap::Parser;
-use io_msgraph::v1::rest::users::contacts::{MsgraphContact, list::MsgraphContactsListParams};
+use io_msgraph::v1::{
+    client::MsgraphClient as _,
+    rest::users::contacts::{MsgraphContact, list::MsgraphContactListParams},
+};
 use pimalaya_cli::{clap::args::PageTokenArg, output::Paginated, printer::Printer};
 
 use crate::msgraph::{
@@ -54,7 +57,7 @@ impl MsgraphContactListCommand {
         let page = match &self.page_token.token {
             Some(link) => client.page_get::<MsgraphContact>(link, None)?,
             None => {
-                let params = MsgraphContactsListParams {
+                let params = MsgraphContactListParams {
                     top: self.top,
                     select: self.select.as_deref(),
                     filter: self.filter.as_deref(),
@@ -62,7 +65,7 @@ impl MsgraphContactListCommand {
                 };
 
                 client
-                    .contacts_list(self.folder.as_deref(), &params)
+                    .contact_list(self.folder.as_deref(), &params)
                     .map_err(folder_refusal)?
             }
         }

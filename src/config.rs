@@ -427,9 +427,8 @@ pub struct JmapConfig {
     /// ALPN identifiers offered during the TLS handshake, `["http/1.1"]`
     /// by default since JMAP rides on HTTP/1.1.
     ///
-    /// An empty list skips ALPN negotiation. Only rustls reads it,
-    /// `native-tls` ignores ALPN.
-    #[serde(default = "io_jmap::client::JmapClientStd::default_alpn")]
+    /// An empty list skips ALPN negotiation, under each TLS provider.
+    #[serde(default = "default_http_alpn")]
     pub alpn: Vec<String>,
     /// Proxy the connection goes through, falling back to the account one
     /// and then to the `all_proxy`/`https_proxy` environment variables.
@@ -474,8 +473,7 @@ pub struct MsgraphConfig {
     /// ALPN identifiers offered during the TLS handshake, `["http/1.1"]`
     /// by default since the Graph API rides on HTTP/1.1.
     ///
-    /// An empty list skips ALPN negotiation. Only rustls reads it,
-    /// `native-tls` ignores ALPN.
+    /// An empty list skips ALPN negotiation, under each TLS provider.
     #[serde(default = "default_http_alpn")]
     pub alpn: Vec<String>,
     /// Proxy the connection goes through, falling back to the account one
@@ -512,8 +510,7 @@ pub struct GpeopleConfig {
     /// ALPN identifiers offered during the TLS handshake, `["http/1.1"]`
     /// by default since the People API rides on HTTP/1.1.
     ///
-    /// An empty list skips ALPN negotiation. Only rustls reads it,
-    /// `native-tls` ignores ALPN.
+    /// An empty list skips ALPN negotiation, under each TLS provider.
     #[serde(default = "default_http_alpn")]
     pub alpn: Vec<String>,
     /// Proxy the connection goes through, falling back to the account one
@@ -534,7 +531,12 @@ pub struct GpeopleAuthConfig {
     pub token: Secret,
 }
 
-#[cfg(any(feature = "carddav", feature = "msgraph", feature = "gpeople"))]
+#[cfg(any(
+    feature = "carddav",
+    feature = "gpeople",
+    feature = "jmap",
+    feature = "msgraph"
+))]
 fn default_http_alpn() -> Vec<String> {
     vec![String::from("http/1.1")]
 }

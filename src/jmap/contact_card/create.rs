@@ -6,7 +6,10 @@ use std::collections::BTreeMap;
 
 use anyhow::Result;
 use clap::Parser;
-use io_jmap::rfc9610::contact_card::{JmapContactCard, set::JmapContactCardSetArgs};
+use io_jmap::{
+    client::JmapClient as _,
+    rfc9610::contact_card::{JmapContactCard, set::JmapContactCardSetArgs},
+};
 use pimalaya_cli::printer::Printer;
 
 use crate::jmap::{

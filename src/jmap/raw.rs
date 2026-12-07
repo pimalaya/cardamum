@@ -6,6 +6,7 @@
 
 use anyhow::{Context, Result};
 use io_jmap::{
+    client::JmapClient as _,
     rfc8620::{JMAP_CORE_CAPABILITY, error::JmapMethodError, request::JmapRequest},
     rfc9610::JMAP_CONTACTS_CAPABILITY,
 };
@@ -57,7 +58,7 @@ pub fn get(client: &mut JmapClient, object: &str, ids: Option<Vec<String>>) -> R
         method_calls: vec![(format!("{object}/get"), args, String::from("c0"))],
         created_ids: None,
     };
-    let response = client.send_raw(request)?;
+    let response = client.raw(request)?;
 
     let Some((name, args, _)) = response.method_responses.into_iter().next() else {
         anyhow::bail!("The JMAP server answered no {object}/get");

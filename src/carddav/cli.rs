@@ -98,16 +98,15 @@ impl CarddavCommand {
 #[cfg(test)]
 mod tests {
     use clap::{CommandFactory, Parser};
-    use io_webdav::{client::WebdavClientStd, rfc4918::WebdavAuth};
     use pimalaya_cli::{error::partial_outcome_of, printer::CapturePrinter};
     use serde_json::{Value, json};
     use url::Url;
 
     use super::CarddavCommand;
     use crate::{
-        carddav::client::CarddavClient,
+        carddav::client::{CarddavClient, CarddavHost},
         cli::{Cli, Command},
-        script::{self, Script},
+        http_script::{self, Script},
     };
 
     /// Runs `cardamum carddav <args>` over a CardDAV server answering
@@ -116,8 +115,7 @@ mod tests {
         let (script, _) = Script::new(responses);
         let base = Url::parse("https://dav.example.org/").unwrap();
         let home = base.join("/dav/").unwrap();
-        let inner =
-            WebdavClientStd::from_parts(script, WebdavAuth::None, base, None, None, Some(home));
+        let inner = CarddavHost::from_parts(script, base, Some(home));
         let line = ["cardamum", "carddav"]
             .into_iter()
             .chain(args.iter().copied());
@@ -133,7 +131,7 @@ mod tests {
     /// `refusal`, coded `card-not-found` as the failure was, and exits 3.
     #[test]
     fn a_missing_card_is_the_result() {
-        let response = script::response(404, "text/plain", "Not Found");
+        let response = http_script::response(404, "text/plain", "Not Found");
         let (result, printed) = run(&["get", "book", "c1.vcf"], vec![response]);
 
         let err = result.unwrap_err();
@@ -152,7 +150,7 @@ mod tests {
     /// `permission-denied`.
     #[test]
     fn a_forbidden_delete_is_the_result() {
-        let response = script::response(403, "text/plain", "Forbidden");
+        let response = http_script::response(403, "text/plain", "Forbidden");
         let (result, printed) = run(&["delete", "book", "c1.vcf"], vec![response]);
 
         let err = result.unwrap_err();

@@ -7,7 +7,9 @@ use core::fmt;
 
 use anyhow::Result;
 use clap::Parser;
-use io_msgraph::v1::rest::users::contacts::delta::MsgraphContactDelta;
+use io_msgraph::v1::{
+    client::MsgraphClient as _, rest::users::contacts::delta::MsgraphContactDelta,
+};
 use pimalaya_cli::{
     clap::args::PageTokenArg,
     fields::Fields,
@@ -67,9 +69,9 @@ impl MsgraphContactDeltaCommand {
     pub fn execute(self, printer: &mut impl Printer, mut client: MsgraphClient) -> Result<()> {
         let link = self.page_token.token.as_ref().or(self.delta_link.as_ref());
         let page = match link {
-            Some(link) => client.contacts_delta_from_link(link)?,
+            Some(link) => client.contact_delta_from_link(link)?,
             None => client
-                .contacts_delta(self.folder.as_deref(), self.select.as_deref())
+                .contact_delta(self.folder.as_deref(), self.select.as_deref())
                 .map_err(folder_refusal)?,
         }
         .response;

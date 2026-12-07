@@ -5,7 +5,10 @@
 
 use anyhow::Result;
 use clap::Parser;
-use io_jmap::rfc9610::contact_card::query::{JmapContactCardFilter, JmapContactCardQueryOptions};
+use io_jmap::{
+    client::JmapClient as _,
+    rfc9610::contact_card::query::{JmapContactCardFilter, JmapContactCardQueryOptions},
+};
 use pimalaya_cli::{clap::args::PageTokenArg, output::Paginated, printer::Printer};
 
 use crate::{
@@ -97,15 +100,15 @@ fn query_page_follows(total: Option<u64>, listed: u64, next: u64, limit: Option<
 #[cfg(test)]
 mod tests {
     use clap::Parser;
-    use io_jmap::{client::JmapClientStd, rfc8620::session::JmapSession};
+    use io_jmap::rfc8620::session::JmapSession;
     use pimalaya_cli::printer::CapturePrinter;
     use secrecy::SecretString;
     use serde_json::{Value, json};
 
     use super::{JmapContactCardQueryCommand, query_page_follows};
     use crate::{
-        jmap::client::JmapClient,
-        script::{self, Requests, Script},
+        http_script::{self, Requests, Script},
+        jmap::client::{JmapClient, JmapHost},
     };
 
     /// The client over a JMAP server answering a query at `position` with
@@ -131,10 +134,10 @@ mod tests {
                 "accountId": "a1", "state": "s1", "notFound": [], "list": cards,
             }, "c1"],
         ], "sessionState": "s"});
-        let response = script::response(200, "application/json", &body.to_string());
+        let response = http_script::response(200, "application/json", &body.to_string());
         let (script, requests) = Script::new([response]);
         let auth = SecretString::from("Bearer token");
-        let inner = JmapClientStd::from_parts(script, auth, session);
+        let inner = JmapHost::from_parts(script, auth, session);
 
         (JmapClient::new(inner), requests)
     }

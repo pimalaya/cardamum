@@ -5,7 +5,7 @@
 
 use anyhow::Result;
 use clap::Parser;
-use io_webdav::rfc4918::typed::WebdavUnreadableEntry;
+use io_webdav::{client::WebdavClient as _, rfc4918::typed::WebdavUnreadableEntry};
 use pimalaya_cli::printer::Printer;
 
 use crate::{
@@ -41,7 +41,7 @@ pub struct CarddavReportMultigetCommand {
 impl CarddavReportMultigetCommand {
     pub fn execute(self, printer: &mut impl Printer, mut client: CarddavClient) -> Result<()> {
         let ids: Vec<&str> = self.card_ids.iter().map(String::as_str).collect();
-        let ok = client.multiget_cards(&self.addressbook_id, &ids)?;
+        let ok = client.card_multiget(&self.addressbook_id, &ids)?;
 
         let output = CarddavCardEntriesOutput {
             rows: ok.cards.into_iter().map(EntryRow::from).collect(),

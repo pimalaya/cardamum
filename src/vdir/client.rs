@@ -1,7 +1,7 @@
 //! # Vdir client
 //!
-//! Wraps [`io_vdir::client::VdirClient`], resolving collection names to
-//! their paths under the vdir root.
+//! Wraps cardamum's [`VdirHost`], resolving collection names to their
+//! paths under the vdir root.
 
 use std::{
     fs,
@@ -11,7 +11,7 @@ use std::{
 
 use anyhow::{Result, anyhow};
 use io_vdir::{
-    client::{VdirClient as Inner, VdirClientError},
+    client::{VdirClient as VdirClientMethods, VdirClientError},
     item::{
         copy::VdirItemCopyError, delete::VdirItemDeleteError, get::VdirItemGetError,
         locate::VdirItemLocateError, r#move::VdirItemMoveError,
@@ -23,17 +23,18 @@ use pimalaya_cli::error::CodedError;
 use crate::{
     config::{AccountConfig, VdirConfig},
     error::ErrorCode,
+    vdir::host::VdirHost,
 };
 
 /// The vdir client a command runs against.
 pub struct VdirClient {
-    inner: Inner,
+    inner: VdirHost,
 }
 
 impl VdirClient {
     /// Opens the client rooted at the configured home directory.
     pub fn new(config: VdirConfig) -> Self {
-        let inner = Inner::new(config.root);
+        let inner = VdirHost::new(config.root);
         Self { inner }
     }
 
@@ -89,20 +90,20 @@ pub(crate) fn check_rename_target_absent(root: &VdirPath, id: &str, new_id: &str
 /// holds an item of that id already, coded `item-duplicate`: io-vdir
 /// replaces the target's file, and its card would be lost.
 pub(crate) fn check_item_absent(
-    client: &VdirClient,
+    client: &mut VdirClient,
     target: &VdirPath,
     target_name: &str,
     id: &str,
     verb: &str,
 ) -> Result<()> {
-    match client.locate_item(target.clone(), id) {
+    match client.item_locate(target, id) {
         Ok(_) => {
             let message = format!(
                 "Cannot {verb} item `{id}` into `{target_name}`: it holds an item of that id already"
             );
             Err(CodedError::new(ErrorCode::ItemDuplicate, message).into())
         }
-        Err(VdirClientError::VdirItemLocate(VdirItemLocateError::NotFound(_))) => Ok(()),
+        Err(VdirClientError::ItemLocate(VdirItemLocateError::NotFound(_))) => Ok(()),
         Err(err) => Err(err.into()),
     }
 }
@@ -120,7 +121,7 @@ pub(crate) fn is_dir_name(id: &str) -> bool {
 }
 
 impl Deref for VdirClient {
-    type Target = Inner;
+    type Target = VdirHost;
 
     fn deref(&self) -> &Self::Target {
         &self.inner
@@ -150,11 +151,11 @@ pub fn build_vdir_client(name: String, mut account_config: AccountConfig) -> Res
 /// CardDAV and calendula code it.
 pub(crate) fn missing_code(cause: &(dyn std::error::Error + 'static)) -> Option<ErrorCode> {
     let locate = match cause.downcast_ref::<VdirClientError>()? {
-        VdirClientError::VdirItemLocate(err)
-        | VdirClientError::VdirItemGet(VdirItemGetError::Locate(err))
-        | VdirClientError::VdirItemDelete(VdirItemDeleteError::Locate(err))
-        | VdirClientError::VdirItemCopy(VdirItemCopyError::Locate(err))
-        | VdirClientError::VdirItemMove(VdirItemMoveError::Locate(err)) => err,
+        VdirClientError::ItemLocate(err)
+        | VdirClientError::ItemGet(VdirItemGetError::Locate(err))
+        | VdirClientError::ItemDelete(VdirItemDeleteError::Locate(err))
+        | VdirClientError::ItemCopy(VdirItemCopyError::Locate(err))
+        | VdirClientError::ItemMove(VdirItemMoveError::Locate(err)) => err,
         _ => return None,
     };
 

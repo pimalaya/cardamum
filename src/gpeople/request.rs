@@ -5,7 +5,10 @@
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
-use io_gpeople::v1::send::{GPEOPLE_API_BASE, GpeopleSend, GpeopleSendOutput};
+use io_gpeople::v1::{
+    client::GpeopleClient as _,
+    send::{GPEOPLE_API_BASE, gpeople_request, gpeople_request_json},
+};
 use pimalaya_cli::{error::request_origin, printer::Printer};
 use serde_json::Value;
 use url::Url;
@@ -34,21 +37,20 @@ pub struct GpeopleRequestCommand {
 impl GpeopleRequestCommand {
     pub fn execute(self, printer: &mut impl Printer, mut client: GpeopleClient) -> Result<()> {
         let url = resolve_url(&self.path)?;
-        let auth = client.auth.clone();
+        let auth = client.http_auth().clone();
 
-        let send: GpeopleSend<Value> = match self.method.to_ascii_uppercase().as_str() {
-            "GET" => GpeopleSend::get(&auth, url),
-            "DELETE" => GpeopleSend::delete(&auth, url),
-            "POST" => GpeopleSend::post_json(&auth, url, &parse_body(self.body.as_deref())?)?,
-            "PUT" => GpeopleSend::put_json(&auth, url, &parse_body(self.body.as_deref())?)?,
-            "PATCH" => GpeopleSend::patch_json(&auth, url, &parse_body(self.body.as_deref())?)?,
+        let method = self.method.to_ascii_uppercase();
+        let request = match method.as_str() {
+            "GET" | "DELETE" => gpeople_request(&auth, &method, url)?,
+            "POST" | "PUT" | "PATCH" => {
+                let body = parse_body(self.body.as_deref())?;
+                gpeople_request_json(&auth, &method, url, &body)?
+            }
             other => bail!("Unsupported method `{other}` (use get/post/put/patch/delete)"),
         };
-        let out: GpeopleSendOutput<Value> = client.run(send)?;
+        let response: Value = client.raw(request)?;
 
-        printer.out(RawJsonOutput {
-            response: out.response,
-        })
+        printer.out(RawJsonOutput { response })
     }
 }
 

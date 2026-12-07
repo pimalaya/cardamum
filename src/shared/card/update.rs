@@ -204,7 +204,6 @@ impl fmt::Display for CardUpdatedOutput {
 mod tests {
     use anyhow::Result;
     use clap::Parser;
-    use io_msgraph::v1::client::MsgraphClientStd;
     use pimalaya_cli::{output::Bytes, printer::Printer};
     use serde::Serialize;
     use serde_json::{Value, json};
@@ -213,8 +212,8 @@ mod tests {
     use crate::{
         backend::Backend,
         config::{AccountConfig, Config},
-        msgraph::backend::MsgraphBackend,
-        script::{self, Script},
+        http_script::{self, Script},
+        msgraph::{backend::MsgraphBackend, client::MsgraphHost},
         shared::client::AddressbookClient,
     };
 
@@ -243,8 +242,8 @@ mod tests {
     #[test]
     fn a_graph_update_without_if_match_sends_one_plain_patch() {
         let contact = r#"{"id":"AAMk","changeKey":"k1","displayName":"Ada"}"#;
-        let answer = || script::response(200, "application/json", contact);
-        let folders = || script::response(200, "application/json", r#"{"value":[]}"#);
+        let answer = || http_script::response(200, "application/json", contact);
+        let folders = || http_script::response(200, "application/json", r#"{"value":[]}"#);
         let (script, requests) = Script::new([answer(), folders(), answer(), folders(), answer()]);
 
         let account = AccountConfig {
@@ -255,7 +254,7 @@ mod tests {
             AddressbookClient::new(Config::default(), "work".into(), account, Backend::Auto)
                 .unwrap();
         client.open_msgraph(MsgraphBackend {
-            inner: MsgraphClientStd::new(script, "token", Default::default()),
+            inner: MsgraphHost::scripted_me(script, "token"),
         });
 
         let mut out = Captured::default();

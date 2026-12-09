@@ -12,12 +12,8 @@ use pimalaya_cli::{
     account::{AccountListOutput, AccountRow},
     printer::Printer,
 };
-use pimalaya_config::toml::TomlConfig;
 
-use crate::{
-    backend::is_built,
-    config::{AccountConfig, Config},
-};
+use crate::{backend::is_built, boot, config::AccountConfig};
 
 /// List all accounts declared in the configuration.
 ///
@@ -34,7 +30,7 @@ pub struct AccountListCommand;
 
 impl AccountListCommand {
     pub fn execute(self, printer: &mut impl Printer, config_paths: &[PathBuf]) -> Result<()> {
-        let config = Config::load(config_paths)?;
+        let config = boot::load(config_paths)?;
 
         let mut accounts: Vec<AccountRow> = config
             .accounts

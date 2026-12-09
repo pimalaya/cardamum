@@ -6,7 +6,7 @@ use core::fmt;
 
 use anyhow::{Result, anyhow};
 use clap::Parser;
-use io_jmap::{client::JmapClient as _, rfc8620::session::JmapSession};
+use io_jmap::rfc8620::session::JmapSession;
 use pimalaya_cli::{fields::Fields, printer::Printer, sanitize};
 use schemars::JsonSchema;
 use serde::Serialize;
@@ -22,7 +22,9 @@ pub struct JmapSessionGetCommand;
 impl JmapSessionGetCommand {
     pub fn execute(self, printer: &mut impl Printer, client: JmapClient) -> Result<()> {
         let session = client
-            .session()
+            .state
+            .session
+            .as_ref()
             .ok_or_else(|| anyhow!("JMAP session is not available"))?
             .as_ref()
             .clone();

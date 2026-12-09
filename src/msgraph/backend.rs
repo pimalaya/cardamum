@@ -1,7 +1,7 @@
 //! # Microsoft Graph backend
 //!
 //! The Graph arm of the unified-API client, mapping the addressbook and card
-//! operations onto [`io_msgraph::v1::client::MsgraphClient`] calls and
+//! operations onto [`io_msgraph::v1::client::MsgraphRun`] commands and
 //! projecting contacts onto vCard documents through io-msgraph's `vcard`
 //! feature.
 //!
@@ -18,20 +18,21 @@ use std::collections::VecDeque;
 
 use anyhow::{Error, Result, bail};
 use io_msgraph::v1::{
-    client::{MsgraphClient as _, MsgraphClientError},
+    client::MsgraphRun,
     rest::users::{
         contact_folders::{MsgraphContactFolder, list::MsgraphContactFolderListParams},
         contacts::{
             MsgraphContact, list::MsgraphContactListParams, vcard::MSGRAPH_CONTACT_STASH_EXPAND,
         },
     },
+    send::MsgraphSendError,
 };
 use pimalaya_config::secret::SecretResolver;
 
 use crate::{
-    config::{MsgraphConfig, ProxyConfig},
+    config::MsgraphConfig,
     error,
-    msgraph::client::{MsgraphHost, is_folder_taken, is_missing},
+    msgraph::client::{MsgraphClient, is_folder_taken, is_missing},
     shared::{
         addressbook::{Addressbook, AddressbookDiff},
         card::{Card, CardUpdateOutcome},
@@ -45,7 +46,7 @@ pub const CONTACTS_FOLDER: &str = "contacts";
 
 /// Microsoft Graph backend of the unified-API client.
 pub struct MsgraphBackend {
-    pub inner: MsgraphHost,
+    pub inner: MsgraphClient,
 }
 
 impl MsgraphBackend {
@@ -54,10 +55,7 @@ impl MsgraphBackend {
     /// The credential is resolved through `resolver`, so an account naming
     /// one credential command from several of its backends spawns it once.
     pub fn new(config: MsgraphConfig, resolver: &mut SecretResolver) -> Result<Self> {
-        let token = resolver.resolve(config.auth.token)?;
-        let tls = config.tls.into_tls(config.alpn);
-        let proxy = ProxyConfig::resolve(config.proxy, resolver)?;
-        let inner = MsgraphHost::connect(&token, config.user_id, tls, proxy);
+        let inner = MsgraphClient::open(config, resolver)?;
         Ok(Self { inner })
     }
 
@@ -81,10 +79,16 @@ impl MsgraphBackend {
 
         while let Some(parent) = parents.pop_front() {
             let mut page = match parent {
-                None => self.inner.contact_folder_list(&params)?.response,
+                None => {
+                    self.inner
+                        .app
+                        .msgraph_contact_folder_list(&mut self.inner.session, &params)?
+                        .response
+                }
                 Some(id) => {
                     self.inner
-                        .contact_child_folder_list(&id, &params)
+                        .app
+                        .msgraph_contact_child_folder_list(&mut self.inner.session, &id, &params)
                         .map_err(|err| folder_error(&id, err))?
                         .response
                 }
@@ -138,7 +142,11 @@ impl MsgraphBackend {
             display_name: name.to_string(),
             ..Default::default()
         };
-        let created = match self.inner.contact_folder_create(&folder) {
+        let created = match self
+            .inner
+            .app
+            .msgraph_contact_folder_create(&mut self.inner.session, &folder)
+        {
             Ok(created) => created.response,
             Err(err) if is_folder_taken(&err) => {
                 return Err(error::addressbook_duplicate(name, err.into()));
@@ -170,7 +178,8 @@ impl MsgraphBackend {
             ..Default::default()
         };
         self.inner
-            .contact_folder_update(id, &folder)
+            .app
+            .msgraph_contact_folder_update(&mut self.inner.session, id, &folder)
             .map_err(|err| folder_error(id, err))?;
 
         Ok(())
@@ -184,7 +193,8 @@ impl MsgraphBackend {
         }
 
         self.inner
-            .contact_folder_delete(id)
+            .app
+            .msgraph_contact_folder_delete(&mut self.inner.session, id)
             .map_err(|err| folder_error(id, err))?;
         Ok(())
     }
@@ -211,7 +221,8 @@ impl MsgraphBackend {
 
         let mut current = self
             .inner
-            .contact_list(folder(addressbook_id), &params)
+            .app
+            .msgraph_contact_list(&mut self.inner.session, folder(addressbook_id), &params)
             .map_err(|err| folder_error(addressbook_id, err))?
             .response;
 
@@ -253,7 +264,8 @@ impl MsgraphBackend {
     ) -> Result<MsgraphContact> {
         let contact = self
             .inner
-            .contact_get(card_id, expand)
+            .app
+            .msgraph_contact_get(&mut self.inner.session, card_id, expand)
             .map_err(|err| card_error(addressbook_id, card_id, err))?
             .response;
         let parent = contact.parent_folder_id.as_deref();
@@ -266,7 +278,11 @@ impl MsgraphBackend {
                     select: Some("parentFolderId"),
                     ..Default::default()
                 };
-                let folders = self.inner.contact_folder_list(&params)?.response;
+                let folders = self
+                    .inner
+                    .app
+                    .msgraph_contact_folder_list(&mut self.inner.session, &params)?
+                    .response;
 
                 match folders.value.first() {
                     Some(folder) => {
@@ -301,7 +317,8 @@ impl MsgraphBackend {
 
         let created = self
             .inner
-            .contact_create(folder(addressbook_id), &contact)
+            .app
+            .msgraph_contact_create(&mut self.inner.session, folder(addressbook_id), &contact)
             .map_err(|err| folder_error(addressbook_id, err))?
             .response;
 
@@ -337,7 +354,8 @@ impl MsgraphBackend {
 
         let contact = MsgraphContact::update_from_vcard(&vcard, &base_vcard)?;
         self.inner
-            .contact_update(card_id, &contact)
+            .app
+            .msgraph_contact_update(&mut self.inner.session, card_id, &contact)
             .map_err(|err| card_error(addressbook_id, card_id, err))?;
 
         Ok(CardUpdateOutcome::default())
@@ -364,7 +382,8 @@ impl MsgraphBackend {
         }
 
         self.inner
-            .contact_delete(card_id)
+            .app
+            .msgraph_contact_delete(&mut self.inner.session, card_id)
             .map_err(|err| card_error(addressbook_id, card_id, err))?;
         Ok(())
     }
@@ -400,7 +419,7 @@ fn into_vcard_text(contents: Vec<u8>) -> Result<String> {
 
 /// The failure of a request on the contact `card_id`, `card-not-found`
 /// when Graph holds no such contact.
-fn card_error(addressbook_id: &str, card_id: &str, err: MsgraphClientError) -> Error {
+fn card_error(addressbook_id: &str, card_id: &str, err: MsgraphSendError) -> Error {
     match is_missing(&err) {
         true => error::card_not_found(addressbook_id, card_id, err.into()),
         false => err.into(),
@@ -410,7 +429,7 @@ fn card_error(addressbook_id: &str, card_id: &str, err: MsgraphClientError) -> E
 /// The failure of a request on the contact folder `id`,
 /// `addressbook-not-found` naming it when Graph holds no such folder or
 /// the id cannot name one, Graph's answer in `sources`.
-fn folder_error(id: &str, err: MsgraphClientError) -> Error {
+fn folder_error(id: &str, err: MsgraphSendError) -> Error {
     match is_missing(&err) {
         true => error::addressbook_not_found(id, err.into()),
         false => err.into(),
@@ -422,7 +441,7 @@ mod tests {
     use pimalaya_cli::error::{code_of, with_code};
     use serde_json::json;
 
-    use super::{CONTACTS_FOLDER, MsgraphBackend, MsgraphHost};
+    use super::{CONTACTS_FOLDER, MsgraphBackend, MsgraphClient};
     use crate::{
         error::{self, ErrorCode},
         http_script::{self, Script},
@@ -434,7 +453,7 @@ mod tests {
         let body = json!({"error": {"code": code, "message": "Refused"}}).to_string();
         let (script, _) = Script::new([http_script::response(status, "application/json", &body)]);
         MsgraphBackend {
-            inner: MsgraphHost::scripted_me(script, "token"),
+            inner: MsgraphClient::scripted_me(script, "token"),
         }
     }
 
@@ -489,7 +508,7 @@ mod tests {
     /// next of `responses`, and the requests it receives.
     fn scripted(responses: Vec<Vec<u8>>) -> (MsgraphBackend, http_script::Requests) {
         let (script, requests) = Script::new(responses);
-        let inner = MsgraphHost::scripted_me(script, "token");
+        let inner = MsgraphClient::scripted_me(script, "token");
         (MsgraphBackend { inner }, requests)
     }
 

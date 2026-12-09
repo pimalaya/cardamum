@@ -4,9 +4,7 @@
 
 use anyhow::Result;
 use clap::Parser;
-use io_msgraph::v1::{
-    client::MsgraphClient as _, rest::users::contact_folders::MsgraphContactFolder,
-};
+use io_msgraph::v1::{client::MsgraphRun, rest::users::contact_folders::MsgraphContactFolder};
 use pimalaya_cli::printer::Printer;
 
 use crate::msgraph::{
@@ -34,7 +32,8 @@ impl MsgraphContactFolderRenameCommand {
             ..Default::default()
         };
         let updated = client
-            .contact_folder_update(&self.folder_id, &folder)
+            .app
+            .msgraph_contact_folder_update(&mut client.session, &self.folder_id, &folder)
             .map_err(folder_refusal)?
             .response;
 

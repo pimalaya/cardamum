@@ -104,7 +104,7 @@ mod tests {
 
     use super::CarddavCommand;
     use crate::{
-        carddav::client::{CarddavClient, CarddavHost},
+        carddav::client::CarddavClient,
         cli::{Cli, Command},
         http_script::{self, Script},
     };
@@ -115,7 +115,7 @@ mod tests {
         let (script, _) = Script::new(responses);
         let base = Url::parse("https://dav.example.org/").unwrap();
         let home = base.join("/dav/").unwrap();
-        let inner = CarddavHost::from_parts(script, base, Some(home));
+        let inner = CarddavClient::from_parts(script, base, Some(home));
         let line = ["cardamum", "carddav"]
             .into_iter()
             .chain(args.iter().copied());
@@ -123,7 +123,7 @@ mod tests {
             panic!("not a carddav command: {args:?}");
         };
         let mut printer = CapturePrinter::default();
-        let result = cmd.execute(&mut printer, CarddavClient::new(inner));
+        let result = cmd.execute(&mut printer, inner);
         (result, printer.into_single().ok())
     }
 

@@ -6,7 +6,7 @@
 use anyhow::{Context, Result};
 use clap::Parser;
 use io_gpeople::v1::{
-    client::GpeopleClient as _,
+    client::GpeopleRun,
     rest::people::{GpeoplePerson, vcard::GPEOPLE_PERSON_VCARD_FIELDS},
 };
 use pimalaya_cli::printer::Printer;
@@ -45,7 +45,13 @@ impl GpeopleConnectionUpdateCommand {
 
         if person.etag.is_empty() {
             person.etag = client
-                .person_get(&resource_name, GPEOPLE_PERSON_VCARD_FIELDS, &[])
+                .app
+                .gpeople_person_get(
+                    &mut client.session,
+                    &resource_name,
+                    GPEOPLE_PERSON_VCARD_FIELDS,
+                    &[],
+                )
                 .map_err(person_refusal)?
                 .etag;
         }
@@ -53,7 +59,14 @@ impl GpeopleConnectionUpdateCommand {
         person.resource_name = resource_name;
 
         let updated = client
-            .contact_update(&person, &fields, GPEOPLE_PERSON_VCARD_FIELDS, &[])
+            .app
+            .gpeople_contact_update(
+                &mut client.session,
+                &person,
+                &fields,
+                GPEOPLE_PERSON_VCARD_FIELDS,
+                &[],
+            )
             .map_err(person_refusal)?;
 
         printer.out(GpeoplePersonOutput(updated))

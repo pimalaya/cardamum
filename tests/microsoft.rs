@@ -59,15 +59,21 @@ mod credentialed {
         time::Duration,
     };
 
+    use io_free_hosts::net::view::NetView;
     use io_oauth::{
-        client::{Oauth20Client, Oauth20ClientStd},
+        client::{Oauth20Run, Oauth20Session},
         rfc6749::client_credentials::Oauth20ClientCredentialsRequestParams,
     };
-    use pimalaya_stream::{net::NetHost, proxy::Proxy, tls::Tls};
     use secrecy::{ExposeSecret, SecretString};
     use tempfile::TempDir;
 
     use crate::common::*;
+
+    io_free::app! {
+        net: io_free_hosts::net::std;
+        env: io_free_hosts::env::std;
+        time: io_free_hosts::time::std;
+    }
 
     /// The user read when `CARDAMUM_MICROSOFT_USER` is unset: an app-only
     /// token has no `/me`.
@@ -92,19 +98,22 @@ mod credentialed {
             ]);
             let endpoint = format!("https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token");
 
-            let mut host = NetHost::new(Tls::default(), Proxy::default());
             let timeout = Some(Duration::from_secs(60));
-            host.set_connect_timeout(timeout);
-            host.set_read_timeout(timeout);
-            host.set_write_timeout(timeout);
-            let mut client = Oauth20ClientStd::new(host, endpoint.parse().unwrap(), client_id);
-            client.client_secret = Some(SecretString::from(secret));
+            let view = NetView {
+                connect_timeout: timeout,
+                read_timeout: timeout,
+                write_timeout: timeout,
+                ..NetView::default()
+            };
+            let mut app = App::new(&view);
+            let mut session = Oauth20Session::new(endpoint.parse().unwrap(), client_id);
+            session.client_secret = Some(SecretString::from(secret));
 
             let params = Oauth20ClientCredentialsRequestParams {
                 scope: [SCOPE.into()].into(),
             };
 
-            match client.client_credentials_request(params) {
+            match app.oauth20_client_credentials_request(&mut session, params) {
                 Ok(Ok(success)) => success.access_token.expose_secret().to_owned(),
                 Ok(Err(err)) => panic!(
                     "token refused: {:?}: {:?}",

@@ -22,18 +22,18 @@ use pimalaya_cli::{
     error::{PartialOutcome, with_code},
     printer::Printer,
 };
+use pimalaya_config::toml::TomlConfig;
 #[cfg(any(
     feature = "carddav",
     feature = "jmap",
     feature = "msgraph",
     feature = "gpeople"
 ))]
-use pimalaya_config::secret::SecretResolver;
-use pimalaya_config::toml::TomlConfig;
+use pimalaya_config::{net::TlsConfig, secret::SecretResolver};
 
 use crate::{
     backend::{Backend, NAMES, is_built, not_built},
-    config::Config,
+    boot,
     error::{self, ErrorCode},
 };
 
@@ -74,7 +74,7 @@ impl AccountCheckCommand {
         account_name: Option<&str>,
         backend: Backend,
     ) -> Result<()> {
-        let mut config = Config::load(config_paths)?;
+        let mut config = boot::load(config_paths)?;
         let (name, account_config) = config.take_account(account_name)?;
 
         let mut report = AccountCheck {
@@ -312,8 +312,8 @@ fn is_cleartext(server: &str) -> bool {
     feature = "msgraph",
     feature = "gpeople"
 ))]
-fn trust(tls: &crate::config::TlsConfig) -> BackendCheckTls {
-    use crate::config::{RustlsCryptoConfig, TlsProviderConfig};
+fn trust(tls: &TlsConfig) -> BackendCheckTls {
+    use pimalaya_config::net::{RustlsCryptoConfig, TlsProviderConfig};
 
     let provider = tls.provider.as_ref().map(|provider| match provider {
         TlsProviderConfig::Rustls => "rustls",
@@ -669,7 +669,7 @@ mod carddav_tests {
     #[test]
     fn a_row_names_its_tls_unless_cleartext() {
         let mut secure = config(Some(String::from("https://127.0.0.1:1/")), None);
-        secure.tls.provider = Some(crate::config::TlsProviderConfig::NativeTls);
+        secure.tls.provider = Some(pimalaya_config::net::TlsProviderConfig::NativeTls);
         secure.tls.cert = Some(std::path::PathBuf::from("/ca.pem"));
         let mut row = backend_check("carddav", Ok(()));
         row.tls = carddav_tls(&secure);

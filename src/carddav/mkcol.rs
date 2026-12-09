@@ -4,7 +4,7 @@
 
 use anyhow::Result;
 use clap::Parser;
-use io_webdav::{client::WebdavClient as _, rfc6352::addressbook::CarddavAddressbook};
+use io_webdav::{client::WebdavRun, rfc6352::addressbook::CarddavAddressbook};
 use pimalaya_cli::printer::Printer;
 
 use crate::{carddav::client::CarddavClient, shared::receipt::IdReceipt};
@@ -39,7 +39,9 @@ impl CarddavMkcolCommand {
             ..Default::default()
         };
 
-        client.addressbook_create(&wire)?;
+        client
+            .app
+            .carddav_addressbook_create(&mut client.session, &wire)?;
 
         printer.out(IdReceipt {
             id: self.id,

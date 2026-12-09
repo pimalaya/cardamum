@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use anyhow::Result;
 use clap::Parser;
 use io_jmap::{
-    client::JmapClient as _,
+    client::JmapRun,
     rfc9610::contact_card::{JmapContactCard, set::JmapContactCardSetArgs},
 };
 use pimalaya_cli::printer::Printer;
@@ -42,7 +42,7 @@ impl JmapContactCardAddCommand {
             create: Some(create),
             ..Default::default()
         };
-        let out = client.contact_card_set(args)?;
+        let out = client.app.jmap_contact_card_set(&mut client.state, args)?;
 
         if let Some(err) = out.not_created.into_values().next() {
             return Err(set_error("ContactCard create rejected", &err));

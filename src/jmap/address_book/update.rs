@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use anyhow::Result;
 use clap::Parser;
 use io_jmap::{
-    client::JmapClient as _,
+    client::JmapRun,
     rfc9610::address_book::set::{JmapAddressBookSetArgs, JmapAddressBookUpdate},
 };
 use pimalaya_cli::printer::Printer;
@@ -47,7 +47,7 @@ impl JmapAddressBookUpdateCommand {
             update: Some(update),
             ..Default::default()
         };
-        let out = client.address_book_set(args)?;
+        let out = client.app.jmap_address_book_set(&mut client.state, args)?;
 
         if let Some(err) = out.not_updated.into_values().next() {
             return Err(set_error("AddressBook update rejected", &err));
@@ -71,7 +71,7 @@ mod tests {
     use super::JmapAddressBookUpdateCommand;
     use crate::{
         http_script::{self, Script},
-        jmap::client::{JmapClient, JmapHost},
+        jmap::client::JmapClient,
     };
 
     /// An update prints the id alone, whatever the server answers: the
@@ -95,7 +95,7 @@ mod tests {
             let response = http_script::response(200, "application/json", &body.to_string());
             let (script, _) = Script::new([response]);
             let auth = SecretString::from("Bearer token");
-            let client = JmapClient::new(JmapHost::from_parts(script, auth, session));
+            let client = JmapClient::from_parts(script, auth, session);
 
             let args = ["update", "b7", "-n", "Work"];
             let cmd = JmapAddressBookUpdateCommand::try_parse_from(args).unwrap();

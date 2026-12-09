@@ -2,7 +2,7 @@
 //!
 //! The People arm of the unified-API client: thin glue mapping the unified
 //! addressbook and card operations onto
-//! [`io_gpeople::v1::client::GpeopleClient`] calls, projecting persons
+//! [`io_gpeople::v1::client::GpeopleRun`] commands, projecting persons
 //! onto vCard documents through io-gpeople's `vcard` feature.
 //!
 //! Contact groups are the addressbooks: the myContacts system group, the
@@ -14,7 +14,7 @@
 
 use anyhow::{Context, Error, Result, bail};
 use io_gpeople::v1::{
-    client::{GpeopleClient as _, GpeopleClientError},
+    client::GpeopleRun,
     rest::{
         contact_groups::{
             GpeopleContactGroup, GpeopleContactGroupType, list::GpeopleContactGroupListParams,
@@ -25,14 +25,15 @@ use io_gpeople::v1::{
             vcard::{GPEOPLE_PERSON_VCARD_FIELDS, GpeoplePersonVcard},
         },
     },
+    send::GpeopleSendError,
 };
 use log::warn;
 use pimalaya_config::secret::SecretResolver;
 
 use crate::{
-    config::{GpeopleConfig, ProxyConfig},
+    config::GpeopleConfig,
     error,
-    gpeople::client::{GpeopleHost, is_group_taken, is_missing},
+    gpeople::client::{GpeopleClient, is_group_taken, is_missing},
     shared::{
         addressbook::{Addressbook, AddressbookDiff},
         card::{Card, CardUpdateOutcome},
@@ -45,7 +46,7 @@ pub const MY_CONTACTS_GROUP: &str = "myContacts";
 
 /// Google People backend of the unified-API client.
 pub struct GpeopleBackend {
-    pub inner: GpeopleHost,
+    pub inner: GpeopleClient,
 }
 
 impl GpeopleBackend {
@@ -54,10 +55,7 @@ impl GpeopleBackend {
     /// The credential is resolved through `resolver`, so an account naming
     /// one credential command from several of its backends spawns it once.
     pub fn new(config: GpeopleConfig, resolver: &mut SecretResolver) -> Result<Self> {
-        let token = resolver.resolve(config.auth.token)?;
-        let tls = config.tls.into_tls(config.alpn);
-        let proxy = ProxyConfig::resolve(config.proxy, resolver)?;
-        let inner = GpeopleHost::connect(&token, tls, proxy);
+        let inner = GpeopleClient::open(config, resolver)?;
         Ok(Self { inner })
     }
 
@@ -74,7 +72,10 @@ impl GpeopleBackend {
                 page_token: page_token.as_deref(),
                 ..Default::default()
             };
-            let page = self.inner.contact_group_list(&[], &params)?;
+            let page =
+                self.inner
+                    .app
+                    .gpeople_contact_group_list(&mut self.inner.session, &[], &params)?;
 
             for group in page.contact_groups {
                 if group.metadata.as_ref().and_then(|m| m.deleted) == Some(true) {
@@ -142,13 +143,18 @@ impl GpeopleBackend {
             name: Some(name.to_string()),
             ..Default::default()
         };
-        let created = match self.inner.contact_group_create(&group, &[]) {
-            Ok(created) => created,
-            Err(err) if is_group_taken(&err) => {
-                return Err(error::addressbook_duplicate(name, err.into()));
-            }
-            Err(err) => return Err(err.into()),
-        };
+        let created =
+            match self
+                .inner
+                .app
+                .gpeople_contact_group_create(&mut self.inner.session, &group, &[])
+            {
+                Ok(created) => created,
+                Err(err) if is_group_taken(&err) => {
+                    return Err(error::addressbook_duplicate(name, err.into()));
+                }
+                Err(err) => return Err(err.into()),
+            };
 
         Ok(group_id(&created.resource_name).to_string())
     }
@@ -172,7 +178,8 @@ impl GpeopleBackend {
         let resource_name = format!("contactGroups/{id}");
         let current = self
             .inner
-            .contact_group_get(&resource_name, None, &[])
+            .app
+            .gpeople_contact_group_get(&mut self.inner.session, &resource_name, None, &[])
             .map_err(|err| group_error(id, err))?;
 
         let group = GpeopleContactGroup {
@@ -181,7 +188,9 @@ impl GpeopleBackend {
             name: Some(name),
             ..Default::default()
         };
-        self.inner.contact_group_update(&group, &[], &[])?;
+        self.inner
+            .app
+            .gpeople_contact_group_update(&mut self.inner.session, &group, &[], &[])?;
 
         Ok(())
     }
@@ -195,7 +204,12 @@ impl GpeopleBackend {
         }
 
         self.inner
-            .contact_group_delete(&format!("contactGroups/{id}"), false)
+            .app
+            .gpeople_contact_group_delete(
+                &mut self.inner.session,
+                &format!("contactGroups/{id}"),
+                false,
+            )
             .map_err(|err| group_error(id, err))?;
         Ok(())
     }
@@ -215,7 +229,13 @@ impl GpeopleBackend {
         }
 
         self.inner
-            .contact_group_get(&format!("contactGroups/{id}"), None, &[])
+            .app
+            .gpeople_contact_group_get(
+                &mut self.inner.session,
+                &format!("contactGroups/{id}"),
+                None,
+                &[],
+            )
             .map_err(|err| group_error(id, err))?;
         Ok(())
     }
@@ -244,9 +264,11 @@ impl GpeopleBackend {
                 page_token: page_token.as_deref(),
                 ..Default::default()
             };
-            let current = self
-                .inner
-                .connection_list(GPEOPLE_PERSON_VCARD_FIELDS, &params)?;
+            let current = self.inner.app.gpeople_connection_list(
+                &mut self.inner.session,
+                GPEOPLE_PERSON_VCARD_FIELDS,
+                &params,
+            )?;
 
             cards.extend(
                 current
@@ -275,7 +297,9 @@ impl GpeopleBackend {
 
         let person = self
             .inner
-            .person_get(
+            .app
+            .gpeople_person_get(
+                &mut self.inner.session,
                 &format!("people/{card_id}"),
                 GPEOPLE_PERSON_VCARD_FIELDS,
                 &[],
@@ -299,9 +323,12 @@ impl GpeopleBackend {
 
         self.resolve_group(addressbook_id)?;
 
-        let created = self
-            .inner
-            .contact_create(&person, GPEOPLE_PERSON_VCARD_FIELDS, &[])?;
+        let created = self.inner.app.gpeople_contact_create(
+            &mut self.inner.session,
+            &person,
+            GPEOPLE_PERSON_VCARD_FIELDS,
+            &[],
+        )?;
         let id = created.id().to_string();
 
         if !dropped.is_empty() {
@@ -319,7 +346,9 @@ impl GpeopleBackend {
 
             let modified = self
                 .inner
-                .contact_group_member_modify(
+                .app
+                .gpeople_contact_group_member_modify(
+                    &mut self.inner.session,
                     &format!("contactGroups/{addressbook_id}"),
                     &[created.resource_name],
                     &[],
@@ -363,7 +392,13 @@ impl GpeopleBackend {
 
         let current = self
             .inner
-            .person_get(&resource_name, GPEOPLE_PERSON_VCARD_FIELDS, &[])
+            .app
+            .gpeople_person_get(
+                &mut self.inner.session,
+                &resource_name,
+                GPEOPLE_PERSON_VCARD_FIELDS,
+                &[],
+            )
             .map_err(|err| card_error(addressbook_id, card_id, err))?;
         held(addressbook_id, card_id, &current)?;
 
@@ -385,8 +420,13 @@ impl GpeopleBackend {
                 None => current.etag,
             };
 
-            self.inner
-                .contact_update(&person, &fields, GPEOPLE_PERSON_VCARD_FIELDS, &[])?;
+            self.inner.app.gpeople_contact_update(
+                &mut self.inner.session,
+                &person,
+                &fields,
+                GPEOPLE_PERSON_VCARD_FIELDS,
+                &[],
+            )?;
         }
 
         if !dropped.is_empty() {
@@ -417,13 +457,20 @@ impl GpeopleBackend {
         if addressbook_id != MY_CONTACTS_GROUP {
             let person = self
                 .inner
-                .person_get(&resource_name, &[GpeoplePersonField::Memberships], &[])
+                .app
+                .gpeople_person_get(
+                    &mut self.inner.session,
+                    &resource_name,
+                    &[GpeoplePersonField::Memberships],
+                    &[],
+                )
                 .map_err(|err| card_error(addressbook_id, card_id, err))?;
             held(addressbook_id, card_id, &person)?;
         }
 
         self.inner
-            .contact_delete(&resource_name)
+            .app
+            .gpeople_contact_delete(&mut self.inner.session, &resource_name)
             .map_err(|err| card_error(addressbook_id, card_id, err))?;
         Ok(())
     }
@@ -481,7 +528,7 @@ fn group_id(resource_name: &str) -> &str {
 
 /// The failure of a request on the person `card_id`, `card-not-found` when
 /// People holds no such person.
-fn card_error(addressbook_id: &str, card_id: &str, err: GpeopleClientError) -> Error {
+fn card_error(addressbook_id: &str, card_id: &str, err: GpeopleSendError) -> Error {
     match is_missing(&err) {
         true => error::card_not_found(addressbook_id, card_id, err.into()),
         false => err.into(),
@@ -491,7 +538,7 @@ fn card_error(addressbook_id: &str, card_id: &str, err: GpeopleClientError) -> E
 /// The failure of a request on the contact group `id`,
 /// `addressbook-not-found` when People holds no such group: cardamum's
 /// sentence, People's answer in `sources`.
-fn group_error(id: &str, err: GpeopleClientError) -> Error {
+fn group_error(id: &str, err: GpeopleSendError) -> Error {
     match is_missing(&err) {
         true => error::addressbook_not_found(id, err.into()),
         false => err.into(),
@@ -516,7 +563,7 @@ mod tests {
         error::{self, ErrorCode},
         gpeople::{
             backend::{GpeopleBackend, MY_CONTACTS_GROUP},
-            client::GpeopleHost,
+            client::GpeopleClient,
         },
         http_script::{self, Script},
     };
@@ -558,7 +605,7 @@ mod tests {
         let created = json!({"resourceName": "people/c2", "etag": "%EgUBAi43PRoEAQIFByIM"});
         let (script, requests) = Script::new([response(&created)]);
         let mut backend = GpeopleBackend {
-            inner: GpeopleHost::scripted_token(script, "token"),
+            inner: GpeopleClient::scripted_token(script, "token"),
         };
 
         let id = backend
@@ -599,7 +646,7 @@ mod tests {
 
         let (script, requests) = Script::new([response(&current), response(&current)]);
         let mut backend = GpeopleBackend {
-            inner: GpeopleHost::scripted_token(script, "token"),
+            inner: GpeopleClient::scripted_token(script, "token"),
         };
 
         let outcome = backend
@@ -642,7 +689,7 @@ mod tests {
         let answer = http_script::response(status, "application/json", &body.to_string());
         let (script, _) = Script::new([answer]);
         GpeopleBackend {
-            inner: GpeopleHost::scripted_token(script, "token"),
+            inner: GpeopleClient::scripted_token(script, "token"),
         }
     }
 
@@ -744,7 +791,7 @@ mod tests {
         let answer = http_script::response(200, "application/json", &groups.to_string());
         let (script, _) = Script::new([answer]);
         let mut backend = GpeopleBackend {
-            inner: GpeopleHost::scripted_token(script, "token"),
+            inner: GpeopleClient::scripted_token(script, "token"),
         };
         let books = backend.list_addressbooks().unwrap();
 
@@ -798,7 +845,7 @@ mod tests {
         for (name, call) in calls {
             let (script, requests) = Script::new([not_found()]);
             let mut backend = GpeopleBackend {
-                inner: GpeopleHost::scripted_token(script, "token"),
+                inner: GpeopleClient::scripted_token(script, "token"),
             };
 
             let err = call(&mut backend).unwrap_err();
@@ -827,7 +874,7 @@ mod tests {
         let (script, requests) =
             Script::new([response(&group), response(&created), response(&added)]);
         let mut backend = GpeopleBackend {
-            inner: GpeopleHost::scripted_token(script, "token"),
+            inner: GpeopleClient::scripted_token(script, "token"),
         };
         let id = backend.create_card("g1", CARD.into()).unwrap();
         assert_eq!(id, "c2");
@@ -846,7 +893,7 @@ mod tests {
 
         let (script, _) = Script::new([response(&group), response(&created), not_found()]);
         let mut backend = GpeopleBackend {
-            inner: GpeopleHost::scripted_token(script, "token"),
+            inner: GpeopleClient::scripted_token(script, "token"),
         };
         let err = backend.create_card("g1", CARD.into()).unwrap_err();
         let error = err.to_string();
@@ -892,7 +939,7 @@ mod tests {
             let (script, requests) =
                 Script::new([response(&group), response(&person), response(&empty)]);
             let mut backend = GpeopleBackend {
-                inner: GpeopleHost::scripted_token(script, "token"),
+                inner: GpeopleClient::scripted_token(script, "token"),
             };
 
             let err = call(&mut backend).unwrap_err();
@@ -913,7 +960,7 @@ mod tests {
 
         let (script, _) = Script::new([response(&group), response(&person)]);
         let mut backend = GpeopleBackend {
-            inner: GpeopleHost::scripted_token(script, "token"),
+            inner: GpeopleClient::scripted_token(script, "token"),
         };
         let card = backend.get_card("g2", "c1").unwrap();
         assert_eq!(card.addressbook_id, "g2");
@@ -925,7 +972,7 @@ mod tests {
         let page = json!({"connections": [], "totalItems": 0});
         let (script, requests) = Script::new([response(&page)]);
         let mut backend = GpeopleBackend {
-            inner: GpeopleHost::scripted_token(script, "token"),
+            inner: GpeopleClient::scripted_token(script, "token"),
         };
 
         let cards = backend.list_cards(MY_CONTACTS_GROUP, 0, None).unwrap();
@@ -961,7 +1008,7 @@ mod tests {
         let pages: Vec<_> = (0..5).map(|n| connection_page(n * 2, 2, n < 4)).collect();
         let (script, requests) = Script::new(pages);
         let mut backend = GpeopleBackend {
-            inner: GpeopleHost::scripted_token(script, "token"),
+            inner: GpeopleClient::scripted_token(script, "token"),
         };
 
         let cards = backend.list_cards(MY_CONTACTS_GROUP, 0, Some(3)).unwrap();
@@ -972,7 +1019,7 @@ mod tests {
         let pages: Vec<_> = (0..5).map(|n| connection_page(n * 2, 2, n < 4)).collect();
         let (script, requests) = Script::new(pages);
         let mut backend = GpeopleBackend {
-            inner: GpeopleHost::scripted_token(script, "token"),
+            inner: GpeopleClient::scripted_token(script, "token"),
         };
 
         let cards = backend.list_cards(MY_CONTACTS_GROUP, 2, Some(3)).unwrap();
@@ -1003,7 +1050,7 @@ mod tests {
             let refused = http_script::response(status, "application/json", &stale.to_string());
             let (script, _) = Script::new([response(&current), refused]);
             let mut backend = GpeopleBackend {
-                inner: GpeopleHost::scripted_token(script, "token"),
+                inner: GpeopleClient::scripted_token(script, "token"),
             };
 
             let err = backend

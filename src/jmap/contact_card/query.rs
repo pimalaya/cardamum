@@ -6,7 +6,7 @@
 use anyhow::Result;
 use clap::Parser;
 use io_jmap::{
-    client::JmapClient as _,
+    client::JmapRun,
     rfc9610::contact_card::query::{JmapContactCardFilter, JmapContactCardQueryOptions},
 };
 use pimalaya_cli::{clap::args::PageTokenArg, output::Paginated, printer::Printer};
@@ -61,7 +61,9 @@ impl JmapContactCardQueryCommand {
             limit: self.limit,
             ..Default::default()
         };
-        let out = client.contact_card_query(opts)?;
+        let out = client
+            .app
+            .jmap_contact_card_query(&mut client.state, opts)?;
 
         let listed = (out.cards.len() + out.not_found.len()) as u64;
         let next = out.position + listed;
@@ -108,7 +110,7 @@ mod tests {
     use super::{JmapContactCardQueryCommand, query_page_follows};
     use crate::{
         http_script::{self, Requests, Script},
-        jmap::client::{JmapClient, JmapHost},
+        jmap::client::JmapClient,
     };
 
     /// The client over a JMAP server answering a query at `position` with
@@ -137,9 +139,9 @@ mod tests {
         let response = http_script::response(200, "application/json", &body.to_string());
         let (script, requests) = Script::new([response]);
         let auth = SecretString::from("Bearer token");
-        let inner = JmapHost::from_parts(script, auth, session);
+        let inner = JmapClient::from_parts(script, auth, session);
 
-        (JmapClient::new(inner), requests)
+        (inner, requests)
     }
 
     /// Runs `query` with `args` against `client`, returning its JSON.

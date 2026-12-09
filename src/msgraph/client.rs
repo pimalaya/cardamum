@@ -1,118 +1,139 @@
 //! # Microsoft Graph client
 //!
-//! Cardamum's HTTP host serving Microsoft Graph: the host implements
-//! io-msgraph's [`MsgraphClientMethods`] over the credential and the
-//! mailbox owner its [`MsgraphContext`] holds.
-
-use std::{
-    ops::{Deref, DerefMut},
-    pin::pin,
-};
+//! The network catalogue beside io-msgraph's [`MsgraphSession`], built from
+//! the account's `[msgraph]` block: every command runs on the catalogue,
+//! lent the session, which holds the credential and the mailbox owner.
 
 use anyhow::{Result, anyhow};
+use io_free::run::Run;
 use io_msgraph::v1::{
-    client::{MsgraphClient as MsgraphClientMethods, MsgraphClientError},
-    send::{MSGRAPH_API_BASE, MsgraphRequest, MsgraphSendError, path_segment, user_path},
+    client::MsgraphSession,
+    page::{MsgraphPage, msgraph_page_get},
+    send::{
+        MSGRAPH_API_BASE, MsgraphRequest, MsgraphSendError, MsgraphSendOutput, msgraph_send,
+        path_segment, user_path,
+    },
 };
 use pimalaya_config::secret::SecretResolver;
-use pimalaya_stream::{proxy::Proxy, tls::Tls};
 use secrecy::{ExposeSecret, SecretString};
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 use url::Url;
 
 use crate::{
-    config::{AccountConfig, ProxyConfig},
+    boot,
+    config::{AccountConfig, MsgraphConfig},
     error::{ErrorCode, coded_cause},
-    http::HttpHost,
+    net::App,
     shared::refusal::Refusal,
 };
 
-/// Cardamum's HTTP host serving Microsoft Graph.
-pub type MsgraphHost = HttpHost<MsgraphContext>;
-
-/// What io-msgraph's client trait reads off the host.
-pub struct MsgraphContext {
-    /// The `Authorization` header value every request carries (`Bearer
-    /// <token>`).
-    pub http_auth: SecretString,
-    /// The contacts owner: `me`, a user id or a principal name.
-    pub user_id: String,
-}
-
-impl MsgraphClientMethods for MsgraphHost {
-    fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, MsgraphClientError>
-    where
-        F: Future<Output = Result<T, E>>,
-        MsgraphClientError: From<E>,
-    {
-        let coroutine = pin!(coroutine);
-        Ok(self.pump(coroutine)?)
-    }
-
-    fn http_auth(&self) -> &SecretString {
-        &self.context.http_auth
-    }
-
-    fn user_id(&self) -> &str {
-        &self.context.user_id
-    }
-}
-
-impl MsgraphHost {
-    /// A host sending the bearer `token` for the contacts of `user_id`.
-    ///
-    /// The connection opens at the first request.
-    pub fn connect(token: &SecretString, user_id: String, tls: Tls, proxy: Proxy) -> Self {
-        let context = MsgraphContext {
-            http_auth: SecretString::from(format!("Bearer {}", token.expose_secret())),
-            user_id,
-        };
-
-        Self::new(tls, proxy, context)
-    }
-}
-
-#[cfg(test)]
-impl MsgraphHost {
-    /// A host over `script` sending `token` for the contacts of `me`.
-    pub fn scripted_me(script: crate::http_script::Script, token: &str) -> Self {
-        let context = MsgraphContext {
-            http_auth: SecretString::from(format!("Bearer {token}")),
-            user_id: String::from("me"),
-        };
-
-        Self::scripted(script, context)
-    }
-}
-
-/// The Graph host the protocol-specific commands run against.
+/// The Graph client every command runs against.
 pub struct MsgraphClient {
-    inner: MsgraphHost,
+    /// The catalogue io-msgraph's commands run on.
+    pub app: App<'static>,
+    /// The session they are lent: the credential, the contacts owner and
+    /// the connections.
+    pub session: MsgraphSession,
+}
+
+impl MsgraphClient {
+    /// Opens the client of a `[msgraph]` block, its credentials resolved
+    /// through `resolver` first. The connection opens at the first
+    /// request.
+    pub fn open(config: MsgraphConfig, resolver: &mut SecretResolver) -> Result<Self> {
+        let token = boot::secret(resolver, &config.auth.token)?;
+        let app = App::build(&config.tls, config.proxy.as_ref(), resolver)?;
+
+        let http_auth = SecretString::from(format!("Bearer {}", token.expose_secret()));
+        let mut session = MsgraphSession::new(http_auth);
+        session.user_id = config.user_id;
+        session.layer.alpn = config.alpn;
+
+        Ok(Self { app, session })
+    }
+
+    /// Sends `request` as written, returning what Graph answered.
+    pub fn raw<T: DeserializeOwned>(
+        &mut self,
+        request: MsgraphRequest,
+    ) -> Result<MsgraphSendOutput<T>, MsgraphSendError> {
+        let Self { app, session } = self;
+        app.run(|io| session.run(io, async |http, _, _| msgraph_send(http, request).await))
+    }
+
+    /// Gets the page of `T` an `@odata.nextLink` or an `@odata.deltaLink`
+    /// names, asking for at most `max_page_size` items when given.
+    pub fn page_get<T: DeserializeOwned>(
+        &mut self,
+        link: &str,
+        max_page_size: Option<u32>,
+    ) -> Result<MsgraphSendOutput<MsgraphPage<T>>, MsgraphSendError> {
+        let Self { app, session } = self;
+        app.run(|io| {
+            session.run(io, async |http, auth, _| {
+                msgraph_page_get(http, auth, link, max_page_size).await
+            })
+        })
+    }
+
+    /// Sends `body` as written to the resource at `segments` under the
+    /// mailbox owner with `method` (`POST`, `PATCH`), returning what Graph
+    /// answered as it sent it: no key the client's model lacks is dropped
+    /// on the way out nor on the way back.
+    pub fn raw_send(
+        &mut self,
+        method: &str,
+        segments: &[&str],
+        body: &Value,
+    ) -> Result<Value, MsgraphSendError> {
+        let mut path = user_path(&self.session.user_id)?;
+
+        for segment in segments {
+            path.push('/');
+            path.push_str(&path_segment(segment)?);
+        }
+
+        let url = Url::parse(MSGRAPH_API_BASE).and_then(|base| base.join(&path))?;
+        let auth = &self.session.http_auth;
+        let send = match method {
+            "PATCH" => MsgraphRequest::patch_json(auth, url, body),
+            _ => MsgraphRequest::post_json(auth, url, body),
+        }?;
+        Ok(self.raw::<Value>(send)?.response)
+    }
+
+    /// The resource at `segments` under the mailbox owner (`me` or
+    /// `users/<id>`), each segment percent-encoded, none naming the owner
+    /// itself, as Graph sent it.
+    pub fn raw_get(&mut self, segments: &[&str]) -> Result<Value, MsgraphSendError> {
+        let mut path = user_path(&self.session.user_id)?;
+
+        for segment in segments {
+            path.push('/');
+            path.push_str(&path_segment(segment)?);
+        }
+
+        let url = Url::parse(MSGRAPH_API_BASE).and_then(|base| base.join(&path))?;
+        let request = MsgraphRequest::get(&self.session.http_auth, url);
+        Ok(self.raw::<Value>(request)?.response)
+    }
 }
 
 #[cfg(test)]
 impl MsgraphClient {
-    /// Wraps a Graph host, as a test drives one over a script.
-    pub fn over(inner: MsgraphHost) -> Self {
-        Self { inner }
+    /// A client over `script` sending `token` for the contacts of `me`.
+    pub fn scripted_me(script: crate::http_script::Script, token: &str) -> Self {
+        let http_auth = SecretString::from(format!("Bearer {token}"));
+
+        Self {
+            app: App::scripted(script),
+            session: MsgraphSession::new(http_auth),
+        }
     }
 }
 
-impl Deref for MsgraphClient {
-    type Target = MsgraphHost;
-
-    fn deref(&self) -> &Self::Target {
-        &self.inner
-    }
-}
-
-impl DerefMut for MsgraphClient {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.inner
-    }
-}
-
-/// Opens the Graph host of the account.
+/// Opens the Graph client of the account.
 ///
 /// Bails when the account declares no `[msgraph]` block.
 pub fn build_msgraph_client(
@@ -124,22 +145,14 @@ pub fn build_msgraph_client(
         .take()
         .ok_or_else(|| anyhow!("Microsoft Graph config is missing for account `{name}`"))?;
 
-    let token = msgraph_config.auth.token.get()?;
-    let tls = msgraph_config.tls.into_tls(msgraph_config.alpn);
-    let proxy = ProxyConfig::resolve(msgraph_config.proxy, &mut SecretResolver::new())?;
-    let inner = MsgraphHost::connect(&token, msgraph_config.user_id, tls, proxy);
-
-    Ok(MsgraphClient { inner })
+    MsgraphClient::open(msgraph_config, &mut SecretResolver::new())
 }
 
 /// The code of a Graph refusal in an error chain, as neverest reads it:
 /// Graph's `ErrorQuotaExceeded` or a 507 is `quota-exceeded`, a 429
 /// `rate-limited`, a 403 `permission-denied`.
 pub(crate) fn refusal_code(cause: &(dyn std::error::Error + 'static)) -> Option<ErrorCode> {
-    let MsgraphClientError::Send(send) = cause.downcast_ref::<MsgraphClientError>()? else {
-        return None;
-    };
-    let err = send.api()?;
+    let err = cause.downcast_ref::<MsgraphSendError>()?.api()?;
 
     match (err.status, err.code.as_str()) {
         (_, "ErrorQuotaExceeded") | (507, _) => Some(ErrorCode::QuotaExceeded),
@@ -152,12 +165,7 @@ pub(crate) fn refusal_code(cause: &(dyn std::error::Error + 'static)) -> Option<
 /// The refusal of a Graph error in a chain, for the `msgraph` commands:
 /// the status, `error.code` and `error.message` of what Graph answered.
 pub(crate) fn refusal(cause: &(dyn std::error::Error + 'static)) -> Option<Refusal> {
-    let err = match cause.downcast_ref::<MsgraphClientError>() {
-        Some(MsgraphClientError::Send(err)) => err,
-        Some(_) => return None,
-        None => cause.downcast_ref::<MsgraphSendError>()?,
-    };
-    let err = err.api()?;
+    let err = cause.downcast_ref::<MsgraphSendError>()?.api()?;
 
     Some(Refusal {
         status: Some(err.status),
@@ -168,59 +176,10 @@ pub(crate) fn refusal(cause: &(dyn std::error::Error + 'static)) -> Option<Refus
     })
 }
 
-impl MsgraphClient {
-    /// Sends `body` as written to the resource at `segments` under the
-    /// mailbox owner with `method` (`POST`, `PATCH`), returning what Graph
-    /// answered as it sent it: no key the client's model lacks is dropped
-    /// on the way out nor on the way back.
-    pub fn raw_send(
-        &mut self,
-        method: &str,
-        segments: &[&str],
-        body: &Value,
-    ) -> Result<Value, MsgraphClientError> {
-        let mut path = user_path(self.user_id()).map_err(MsgraphClientError::Send)?;
-
-        for segment in segments {
-            path.push('/');
-            path.push_str(&path_segment(segment).map_err(MsgraphClientError::Send)?);
-        }
-
-        let url = Url::parse(MSGRAPH_API_BASE)
-            .and_then(|base| base.join(&path))
-            .map_err(|err| MsgraphClientError::Send(err.into()))?;
-        let auth = self.http_auth().clone();
-        let send = match method {
-            "PATCH" => MsgraphRequest::patch_json(&auth, url, body),
-            _ => MsgraphRequest::post_json(&auth, url, body),
-        }
-        .map_err(MsgraphClientError::Send)?;
-        Ok(self.raw::<Value>(send)?.response)
-    }
-
-    /// The resource at `segments` under the mailbox owner (`me` or
-    /// `users/<id>`), each segment percent-encoded, none naming the owner
-    /// itself, as Graph sent it.
-    pub fn raw_get(&mut self, segments: &[&str]) -> Result<Value, MsgraphClientError> {
-        let mut path = user_path(self.user_id()).map_err(MsgraphClientError::Send)?;
-
-        for segment in segments {
-            path.push('/');
-            path.push_str(&path_segment(segment).map_err(MsgraphClientError::Send)?);
-        }
-
-        let url = Url::parse(MSGRAPH_API_BASE)
-            .and_then(|base| base.join(&path))
-            .map_err(|err| MsgraphClientError::Send(err.into()))?;
-        let auth = self.http_auth().clone();
-        Ok(self.raw::<Value>(MsgraphRequest::get(&auth, url))?.response)
-    }
-}
-
 /// The failure of a request naming one contact, coded `card-not-found`
 /// when Graph holds no such contact, its message Graph's: the specific
 /// commands code it as the unified ones do.
-pub(crate) fn contact_refusal(err: MsgraphClientError) -> anyhow::Error {
+pub(crate) fn contact_refusal(err: MsgraphSendError) -> anyhow::Error {
     match is_missing(&err) {
         true => coded_cause(err, ErrorCode::CardNotFound),
         false => err.into(),
@@ -230,7 +189,7 @@ pub(crate) fn contact_refusal(err: MsgraphClientError) -> anyhow::Error {
 /// The failure of a request naming one contact folder, coded
 /// `addressbook-not-found` when Graph holds no such folder, its message
 /// Graph's: the specific commands code it as the unified ones do.
-pub(crate) fn folder_refusal(err: MsgraphClientError) -> anyhow::Error {
+pub(crate) fn folder_refusal(err: MsgraphSendError) -> anyhow::Error {
     match is_missing(&err) {
         true => coded_cause(err, ErrorCode::AddressbookNotFound),
         false => err.into(),
@@ -239,24 +198,15 @@ pub(crate) fn folder_refusal(err: MsgraphClientError) -> anyhow::Error {
 
 /// Whether Graph refused to create a folder because its parent holds one
 /// of that name already: `ErrorFolderExists`, answered on a 409.
-pub(crate) fn is_folder_taken(err: &MsgraphClientError) -> bool {
-    let MsgraphClientError::Send(send) = err else {
-        return false;
-    };
-
-    send.api()
-        .is_some_and(|err| err.code == "ErrorFolderExists")
+pub(crate) fn is_folder_taken(err: &MsgraphSendError) -> bool {
+    err.api().is_some_and(|err| err.code == "ErrorFolderExists")
 }
 
 /// Whether a request naming one contact or one folder found none: a 404,
 /// or the 400 Graph answers an id that cannot name one
 /// (`ErrorInvalidIdMalformed`).
-pub(crate) fn is_missing(err: &MsgraphClientError) -> bool {
-    let MsgraphClientError::Send(send) = err else {
-        return false;
-    };
-
-    send.api().is_some_and(|err| {
+pub(crate) fn is_missing(err: &MsgraphSendError) -> bool {
+    err.api().is_some_and(|err| {
         err.status == 404 || (err.status == 400 && err.code == "ErrorInvalidIdMalformed")
     })
 }
@@ -269,7 +219,6 @@ mod tests {
     use crate::{
         error::{self, ErrorCode},
         http_script::{self, Script},
-        msgraph::client::MsgraphHost,
         msgraph::{
             client::MsgraphClient,
             contacts::{delete::MsgraphContactDeleteCommand, get::MsgraphContactGetCommand},
@@ -281,8 +230,7 @@ mod tests {
     fn refusing(status: u16, code: &str) -> MsgraphClient {
         let body = json!({"error": {"code": code, "message": "Refused"}}).to_string();
         let (script, _) = Script::new([http_script::response(status, "application/json", &body)]);
-        let inner = MsgraphHost::scripted_me(script, "token");
-        MsgraphClient { inner }
+        MsgraphClient::scripted_me(script, "token")
     }
 
     /// A specific command naming a contact Graph does not hold carries
@@ -407,9 +355,7 @@ mod tests {
         let run = |args: &[&str], body: Value| {
             let response = http_script::response(200, "application/json", &body.to_string());
             let (script, requests) = Script::new([response]);
-            let client = MsgraphClient {
-                inner: MsgraphHost::scripted_me(script, "token"),
-            };
+            let client = MsgraphClient::scripted_me(script, "token");
             let mut printer = CapturePrinter::default();
 
             let result = match args[0] {
@@ -472,7 +418,7 @@ mod tests {
     fn a_read_lost_with_its_connection_is_sent_again() {
         let folders = || http_script::response(200, "application/json", r#"{"value":[]}"#);
         let (script, sent) = Script::new([folders(), Vec::new(), folders()]);
-        let mut client = MsgraphClient::over(MsgraphHost::scripted_me(script, "token"));
+        let mut client = MsgraphClient::scripted_me(script, "token");
 
         client.raw_get(&["contactFolders"]).unwrap();
         client.raw_get(&["contactFolders"]).unwrap();

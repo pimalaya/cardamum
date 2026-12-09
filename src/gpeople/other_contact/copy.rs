@@ -5,9 +5,7 @@
 
 use anyhow::Result;
 use clap::Parser;
-use io_gpeople::v1::{
-    client::GpeopleClient as _, rest::people::vcard::GPEOPLE_PERSON_VCARD_FIELDS,
-};
+use io_gpeople::v1::{client::GpeopleRun, rest::people::vcard::GPEOPLE_PERSON_VCARD_FIELDS};
 use pimalaya_cli::printer::Printer;
 
 use crate::gpeople::{
@@ -28,7 +26,8 @@ pub struct GpeopleOtherContactCopyCommand {
 
 impl GpeopleOtherContactCopyCommand {
     pub fn execute(self, printer: &mut impl Printer, mut client: GpeopleClient) -> Result<()> {
-        let person = client.other_contact_copy(
+        let person = client.app.gpeople_other_contact_copy(
+            &mut client.session,
             &self.resource_name,
             OTHER_CONTACT_COPY_FIELDS,
             GPEOPLE_PERSON_VCARD_FIELDS,

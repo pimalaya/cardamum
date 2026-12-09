@@ -6,7 +6,7 @@
 use anyhow::{Context, Result};
 use clap::Parser;
 use io_gpeople::v1::{
-    client::GpeopleClient as _,
+    client::GpeopleRun,
     rest::people::{GpeoplePerson, vcard::GPEOPLE_PERSON_VCARD_FIELDS},
 };
 use pimalaya_cli::printer::Printer;
@@ -32,7 +32,12 @@ impl GpeopleConnectionCreateCommand {
         let person: GpeoplePerson =
             serde_json::from_value(value).context("Invalid People person JSON")?;
 
-        let created = client.contact_create(&person, GPEOPLE_PERSON_VCARD_FIELDS, &[])?;
+        let created = client.app.gpeople_contact_create(
+            &mut client.session,
+            &person,
+            GPEOPLE_PERSON_VCARD_FIELDS,
+            &[],
+        )?;
 
         printer.out(GpeoplePersonOutput(created))
     }

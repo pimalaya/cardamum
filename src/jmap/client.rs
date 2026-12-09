@@ -1,131 +1,73 @@
 //! # JMAP client
 //!
-//! Cardamum's HTTP host serving JMAP: the host implements io-jmap's
-//! [`JmapClientMethods`] over the credential and the session its
-//! [`JmapContext`] holds, the session already discovered.
+//! The network catalogue beside io-jmap's [`JmapClientState`], built from
+//! the account's `[jmap]` block, the session already discovered: every
+//! command runs on the catalogue, lent the state.
 
-use std::{
-    ops::{Deref, DerefMut},
-    pin::pin,
-    sync::Arc,
-};
+#[cfg(test)]
+use std::sync::Arc;
 
 use anyhow::{Result, anyhow, bail};
-use io_jmap::{
-    client::{JmapClient as JmapClientMethods, JmapClientError},
-    rfc8620::session::JmapSession,
-};
+use io_jmap::client::{JmapClientState, JmapRun};
+#[cfg(test)]
+use io_jmap::rfc8620::session::JmapSession;
 use pimalaya_config::secret::SecretResolver;
-use pimalaya_stream::{proxy::Proxy, tls::Tls};
+#[cfg(test)]
 use secrecy::SecretString;
 use url::Url;
 
 use crate::{
-    config::{AccountConfig, ProxyConfig, parse_server, parse_url},
-    http::HttpHost,
+    config::{AccountConfig, JmapConfig, parse_server, parse_url},
     jmap::backend::jmap_http_auth,
+    net::App,
 };
 
-/// Cardamum's HTTP host serving JMAP.
-pub type JmapHost = HttpHost<JmapContext>;
-
-/// What io-jmap's client trait reads off the host.
-pub struct JmapContext {
-    /// The `Authorization` header value every request carries.
-    pub http_auth: SecretString,
-    /// The session the methods address, once read, shared with the
-    /// coroutines running against it.
-    pub session: Option<Arc<JmapSession>>,
+/// A JMAP client with a live session.
+pub struct JmapClient {
+    /// The catalogue io-jmap's commands run on.
+    pub app: App<'static>,
+    /// The state they are lent: the credential, the session and the
+    /// connections.
+    pub state: JmapClientState,
 }
 
-impl JmapClientMethods for JmapHost {
-    fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, JmapClientError>
-    where
-        F: Future<Output = Result<T, E>>,
-        JmapClientError: From<E>,
-    {
-        let coroutine = pin!(coroutine);
-        Ok(self.pump(coroutine)?)
-    }
+impl JmapClient {
+    /// Opens the client of a `[jmap]` block, its credentials resolved
+    /// through `resolver` first, and reads its session: at the block's
+    /// `server`, a base URL for `/.well-known/jmap` discovery or a direct
+    /// session endpoint.
+    pub fn open(config: JmapConfig, resolver: &mut SecretResolver) -> Result<Self> {
+        let http_auth = jmap_http_auth(config.auth, resolver)?;
+        let url = parse_jmap_server(&config.server)?;
+        let mut app = App::build(&config.tls, config.proxy.as_ref(), resolver)?;
 
-    fn session(&self) -> Option<&Arc<JmapSession>> {
-        self.context.session.as_ref()
-    }
+        let mut state = JmapClientState::new(http_auth);
+        state.http.alpn = config.alpn;
+        app.jmap_session_get(&mut state, &url)?;
 
-    fn set_session(&mut self, session: Arc<JmapSession>) {
-        self.context.session = Some(session);
-    }
-
-    fn http_auth(&self) -> &SecretString {
-        &self.context.http_auth
-    }
-}
-
-impl JmapHost {
-    /// Reads the session at `url`, a base URL for `/.well-known/jmap`
-    /// discovery or a direct session endpoint, over a new host.
-    pub fn connect(
-        url: &Url,
-        http_auth: SecretString,
-        tls: Tls,
-        proxy: Proxy,
-    ) -> Result<Self, JmapClientError> {
-        let context = JmapContext {
-            http_auth,
-            session: None,
-        };
-
-        let mut host = Self::new(tls, proxy, context);
-        host.session_get(url)?;
-        Ok(host)
+        Ok(Self { app, state })
     }
 }
 
 #[cfg(test)]
-impl JmapHost {
-    /// A host over `script` addressing `session` with `http_auth`.
+impl JmapClient {
+    /// A client over `script` addressing `session` with `http_auth`.
     pub fn from_parts(
         script: crate::http_script::Script,
         http_auth: SecretString,
         session: JmapSession,
     ) -> Self {
-        let context = JmapContext {
-            http_auth,
-            session: Some(Arc::new(session)),
-        };
+        let mut state = JmapClientState::new(http_auth);
+        state.session = Some(Arc::new(session));
 
-        Self::scripted(script, context)
+        Self {
+            app: App::scripted(script),
+            state,
+        }
     }
 }
 
-/// A JMAP host with a live session.
-pub struct JmapClient {
-    inner: JmapHost,
-}
-
-#[cfg(test)]
-impl JmapClient {
-    /// Wraps a JMAP host whose session is already set.
-    pub fn new(inner: JmapHost) -> Self {
-        Self { inner }
-    }
-}
-
-impl Deref for JmapClient {
-    type Target = JmapHost;
-
-    fn deref(&self) -> &Self::Target {
-        &self.inner
-    }
-}
-
-impl DerefMut for JmapClient {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.inner
-    }
-}
-
-/// Opens the JMAP host and fetches its session.
+/// Opens the JMAP client and fetches its session.
 ///
 /// Bails when the account declares no `[jmap]` block.
 pub fn build_jmap_client(name: String, mut account_config: AccountConfig) -> Result<JmapClient> {
@@ -134,14 +76,7 @@ pub fn build_jmap_client(name: String, mut account_config: AccountConfig) -> Res
         .take()
         .ok_or_else(|| anyhow!("JMAP config is missing for account `{name}`"))?;
 
-    let mut resolver = SecretResolver::new();
-    let http_auth = jmap_http_auth(jmap_config.auth, &mut resolver)?;
-    let url = parse_jmap_server(&jmap_config.server)?;
-    let tls = jmap_config.tls.into_tls(jmap_config.alpn);
-    let proxy = ProxyConfig::resolve(jmap_config.proxy, &mut resolver)?;
-    let inner = JmapHost::connect(&url, http_auth, tls, proxy)?;
-
-    Ok(JmapClient { inner })
+    JmapClient::open(jmap_config, &mut SecretResolver::new())
 }
 
 /// The URL of the `jmap.server` key: a bare authority over `https`, the

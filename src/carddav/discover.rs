@@ -7,7 +7,7 @@ use std::fmt;
 
 use anyhow::Result;
 use clap::Parser;
-use io_webdav::client::WebdavClient as _;
+use io_webdav::client::WebdavRun;
 use pimalaya_cli::{fields::Fields, printer::Printer, sanitize};
 use schemars::JsonSchema;
 use serde::Serialize;
@@ -28,13 +28,14 @@ pub struct CarddavDiscoverCommand;
 
 impl CarddavDiscoverCommand {
     pub fn execute(self, printer: &mut impl Printer, mut client: CarddavClient) -> Result<()> {
-        let server = client.context.base_url.to_string();
-        let principal = client
-            .current_user_principal()
+        let CarddavClient { app, session } = &mut client;
+        let server = session.base_url.to_string();
+        let principal = app
+            .webdav_current_user_principal(session)
             .ok()
             .map(|url| url.to_string());
-        let addressbook_home_set = client
-            .addressbook_home_set()
+        let addressbook_home_set = app
+            .carddav_addressbook_home_set(session)
             .ok()
             .map(|url| url.to_string());
 

@@ -62,7 +62,7 @@ mod tests {
 
     use crate::{
         cli::{Cli, Command},
-        gpeople::client::{GpeopleClient, GpeopleHost},
+        gpeople::client::GpeopleClient,
         http_script::{self, Requests, Script},
     };
 
@@ -72,7 +72,7 @@ mod tests {
     fn run(args: &[&str], status: u16, body: Value) -> (Result<()>, Option<Value>, Requests) {
         let response = http_script::response(status, "application/json", &body.to_string());
         let (script, requests) = Script::new([response]);
-        let client = GpeopleClient::over(GpeopleHost::scripted_token(script, "token"));
+        let client = GpeopleClient::scripted_token(script, "token");
         let line = ["cardamum", "gpeople"]
             .into_iter()
             .chain(args.iter().copied());

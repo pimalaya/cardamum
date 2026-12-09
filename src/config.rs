@@ -3,56 +3,22 @@
 //! The TOML configuration file: the options shared by every account, the
 //! accounts themselves and their per-backend blocks.
 //!
-//! The reference document, key by key, is config.sample.toml.
+//! The reference document, key by key, is config.sample.toml. The TLS and
+//! proxy tables are pimalaya-config's, shared by the family's binaries.
 
 use std::collections::HashMap;
-#[cfg(any(
-    feature = "carddav",
-    feature = "jmap",
-    feature = "msgraph",
-    feature = "gpeople",
-    feature = "pimdir"
-))]
+#[cfg(feature = "pimdir")]
 use std::path::PathBuf;
 
+#[cfg(any(feature = "carddav", feature = "jmap"))]
+use anyhow::{Result, bail};
 #[cfg(any(
+    feature = "vdir",
+    feature = "pimdir",
     feature = "carddav",
-    feature = "jmap",
-    feature = "msgraph",
-    feature = "gpeople"
+    feature = "jmap"
 ))]
-use anyhow::Result;
-#[cfg(any(
-    feature = "carddav",
-    feature = "jmap",
-    feature = "msgraph",
-    feature = "gpeople"
-))]
-use anyhow::bail;
-#[cfg(any(
-    feature = "carddav",
-    feature = "jmap",
-    feature = "msgraph",
-    feature = "gpeople"
-))]
-use pimalaya_config::secret::{Secret, SecretResolver};
-#[cfg(any(
-    feature = "carddav",
-    feature = "jmap",
-    feature = "msgraph",
-    feature = "gpeople"
-))]
-use pimalaya_config::toml::opt_shell_expanded_path;
-#[cfg(any(
-    feature = "carddav",
-    feature = "jmap",
-    feature = "msgraph",
-    feature = "gpeople",
-    feature = "pimdir"
-))]
-use pimalaya_config::toml::shell_expanded_path;
-#[cfg(any(feature = "vdir", feature = "carddav", feature = "jmap"))]
-use pimalaya_config::toml::shell_expanded_string;
+use pimalaya_config::shell::expanded;
 use pimalaya_config::{command::CommandConfig, toml::TomlConfig};
 #[cfg(any(
     feature = "carddav",
@@ -60,17 +26,10 @@ use pimalaya_config::{command::CommandConfig, toml::TomlConfig};
     feature = "msgraph",
     feature = "gpeople"
 ))]
-use pimalaya_stream::{
-    proxy::{Proxy, ProxyAuth},
-    tls::{Rustls, RustlsCrypto, Tls, TlsClient, TlsProvider, TlsServer},
+use pimalaya_config::{
+    net::{ProxyConfig, TlsConfig},
+    secret::Secret,
 };
-#[cfg(any(
-    feature = "carddav",
-    feature = "jmap",
-    feature = "msgraph",
-    feature = "gpeople"
-))]
-use secrecy::SecretString;
 use serde::Deserialize;
 #[cfg(not(all(
     feature = "carddav",
@@ -331,7 +290,7 @@ pub struct VdirConfig {
     ///
     /// Environment variables and a leading tilde are expanded as the value
     /// is read, as `pimdir.root`.
-    #[serde(deserialize_with = "shell_expanded_string")]
+    #[serde(deserialize_with = "expanded")]
     pub root: String,
 }
 
@@ -345,7 +304,7 @@ pub struct PimdirConfig {
     /// Environment variables and a leading tilde are expanded as the
     /// value is read. It must already exist: creating one is the sync
     /// engine's job.
-    #[serde(deserialize_with = "shell_expanded_path")]
+    #[serde(deserialize_with = "expanded")]
     pub root: PathBuf,
     /// The account the collections are grouped under, for a store shared
     /// by several accounts or domains, as the mobile apps do.
@@ -400,7 +359,7 @@ pub enum CarddavAuthConfig {
     /// HTTP Basic authentication, per RFC 7617.
     Basic {
         /// The username the server knows the principal by.
-        #[serde(deserialize_with = "shell_expanded_string")]
+        #[serde(deserialize_with = "expanded")]
         username: String,
         /// The matching password, read from the configured secret.
         password: Secret,
@@ -450,7 +409,7 @@ pub enum JmapAuthConfig {
     /// HTTP Basic authentication.
     Basic {
         /// The username the server knows the account by.
-        #[serde(deserialize_with = "shell_expanded_string")]
+        #[serde(deserialize_with = "expanded")]
         username: String,
         /// The matching password, read from the configured secret.
         password: Secret,
@@ -576,218 +535,6 @@ pub struct CardListConfig {
     pub page_size: Option<u32>,
 }
 
-/// Proxy configuration.
-///
-/// `url` is a `socks5://`, `socks5h://` or `http://` proxy URL. Its user
-/// info authenticates too, but `username` and `password` keep the secret
-/// out of the URL.
-#[cfg(any(
-    feature = "carddav",
-    feature = "jmap",
-    feature = "msgraph",
-    feature = "gpeople"
-))]
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub struct ProxyConfig {
-    /// The proxy URL.
-    pub url: String,
-    /// The proxy username, required by `password`.
-    pub username: Option<String>,
-    /// The proxy password.
-    pub password: Option<Secret>,
-}
-
-#[cfg(any(
-    feature = "carddav",
-    feature = "jmap",
-    feature = "msgraph",
-    feature = "gpeople"
-))]
-impl ProxyConfig {
-    /// Resolves an optional configuration, an absent one reading the
-    /// environment at connect time.
-    pub fn resolve(config: Option<Self>, resolver: &mut SecretResolver) -> Result<Proxy> {
-        match config {
-            Some(config) => config.try_into_proxy(resolver),
-            None => Ok(Proxy::System),
-        }
-    }
-
-    /// Resolves the configuration into a runtime [`Proxy`], the password
-    /// going through `resolver`.
-    pub fn try_into_proxy(self, resolver: &mut SecretResolver) -> Result<Proxy> {
-        let mut proxy = Proxy::from_url(&self.url)?;
-
-        let auth = match (self.username, self.password) {
-            (None, None) => return Ok(proxy),
-            (None, Some(_)) => bail!("Proxy password requires a username"),
-            (Some(user), pass) => ProxyAuth {
-                user,
-                pass: match pass {
-                    Some(pass) => resolver.resolve(pass)?,
-                    None => SecretString::default(),
-                },
-            },
-        };
-
-        match &mut proxy {
-            Proxy::Socks5 { auth: slot, .. } | Proxy::Http { auth: slot, .. } => {
-                *slot = Some(auth);
-            }
-            Proxy::None | Proxy::System => {}
-        }
-
-        Ok(proxy)
-    }
-}
-
-/// SSL/TLS configuration.
-#[cfg(any(
-    feature = "carddav",
-    feature = "jmap",
-    feature = "msgraph",
-    feature = "gpeople"
-))]
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub struct TlsConfig {
-    /// The TLS implementation the connection uses.
-    pub provider: Option<TlsProviderConfig>,
-    /// Rustls-only options.
-    #[serde(default)]
-    pub rustls: RustlsConfig,
-    /// Path to an additional PEM certificate to trust.
-    ///
-    /// Environment variables and a leading tilde are expanded as the
-    /// value is read.
-    #[serde(default, deserialize_with = "opt_shell_expanded_path")]
-    pub cert: Option<PathBuf>,
-    /// A client certificate, presented when the server asks for one.
-    pub client: Option<TlsClientConfig>,
-}
-
-#[cfg(any(
-    feature = "carddav",
-    feature = "jmap",
-    feature = "msgraph",
-    feature = "gpeople"
-))]
-impl TlsConfig {
-    /// Takes from `account` each field this block leaves unset: the
-    /// provider, the rustls crypto, the trusted certificate and the
-    /// client certificate.
-    pub fn inherit(&mut self, account: &TlsConfig) {
-        if self.provider.is_none() {
-            self.provider.clone_from(&account.provider);
-        }
-        if self.rustls.crypto.is_none() {
-            self.rustls.crypto.clone_from(&account.rustls.crypto);
-        }
-        if self.cert.is_none() {
-            self.cert.clone_from(&account.cert);
-        }
-        if self.client.is_none() {
-            self.client.clone_from(&account.client);
-        }
-    }
-}
-
-/// Client certificate configuration, both in PEM format.
-#[cfg(any(
-    feature = "carddav",
-    feature = "jmap",
-    feature = "msgraph",
-    feature = "gpeople"
-))]
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub struct TlsClientConfig {
-    /// The certificate, optionally followed by its intermediates.
-    #[serde(deserialize_with = "shell_expanded_path")]
-    pub cert: PathBuf,
-    /// The private key, PKCS#8 under native-tls.
-    #[serde(deserialize_with = "shell_expanded_path")]
-    pub key: PathBuf,
-}
-
-/// SSL/TLS provider configuration.
-#[cfg(any(
-    feature = "carddav",
-    feature = "jmap",
-    feature = "msgraph",
-    feature = "gpeople"
-))]
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub enum TlsProviderConfig {
-    /// The pure-Rust rustls stack.
-    Rustls,
-    /// The platform TLS stack, through native-tls.
-    NativeTls,
-}
-
-/// Rustls configuration.
-#[cfg(any(
-    feature = "carddav",
-    feature = "jmap",
-    feature = "msgraph",
-    feature = "gpeople"
-))]
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub struct RustlsConfig {
-    /// The crypto provider rustls builds on.
-    pub crypto: Option<RustlsCryptoConfig>,
-}
-
-/// Rustls crypto provider configuration.
-#[cfg(any(
-    feature = "carddav",
-    feature = "jmap",
-    feature = "msgraph",
-    feature = "gpeople"
-))]
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub enum RustlsCryptoConfig {
-    /// aws-lc-rs.
-    Aws,
-    /// ring.
-    Ring,
-}
-
-#[cfg(any(
-    feature = "carddav",
-    feature = "jmap",
-    feature = "msgraph",
-    feature = "gpeople"
-))]
-impl TlsConfig {
-    /// Converts the config into a [`Tls`] carrying the given ALPN
-    /// protocol identifiers.
-    pub fn into_tls(self, alpn: Vec<String>) -> Tls {
-        Tls {
-            provider: self.provider.map(|config| match config {
-                TlsProviderConfig::Rustls => TlsProvider::Rustls,
-                TlsProviderConfig::NativeTls => TlsProvider::NativeTls,
-            }),
-            rustls: Rustls {
-                crypto: self.rustls.crypto.map(|config| match config {
-                    RustlsCryptoConfig::Aws => RustlsCrypto::Aws,
-                    RustlsCryptoConfig::Ring => RustlsCrypto::Ring,
-                }),
-                alpn,
-            },
-            server: self.cert.map(|cert| TlsServer { cert }),
-            client: self.client.map(|client| TlsClient {
-                cert: client.cert,
-                key: client.key,
-            }),
-        }
-    }
-}
-
 /// Parses a `server` config string into a URL.
 ///
 /// A full URL is taken verbatim, a bare `host[:port]` takes
@@ -848,7 +595,7 @@ fn host_of(input: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::{collections::HashMap, io::Write};
 
     #[cfg(any(
         feature = "carddav",
@@ -859,15 +606,26 @@ mod tests {
     ))]
     use std::{env::var, path::PathBuf};
 
+    use tempfile::NamedTempFile;
+
+    use crate::config::Config;
+
+    /// Loads `text` through the loader `-c` uses, which expands the paths
+    /// and the variables a marked field holds.
+    fn load(text: &str) -> anyhow::Result<Config> {
+        let mut file = NamedTempFile::new().unwrap();
+        file.write_all(text.as_bytes()).unwrap();
+        crate::boot::load(&[file.path().to_path_buf()])
+    }
+
     #[cfg(feature = "pimdir")]
     #[test]
     fn a_mandatory_path_expands_the_leading_tilde() {
-        use super::PimdirConfig;
-
         let home = PathBuf::from(var("HOME").expect("HOME must be set"));
-        let config: PimdirConfig = toml::from_str(r#"root = "~/Contacts""#).unwrap();
+        let config = load("[accounts.a]\npimdir.root = \"~/Contacts\"").unwrap();
+        let pimdir = config.accounts["a"].pimdir.as_ref().unwrap();
 
-        assert_eq!(config.root, home.join("Contacts"));
+        assert_eq!(pimdir.root, home.join("Contacts"));
     }
 
     #[cfg(any(
@@ -878,15 +636,15 @@ mod tests {
     ))]
     #[test]
     fn an_optional_path_expands_the_leading_tilde_and_stays_absent() {
-        use super::TlsConfig;
-
         let home = PathBuf::from(var("HOME").expect("HOME must be set"));
 
-        let config: TlsConfig = toml::from_str(r#"cert = "~/ca.pem""#).unwrap();
-        assert_eq!(config.cert, Some(home.join("ca.pem")));
+        let config = load("[accounts.a]\ntls.cert = \"~/ca.pem\"").unwrap();
+        let tls = config.accounts["a"].tls.as_ref().unwrap();
+        assert_eq!(tls.cert, Some(home.join("ca.pem")));
 
-        let config: TlsConfig = toml::from_str("").unwrap();
-        assert_eq!(config.cert, None);
+        let config = load("[accounts.a]\ntls.provider = \"rustls\"").unwrap();
+        let tls = config.accounts["a"].tls.as_ref().unwrap();
+        assert_eq!(tls.cert, None);
     }
 
     /// A client certificate comes with its key, both paths expanded, and
@@ -899,17 +657,16 @@ mod tests {
     ))]
     #[test]
     fn a_client_certificate_needs_its_key() {
-        use super::TlsConfig;
-
         let home = PathBuf::from(var("HOME").expect("HOME must be set"));
 
-        let config: TlsConfig =
-            toml::from_str(r#"client = { cert = "~/me.pem", key = "~/me.key.pem" }"#).unwrap();
-        let client = config.client.unwrap();
+        let config =
+            load("[accounts.a]\ntls.client = { cert = \"~/me.pem\", key = \"~/me.key.pem\" }")
+                .unwrap();
+        let client = config.accounts["a"].tls.clone().unwrap().client.unwrap();
         assert_eq!(client.cert, home.join("me.pem"));
         assert_eq!(client.key, home.join("me.key.pem"));
 
-        assert!(toml::from_str::<TlsConfig>(r#"client.cert = "~/me.pem""#).is_err());
+        assert!(load("[accounts.a]\ntls.client.cert = \"~/me.pem\"").is_err());
     }
 
     /// A backend's `tls` takes from the account's each field it leaves
@@ -917,9 +674,7 @@ mod tests {
     #[cfg(all(feature = "carddav", feature = "jmap"))]
     #[test]
     fn an_account_tls_fills_each_field_a_backend_leaves_unset() {
-        use pimalaya_config::toml::TomlConfig;
-
-        use super::{Config, TlsProviderConfig};
+        use pimalaya_config::{net::TlsProviderConfig, toml::TomlConfig};
 
         let mut config: Config = toml::from_str(
             "[accounts.a]\n\
@@ -1017,8 +772,6 @@ mod tests {
     #[test]
     fn an_account_proxy_fills_every_backend_naming_none() {
         use pimalaya_config::toml::TomlConfig;
-
-        use super::Config;
 
         let mut config: Config = toml::from_str(
             "[accounts.a]\n\
@@ -1143,20 +896,11 @@ mod tests {
     /// Loads `text` through the loader `-c` uses, into the backends its
     /// default account, `example`, declares.
     fn load_sample(text: &str, name: &str) -> Vec<&'static str> {
-        use std::io::Write;
-
         use pimalaya_config::toml::TomlConfig;
-        use tempfile::NamedTempFile;
-
-        use super::Config;
 
         let context = format!("config.sample.toml, {name}");
 
-        let mut file = NamedTempFile::new().unwrap();
-        file.write_all(text.as_bytes()).unwrap();
-
-        let mut config = Config::load(&[file.path().to_path_buf()])
-            .unwrap_or_else(|err| panic!("{context}: {err:?}\n{text}"));
+        let mut config = load(text).unwrap_or_else(|err| panic!("{context}: {err:?}\n{text}"));
         let (account, config) = config
             .take_account(None)
             .unwrap_or_else(|err| panic!("{context}: {err:?}"));
@@ -1312,13 +1056,12 @@ mod tests {
     #[cfg(feature = "vdir")]
     #[test]
     fn a_vdir_root_expands_its_tilde_and_variables() {
-        use super::VdirConfig;
-
         let home = std::env::var("HOME").expect("HOME must be set");
 
         for root in ["~/Contacts", "$HOME/Contacts"] {
-            let config: VdirConfig = toml::from_str(&format!("root = {root:?}")).unwrap();
-            assert_eq!(config.root, format!("{home}/Contacts"), "{root}");
+            let config = load(&format!("[accounts.a]\nvdir.root = {root:?}")).unwrap();
+            let vdir = config.accounts["a"].vdir.as_ref().unwrap();
+            assert_eq!(vdir.root, format!("{home}/Contacts"), "{root}");
         }
     }
 

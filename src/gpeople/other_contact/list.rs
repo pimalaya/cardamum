@@ -5,7 +5,7 @@
 use anyhow::Result;
 use clap::Parser;
 use io_gpeople::v1::{
-    client::GpeopleClient as _, rest::other_contacts::list::GpeopleOtherContactListParams,
+    client::GpeopleRun, rest::other_contacts::list::GpeopleOtherContactListParams,
 };
 use pimalaya_cli::{clap::args::PageTokenArg, output::Paginated, printer::Printer};
 
@@ -44,7 +44,11 @@ impl GpeopleOtherContactListCommand {
             request_sync_token: true,
             ..Default::default()
         };
-        let page = client.other_contact_list(OTHER_CONTACT_FIELDS, &params)?;
+        let page = client.app.gpeople_other_contact_list(
+            &mut client.session,
+            OTHER_CONTACT_FIELDS,
+            &params,
+        )?;
 
         printer.out(Paginated {
             inner: GpeoplePersonsOutput {

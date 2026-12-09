@@ -5,7 +5,7 @@
 use anyhow::Result;
 use clap::Parser;
 use io_gpeople::v1::{
-    client::GpeopleClient as _,
+    client::GpeopleRun,
     rest::contact_groups::{GpeopleGroupField, list::GpeopleContactGroupListParams},
 };
 use pimalaya_cli::{clap::args::PageTokenArg, output::Paginated, printer::Printer};
@@ -47,7 +47,9 @@ impl GpeopleContactGroupListCommand {
             GpeopleGroupField::GroupType,
             GpeopleGroupField::MemberCount,
         ];
-        let page = client.contact_group_list(&fields, &params)?;
+        let page = client
+            .app
+            .gpeople_contact_group_list(&mut client.session, &fields, &params)?;
 
         printer.out(Paginated {
             inner: GpeopleContactGroupsOutput {

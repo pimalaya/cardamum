@@ -5,7 +5,7 @@
 
 use anyhow::{Context, Result, anyhow};
 use clap::Parser;
-use io_jmap::{client::JmapClient as _, rfc8620::request::JmapRequest};
+use io_jmap::{client::JmapRun, rfc8620::request::JmapRequest};
 use pimalaya_cli::printer::Printer;
 use serde_json::json;
 
@@ -54,7 +54,7 @@ impl JmapRequestCommand {
             method_calls,
             created_ids: None,
         };
-        let response = client.raw(request)?;
+        let response = client.app.jmap_raw(&mut client.state, request)?;
 
         let value = json!({
             "methodResponses": response.method_responses,

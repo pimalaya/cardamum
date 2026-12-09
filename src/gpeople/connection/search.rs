@@ -5,9 +5,7 @@
 
 use anyhow::Result;
 use clap::Parser;
-use io_gpeople::v1::{
-    client::GpeopleClient as _, rest::people::vcard::GPEOPLE_PERSON_VCARD_FIELDS,
-};
+use io_gpeople::v1::{client::GpeopleRun, rest::people::vcard::GPEOPLE_PERSON_VCARD_FIELDS};
 use pimalaya_cli::printer::Printer;
 
 use crate::gpeople::{client::GpeopleClient, render::GpeoplePersonsOutput};
@@ -27,7 +25,8 @@ pub struct GpeopleConnectionSearchCommand {
 
 impl GpeopleConnectionSearchCommand {
     pub fn execute(self, printer: &mut impl Printer, mut client: GpeopleClient) -> Result<()> {
-        let response = client.contact_search(
+        let response = client.app.gpeople_contact_search(
+            &mut client.session,
             &self.query,
             GPEOPLE_PERSON_VCARD_FIELDS,
             self.page_size,

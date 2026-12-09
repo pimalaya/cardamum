@@ -4,12 +4,12 @@
 //! directory under the account's home directory, an item a vCard or
 //! iCalendar file inside it.
 
+pub mod app;
 pub mod backend;
 pub mod cli;
 pub mod client;
 pub mod create;
 pub mod delete;
-pub mod host;
 pub mod item;
 pub mod list;
 pub mod rename;

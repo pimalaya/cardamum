@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use anyhow::{Error, Result, anyhow, bail};
 use base64_codec::codec::Base64Codec;
 use io_jmap::{
-    client::JmapClient as _,
+    client::JmapRun,
     rfc9610::{
         JMAP_CONTACTS_CAPABILITY,
         address_book::{
@@ -42,10 +42,11 @@ use secrecy::{ExposeSecret, SecretString};
 use serde_json::Value;
 
 use crate::{
-    config::{JmapAuthConfig, JmapConfig, ProxyConfig},
+    boot,
+    config::{JmapAuthConfig, JmapConfig},
     error::{self, ErrorCode},
     jmap::{
-        client::{JmapHost, parse_jmap_server},
+        client::JmapClient,
         error::{JmapSetError, format_set_error, set_error, set_error_message},
         project,
     },
@@ -58,7 +59,7 @@ use crate::{
 
 /// The unified-API backend, over an io-jmap client with a live session.
 pub struct JmapBackend {
-    pub inner: JmapHost,
+    pub inner: JmapClient,
 }
 
 impl JmapBackend {
@@ -67,12 +68,7 @@ impl JmapBackend {
     /// The credential is resolved through `resolver`, so an account naming
     /// one credential command from several of its backends spawns it once.
     pub fn new(config: JmapConfig, resolver: &mut SecretResolver) -> Result<Self> {
-        let http_auth = jmap_http_auth(config.auth, resolver)?;
-        let url = parse_jmap_server(&config.server)?;
-        let tls = config.tls.into_tls(config.alpn);
-        let proxy = ProxyConfig::resolve(config.proxy, resolver)?;
-        let inner = JmapHost::connect(&url, http_auth, tls, proxy)?;
-
+        let inner = JmapClient::open(config, resolver)?;
         Ok(Self { inner })
     }
 
@@ -80,7 +76,8 @@ impl JmapBackend {
     pub fn list_addressbooks(&mut self) -> Result<Vec<Addressbook>> {
         let out = self
             .inner
-            .address_book_get(JmapAddressBookGetOptions::default())?;
+            .app
+            .jmap_address_book_get(&mut self.inner.state, JmapAddressBookGetOptions::default())?;
 
         Ok(out
             .address_books
@@ -120,7 +117,10 @@ impl JmapBackend {
             create: Some(create),
             ..Default::default()
         };
-        let out = self.inner.address_book_set(args)?;
+        let out = self
+            .inner
+            .app
+            .jmap_address_book_set(&mut self.inner.state, args)?;
 
         if let Some(err) = out.not_created.into_values().next() {
             return Err(set_error("JMAP AddressBook create rejected", &err));
@@ -153,7 +153,10 @@ impl JmapBackend {
             update: Some(update),
             ..Default::default()
         };
-        let out = self.inner.address_book_set(args)?;
+        let out = self
+            .inner
+            .app
+            .jmap_address_book_set(&mut self.inner.state, args)?;
 
         if let Some(err) = out.not_updated.into_values().next() {
             return Err(set_error("JMAP AddressBook update rejected", &err));
@@ -169,7 +172,10 @@ impl JmapBackend {
             on_destroy_remove_contents: Some(true),
             ..Default::default()
         };
-        let out = self.inner.address_book_set(args)?;
+        let out = self
+            .inner
+            .app
+            .jmap_address_book_set(&mut self.inner.state, args)?;
 
         if let Some(err) = out.not_destroyed.into_values().next() {
             return Err(set_error("JMAP AddressBook destroy rejected", &err));
@@ -201,7 +207,9 @@ impl JmapBackend {
     ) -> Result<CardWindow> {
         let max_get = self
             .inner
-            .session()
+            .state
+            .session
+            .as_ref()
             .and_then(|session| session.core_capability().max_objects_in_get)
             .filter(|max| *max > 0);
         let mut places = Vec::new();
@@ -256,7 +264,11 @@ impl JmapBackend {
             ..Default::default()
         };
 
-        match self.inner.contact_card_query(opts) {
+        match self
+            .inner
+            .app
+            .jmap_contact_card_query(&mut self.inner.state, opts)
+        {
             Ok(out) if !first || !out.cards.is_empty() => Ok(out),
             Err(err) if !first => Err(err.into()),
             queried => match (self.holds_addressbook(addressbook_id)?, queried) {
@@ -276,7 +288,10 @@ impl JmapBackend {
             ids: Some(vec![id.to_string()]),
             ..Default::default()
         };
-        let out = self.inner.address_book_get(opts)?;
+        let out = self
+            .inner
+            .app
+            .jmap_address_book_get(&mut self.inner.state, opts)?;
 
         Ok(out
             .address_books
@@ -287,7 +302,7 @@ impl JmapBackend {
     /// Whether the account may create AddressBooks, as its contacts
     /// capability states (RFC 9610 §1.4.1), `None` when it states nothing.
     fn may_create_addressbook(&self) -> Option<bool> {
-        let session = self.inner.session()?;
+        let session = self.inner.state.session.as_ref()?;
         let account = session.account_for(JMAP_CONTACTS_CAPABILITY).ok()?;
         let capabilities = &session.accounts.get(account)?.account_capabilities;
         let contacts = capabilities.get(JMAP_CONTACTS_CAPABILITY)?;
@@ -316,7 +331,10 @@ impl JmapBackend {
             ids: Some(vec![card_id.to_string()]),
             properties,
         };
-        let out = self.inner.contact_card_get(opts)?;
+        let out = self
+            .inner
+            .app
+            .jmap_contact_card_get(&mut self.inner.state, opts)?;
 
         let card = out.cards.into_iter().next().ok_or_else(|| {
             let cause = anyhow!("JMAP ContactCard/get answered the id as `notFound`");
@@ -354,7 +372,10 @@ impl JmapBackend {
             create: Some(create),
             ..Default::default()
         };
-        let out = self.inner.contact_card_set(args)?;
+        let out = self
+            .inner
+            .app
+            .jmap_contact_card_set(&mut self.inner.state, args)?;
 
         if let Some(err) = out.not_created.into_values().next() {
             let refusal = card_write_error("create", &err, &unmapped);
@@ -408,7 +429,10 @@ impl JmapBackend {
             update: Some(update),
             ..Default::default()
         };
-        let out = self.inner.contact_card_set(args)?;
+        let out = self
+            .inner
+            .app
+            .jmap_contact_card_set(&mut self.inner.state, args)?;
 
         if let Some(err) = out.not_updated.into_values().next() {
             let refusal = card_write_error("update", &err, &unmapped);
@@ -448,7 +472,10 @@ impl JmapBackend {
             destroy: Some(vec![card_id.to_string()]),
             ..Default::default()
         };
-        let out = self.inner.contact_card_set(args)?;
+        let out = self
+            .inner
+            .app
+            .jmap_contact_card_set(&mut self.inner.state, args)?;
 
         if let Some(err) = out.not_destroyed.into_values().next() {
             let refusal = set_error("JMAP ContactCard destroy rejected", &err);
@@ -485,13 +512,13 @@ pub fn jmap_http_auth(
     resolver: &mut SecretResolver,
 ) -> Result<SecretString> {
     match config {
-        JmapAuthConfig::Header(header) => Ok(resolver.resolve(header)?),
+        JmapAuthConfig::Header(header) => Ok(boot::secret(resolver, &header)?),
         JmapAuthConfig::Bearer { token } => {
-            let token = resolver.resolve(token)?;
+            let token = boot::secret(resolver, &token)?;
             Ok(format!("Bearer {}", token.expose_secret()).into())
         }
         JmapAuthConfig::Basic { username, password } => {
-            let password = resolver.resolve(password)?;
+            let password = boot::secret(resolver, &password)?;
             let creds = format!("{}:{}", username, password.expose_secret());
             let mut encoded = Vec::new();
             Base64Codec::default().encode_vec(creds.as_bytes(), &mut encoded);
@@ -625,10 +652,7 @@ mod tests {
     use serde_json::Value;
 
     use super::jmap_http_auth;
-    use crate::{
-        config::JmapAuthConfig,
-        jmap::client::{JmapContext, JmapHost},
-    };
+    use crate::{config::JmapAuthConfig, jmap::client::JmapClient};
 
     /// The backend over a JMAP server answering each request with the next
     /// of `bodies`, and the requests it receives.
@@ -647,7 +671,7 @@ mod tests {
             .map(|body| crate::http_script::response(200, "application/json", body));
         let (script, requests) = crate::http_script::Script::new(responses);
         let auth = SecretString::from("Bearer token");
-        let inner = JmapHost::from_parts(script, auth, session);
+        let inner = JmapClient::from_parts(script, auth, session);
 
         (super::JmapBackend { inner }, requests)
     }
@@ -888,7 +912,7 @@ mod tests {
         let bodies: Vec<&str> = bodies.iter().map(String::as_str).collect();
         let (mut backend, requests) = scripted(&bodies);
         let core = serde_json::json!({"maxObjectsInGet": max_get});
-        let session = Arc::get_mut(backend.inner.context.session.as_mut().unwrap()).unwrap();
+        let session = Arc::get_mut(backend.inner.state.session.as_mut().unwrap()).unwrap();
         session
             .capabilities
             .insert("urn:ietf:params:jmap:core".into(), core);
@@ -1041,15 +1065,9 @@ mod tests {
     /// next of `responses`, whole HTTP answers.
     fn answering(responses: Vec<Vec<u8>>) -> super::JmapBackend {
         let (mut backend, _) = scripted(&[]);
-        let session = backend.inner.context.session.take();
         let (script, _) = crate::http_script::Script::new(responses);
-        let auth = SecretString::from("Bearer token");
-        let context = JmapContext {
-            http_auth: auth,
-            session,
-        };
-        let inner = JmapHost::scripted(script, context);
-        super::JmapBackend { inner }
+        backend.inner.app = crate::net::App::scripted(script);
+        backend
     }
 
     /// A listing the server refuses carries the code of its refusal: an
@@ -1090,7 +1108,7 @@ mod tests {
 
         let with_contacts = |contacts: Value| {
             let (mut backend, requests) = scripted(&[]);
-            let session = Arc::get_mut(backend.inner.context.session.as_mut().unwrap()).unwrap();
+            let session = Arc::get_mut(backend.inner.state.session.as_mut().unwrap()).unwrap();
             let account = serde_json::json!({
                 "name": "a", "isPersonal": true, "isReadOnly": false,
                 "accountCapabilities": {"urn:ietf:params:jmap:contacts": contacts},

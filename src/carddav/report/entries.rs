@@ -149,7 +149,7 @@ mod report_tests {
     use super::{CardContents, CarddavCardEntriesOutput, EntryRow};
     use crate::{
         carddav::{
-            client::{CarddavClient, CarddavHost},
+            client::CarddavClient,
             report::{multiget::CarddavReportMultigetCommand, query::CarddavReportQueryCommand},
         },
         error::ItemError,
@@ -162,8 +162,7 @@ mod report_tests {
         let (script, _) = Script::new([http_script::response(207, "application/xml", body)]);
         let base = Url::parse("https://dav.example.org/").unwrap();
         let home = base.join("/dav/").unwrap();
-        let inner = CarddavHost::from_parts(script, base, Some(home));
-        CarddavClient::new(inner)
+        CarddavClient::from_parts(script, base, Some(home))
     }
 
     /// The JSON a command printed and the exit status it ends with: 0, or

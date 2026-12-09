@@ -4,7 +4,7 @@
 
 use anyhow::Result;
 use clap::Parser;
-use io_jmap::{client::JmapClient as _, rfc9610::contact_card::set::JmapContactCardSetArgs};
+use io_jmap::{client::JmapRun, rfc9610::contact_card::set::JmapContactCardSetArgs};
 use pimalaya_cli::printer::Printer;
 
 use crate::{
@@ -28,7 +28,7 @@ impl JmapContactCardDestroyCommand {
             destroy: Some(vec![self.id.clone()]),
             ..Default::default()
         };
-        let out = client.contact_card_set(args)?;
+        let out = client.app.jmap_contact_card_set(&mut client.state, args)?;
 
         if let Some(err) = out.not_destroyed.into_values().next() {
             return Err(set_error("ContactCard destroy rejected", &err));

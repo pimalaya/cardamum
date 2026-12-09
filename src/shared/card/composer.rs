@@ -14,7 +14,7 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
-    process::{ExitStatus, Stdio},
+    process::{Command, ExitStatus, Stdio},
 };
 
 use anyhow::{Context, Error, Result, anyhow, bail};
@@ -22,7 +22,7 @@ use log::{debug, info};
 use pimalaya_cli::{
     error::CodedError, file::private_options, printer::Printer, prompt, session, shell::quote,
 };
-use pimalaya_config::command::{self, CommandConfig};
+use pimalaya_config::command::CommandConfig;
 
 use crate::{
     error::ErrorCode,
@@ -131,19 +131,23 @@ impl CardComposer {
 
     /// Spawns the composer on `path`, inheriting every stream.
     fn spawn(&self, path: &Path) -> Result<ExitStatus> {
-        let mut command = match &self.command {
+        let (argv, appended) = match &self.command {
             // NOTE: a shell invoked as `sh -c <line> <path>` binds the path
             // to `$0` rather than passing it on, so a shell composer takes
             // it interpolated into the line instead.
             CommandConfig::Shell(line) => {
-                command::shell(&format!("{line} {}", quote(&path.to_string_lossy())))
+                let line = format!("{line} {}", quote(&path.to_string_lossy()));
+                (CommandConfig::Shell(line).argv(), None)
             }
-            CommandConfig::Argv { .. } => {
-                let mut command = self.command.to_command();
-                command.arg(path);
-                command
-            }
+            CommandConfig::Argv { .. } => (self.command.argv(), Some(path)),
         };
+
+        let Some((program, args)) = argv.split_first() else {
+            bail!("Cannot spawn composer: its command is empty");
+        };
+
+        let mut command = Command::new(program);
+        command.args(args).args(appended);
 
         info!("spawning the composer on {path:?}");
 

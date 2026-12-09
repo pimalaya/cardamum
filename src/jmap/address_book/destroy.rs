@@ -4,7 +4,7 @@
 
 use anyhow::Result;
 use clap::Parser;
-use io_jmap::{client::JmapClient as _, rfc9610::address_book::set::JmapAddressBookSetArgs};
+use io_jmap::{client::JmapRun, rfc9610::address_book::set::JmapAddressBookSetArgs};
 use pimalaya_cli::printer::Printer;
 
 use crate::{
@@ -32,7 +32,7 @@ impl JmapAddressBookDestroyCommand {
             on_destroy_remove_contents: Some(self.remove_contents),
             ..Default::default()
         };
-        let out = client.address_book_set(args)?;
+        let out = client.app.jmap_address_book_set(&mut client.state, args)?;
 
         if let Some(err) = out.not_destroyed.into_values().next() {
             return Err(set_error("AddressBook destroy rejected", &err));

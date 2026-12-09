@@ -60,7 +60,7 @@ mod tests {
     use crate::{
         cli::{Cli, Command},
         http_script::{self, Script},
-        jmap::client::{JmapClient, JmapHost},
+        jmap::client::JmapClient,
     };
 
     /// Runs `cardamum jmap <args>` over a JMAP server answering `status`
@@ -80,7 +80,7 @@ mod tests {
         let response = http_script::response(status, content_type, &body.to_string());
         let (script, _) = Script::new([response]);
         let auth = SecretString::from("Bearer token");
-        let client = JmapClient::new(JmapHost::from_parts(script, auth, session));
+        let client = JmapClient::from_parts(script, auth, session);
         let line = ["cardamum", "jmap"].into_iter().chain(args.iter().copied());
         let Some(Command::Jmap(cmd)) = Cli::try_parse_from(line).unwrap().cmd else {
             panic!("not a jmap command: {args:?}");

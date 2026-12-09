@@ -11,7 +11,7 @@ use std::fmt;
 
 use anyhow::Error;
 use io_jmap::{
-    client::JmapClientError,
+    client::error::JmapClientError,
     rfc8620::{
         error::{JmapMethodError, JmapRequestError},
         send::JmapSendError,

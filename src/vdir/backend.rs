@@ -1,13 +1,13 @@
 //! # Vdir backend
 //!
 //! Vdir arm of the unified-API client, mapping the unified addressbook and
-//! card operations onto [`io_vdir::client::VdirClient`] calls against the
+//! card operations onto io-vdir's [`VdirRun`] commands against the
 //! configured home directory.
 
 use anyhow::{Error, Result, anyhow, bail};
 use io_free::fs::FsError;
 use io_vdir::{
-    client::{VdirClient, VdirClientError},
+    client::{VdirRun, error::VdirClientError},
     collection::VdirCollection,
     item::{
         VdirItemKind,
@@ -27,28 +27,27 @@ use crate::{
         card::{Card, CardUpdateOutcome},
         client::{CardWindow, first_page, window},
     },
-    vdir::{
-        client::{check_collection_absent, collection_dir, is_dir_name, missing_code},
-        host::VdirHost,
+    vdir::client::{
+        VdirClient, check_collection_absent, collection_dir, is_dir_name, missing_code,
     },
 };
 
 /// Vdir backend of the unified-API client, rooted at the home directory.
 pub struct VdirBackend {
-    pub inner: VdirHost,
+    pub inner: VdirClient,
 }
 
 impl VdirBackend {
     /// Opens the backend against the configured home directory.
     pub fn new(config: VdirConfig) -> Self {
         Self {
-            inner: VdirHost::new(config.root),
+            inner: VdirClient::new(config),
         }
     }
 
     /// Lists every addressbook (collection) under the home directory.
     pub fn list_addressbooks(&mut self) -> Result<Vec<Addressbook>> {
-        let collections = self.inner.collection_list()?;
+        let collections = self.inner.app.vdir_collection_list(&self.inner.root)?;
         Ok(collections.into_iter().map(into_addressbook).collect())
     }
 
@@ -79,15 +78,15 @@ impl VdirBackend {
             bail!("Addressbook {what} `{id}` is not one directory name");
         }
 
-        check_collection_absent(self.inner.root(), id)?;
+        check_collection_absent(&self.inner.root, id)?;
 
         let collection = VdirCollection {
-            path: self.inner.root().join(id),
+            path: self.inner.root.join(id),
             display_name: Some(name.to_string()),
             description: description.map(str::to_string),
             color: color.map(str::to_string),
         };
-        self.inner.collection_create(&collection)?;
+        self.inner.app.vdir_collection_create(&collection)?;
 
         Ok(id.to_string())
     }
@@ -95,7 +94,7 @@ impl VdirBackend {
     /// Applies `patch` to the collection `id`, over its current metadata.
     pub fn update_addressbook(&mut self, id: &str, patch: AddressbookDiff) -> Result<()> {
         let path = self.addressbook_path(id)?;
-        let collections = self.inner.collection_list()?;
+        let collections = self.inner.app.vdir_collection_list(&self.inner.root)?;
         let current = collections
             .into_iter()
             .find(|collection| collection.id() == id)
@@ -117,14 +116,14 @@ impl VdirBackend {
             },
         };
 
-        self.inner.collection_update(&next)?;
+        self.inner.app.vdir_collection_update(&next)?;
         Ok(())
     }
 
     /// Recursively removes the collection identified by `id`.
     pub fn delete_addressbook(&mut self, id: &str) -> Result<()> {
         let path = self.addressbook_path(id)?;
-        self.inner.collection_delete(&path)?;
+        self.inner.app.vdir_collection_delete(&path)?;
         Ok(())
     }
 
@@ -141,7 +140,8 @@ impl VdirBackend {
         take: Option<usize>,
     ) -> Result<CardWindow> {
         let path = self.addressbook_path(addressbook_id)?;
-        let VdirItemReadOutput { items, unreadable } = self.inner.item_list_read_readable(&path)?;
+        let VdirItemReadOutput { items, unreadable } =
+            self.inner.app.vdir_item_list_read_readable(&path)?;
 
         let errors = unreadable
             .into_iter()
@@ -177,13 +177,14 @@ impl VdirBackend {
     pub fn get_card(&mut self, addressbook_id: &str, card_id: &str) -> Result<Card> {
         let path = self.addressbook_path(addressbook_id)?;
         self.locate_card(&path, addressbook_id, card_id)?;
-        let item = self
-            .inner
-            .item_get(&path, card_id)
-            .map_err(|err| match missing_code(&err) {
-                Some(ErrorCode::CardNotFound) => card_error(addressbook_id, card_id, err),
-                _ => error::card_unreadable(addressbook_id, card_id, err.into()),
-            })?;
+        let item =
+            self.inner
+                .app
+                .vdir_item_get(&path, card_id)
+                .map_err(|err| match missing_code(&err) {
+                    Some(ErrorCode::CardNotFound) => card_error(addressbook_id, card_id, err),
+                    _ => error::card_unreadable(addressbook_id, card_id, err.into()),
+                })?;
 
         Ok(Card {
             id: card_id.to_string(),
@@ -198,7 +199,10 @@ impl VdirBackend {
         let path = self.addressbook_path(addressbook_id)?;
         let kind = VdirItemKind::Vcard;
         let mode = VdirItemStoreMode::Replace;
-        let store = self.inner.item_store(&path, None, kind, contents, mode)?;
+        let store = self
+            .inner
+            .app
+            .vdir_item_store(&path, None, kind, contents, mode)?;
         let VdirItemStoreOutput { id, .. } = store;
         Ok(id)
     }
@@ -225,7 +229,9 @@ impl VdirBackend {
         let kind = VdirItemKind::Vcard;
         let mode = VdirItemStoreMode::Replace;
         let id = Some(card_id);
-        self.inner.item_store(&path, id, kind, contents, mode)?;
+        self.inner
+            .app
+            .vdir_item_store(&path, id, kind, contents, mode)?;
         Ok(CardUpdateOutcome::default())
     }
 
@@ -242,7 +248,8 @@ impl VdirBackend {
         let path = self.addressbook_path(addressbook_id)?;
         self.locate_card(&path, addressbook_id, card_id)?;
         self.inner
-            .item_delete(&path, card_id)
+            .app
+            .vdir_item_delete(&path, card_id)
             .map_err(|err| card_error(addressbook_id, card_id, err))?;
         Ok(())
     }
@@ -254,7 +261,8 @@ impl VdirBackend {
     fn locate_card(&mut self, path: &VdirPath, addressbook_id: &str, card_id: &str) -> Result<()> {
         let VdirItemLocateOutput { kind, .. } = self
             .inner
-            .item_locate(path, card_id)
+            .app
+            .vdir_item_locate(path, card_id)
             .map_err(|err| card_error(addressbook_id, card_id, err))?;
 
         if kind != VdirItemKind::Vcard {
@@ -273,7 +281,7 @@ impl VdirBackend {
     /// addressbook, then list it as empty, and an id that is not one
     /// directory name (`..`, `../keep`) remove a directory out of the home.
     fn addressbook_path(&self, addressbook_id: &str) -> Result<VdirPath> {
-        collection_dir(self.inner.root(), addressbook_id)
+        collection_dir(&self.inner.root, addressbook_id)
             .ok_or_else(|| addressbook_not_found(addressbook_id))
     }
 }

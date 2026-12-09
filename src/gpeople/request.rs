@@ -5,10 +5,7 @@
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
-use io_gpeople::v1::{
-    client::GpeopleClient as _,
-    send::{GPEOPLE_API_BASE, gpeople_request, gpeople_request_json},
-};
+use io_gpeople::v1::send::{GPEOPLE_API_BASE, gpeople_request, gpeople_request_json};
 use pimalaya_cli::{error::request_origin, printer::Printer};
 use serde_json::Value;
 use url::Url;
@@ -37,7 +34,7 @@ pub struct GpeopleRequestCommand {
 impl GpeopleRequestCommand {
     pub fn execute(self, printer: &mut impl Printer, mut client: GpeopleClient) -> Result<()> {
         let url = resolve_url(&self.path)?;
-        let auth = client.http_auth().clone();
+        let auth = client.session.http_auth.clone();
 
         let method = self.method.to_ascii_uppercase();
         let request = match method.as_str() {

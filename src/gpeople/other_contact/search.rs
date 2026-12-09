@@ -5,7 +5,7 @@
 
 use anyhow::Result;
 use clap::Parser;
-use io_gpeople::v1::client::GpeopleClient as _;
+use io_gpeople::v1::client::GpeopleRun;
 use pimalaya_cli::printer::Printer;
 
 use crate::gpeople::{
@@ -28,8 +28,12 @@ pub struct GpeopleOtherContactSearchCommand {
 
 impl GpeopleOtherContactSearchCommand {
     pub fn execute(self, printer: &mut impl Printer, mut client: GpeopleClient) -> Result<()> {
-        let response =
-            client.other_contact_search(&self.query, OTHER_CONTACT_FIELDS, self.page_size)?;
+        let response = client.app.gpeople_other_contact_search(
+            &mut client.session,
+            &self.query,
+            OTHER_CONTACT_FIELDS,
+            self.page_size,
+        )?;
         let people = response
             .results
             .into_iter()

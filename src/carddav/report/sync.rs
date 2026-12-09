@@ -8,7 +8,7 @@ use std::fmt;
 use anyhow::Result;
 use clap::Parser;
 use io_webdav::{
-    client::WebdavClient as _,
+    client::WebdavRun,
     rfc6578::sync_collection::{WebdavSyncChange, WebdavSyncCollectionOptions, WebdavSyncDelta},
 };
 use pimalaya_cli::{columns::Columns, printer::Printer, sanitize};
@@ -47,7 +47,12 @@ impl CarddavReportSyncCommand {
         let opts = WebdavSyncCollectionOptions {
             fallback: self.fallback,
         };
-        let delta = client.card_sync(&self.addressbook_id, self.sync_token.as_deref(), opts)?;
+        let delta = client.app.carddav_card_sync(
+            &mut client.session,
+            &self.addressbook_id,
+            self.sync_token.as_deref(),
+            opts,
+        )?;
 
         printer.out(CarddavReportSyncOutput::new(delta))
     }

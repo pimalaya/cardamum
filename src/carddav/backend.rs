@@ -1,11 +1,11 @@
 //! # CardDAV backend
 //!
 //! Maps the unified addressbook and card operations onto
-//! [`io_webdav::client::WebdavClient`] calls (RFC 6352).
+//! [`io_webdav::client::WebdavRun`] commands (RFC 6352).
 
 use anyhow::{Context, Error, Result};
 use io_webdav::{
-    client::{WebdavClient as _, WebdavClientError},
+    client::{WebdavRun, error::WebdavClientError},
     rfc4918::{send::WebdavSendError, typed::WebdavUnreadableEntry},
     rfc6352::{
         addressbook::{CarddavAddressbook, CarddavAddressbookPatch},
@@ -16,7 +16,7 @@ use pimalaya_config::secret::SecretResolver;
 
 use crate::{
     carddav::client::{
-        CarddavHost, is_missing, names_precondition, refused, rejects_card, row_code,
+        CarddavClient, is_missing, names_precondition, refused, rejects_card, row_code,
     },
     config::CarddavConfig,
     error::{self, ErrorCode, ItemError},
@@ -33,7 +33,7 @@ use crate::{
 /// Wraps a connected io-webdav client whose addressbook home-set is
 /// already resolved.
 pub struct CarddavBackend {
-    pub inner: CarddavHost,
+    pub inner: CarddavClient,
 }
 
 impl CarddavBackend {
@@ -48,7 +48,10 @@ impl CarddavBackend {
 
     /// Lists every addressbook under the discovered home-set.
     pub fn list_addressbooks(&mut self) -> Result<Vec<Addressbook>> {
-        let addressbooks = self.inner.addressbook_list()?;
+        let addressbooks = self
+            .inner
+            .app
+            .carddav_addressbook_list(&mut self.inner.session)?;
         Ok(addressbooks.into_iter().map(into_addressbook).collect())
     }
 
@@ -74,7 +77,11 @@ impl CarddavBackend {
             ..Default::default()
         };
 
-        if let Err(err) = self.inner.addressbook_create(&wire) {
+        if let Err(err) = self
+            .inner
+            .app
+            .carddav_addressbook_create(&mut self.inner.session, &wire)
+        {
             return Err(self.create_error(id, err));
         }
 
@@ -94,7 +101,11 @@ impl CarddavBackend {
             return err.into();
         }
 
-        match self.inner.addressbook_list() {
+        match self
+            .inner
+            .app
+            .carddav_addressbook_list(&mut self.inner.session)
+        {
             Ok(books) if books.iter().any(|book| book.id == id) => {
                 error::addressbook_duplicate(id, err.into())
             }
@@ -116,7 +127,8 @@ impl CarddavBackend {
         };
 
         self.inner
-            .addressbook_update(&patch)
+            .app
+            .carddav_addressbook_update(&mut self.inner.session, &patch)
             .map_err(|err| addressbook_error(id, err))?;
         Ok(())
     }
@@ -124,7 +136,8 @@ impl CarddavBackend {
     /// Deletes the addressbook collection identified by `id`.
     pub fn delete_addressbook(&mut self, id: &str) -> Result<()> {
         self.inner
-            .addressbook_delete(id)
+            .app
+            .carddav_addressbook_delete(&mut self.inner.session, id)
             .map_err(|err| addressbook_error(id, err))?;
         Ok(())
     }
@@ -143,7 +156,8 @@ impl CarddavBackend {
         let opts = CarddavCardListOptions::default();
         let listed = self
             .inner
-            .card_list(addressbook_id, &opts)
+            .app
+            .carddav_card_list(&mut self.inner.session, addressbook_id, &opts)
             .map_err(|err| addressbook_error(addressbook_id, err))?;
 
         let cards = listed
@@ -169,7 +183,8 @@ impl CarddavBackend {
     pub fn get_card(&mut self, addressbook_id: &str, card_id: &str) -> Result<Card> {
         let body = self
             .inner
-            .card_read(addressbook_id, card_id)
+            .app
+            .carddav_card_read(&mut self.inner.session, addressbook_id, card_id)
             .map_err(|err| card_error(addressbook_id, card_id, err))?;
 
         Ok(Card {
@@ -189,7 +204,8 @@ impl CarddavBackend {
         let id = fresh_card_id()?;
         let created = self
             .inner
-            .card_create(addressbook_id, &id, contents)
+            .app
+            .carddav_card_create(&mut self.inner.session, addressbook_id, &id, contents)
             .map_err(|err| match lacks_collection(&err) {
                 true => error::addressbook_not_found(addressbook_id, err.into()),
                 false => card_write_error(err),
@@ -214,7 +230,8 @@ impl CarddavBackend {
             Some(etag) => Some(etag.to_string()),
             None => {
                 self.inner
-                    .card_read(addressbook_id, card_id)
+                    .app
+                    .carddav_card_read(&mut self.inner.session, addressbook_id, card_id)
                     .map_err(|err| card_error(addressbook_id, card_id, err))
                     .with_context(|| {
                         format!("Cannot read the current version of card `{card_id}`")
@@ -224,7 +241,14 @@ impl CarddavBackend {
         };
 
         self.inner
-            .card_update(addressbook_id, card_id, contents, if_match.as_deref())
+            .app
+            .carddav_card_update(
+                &mut self.inner.session,
+                addressbook_id,
+                card_id,
+                contents,
+                if_match.as_deref(),
+            )
             .map_err(card_write_error)?;
         Ok(CardUpdateOutcome::default())
     }
@@ -237,7 +261,8 @@ impl CarddavBackend {
         if_match: Option<&str>,
     ) -> Result<()> {
         self.inner
-            .card_delete(addressbook_id, card_id, if_match)
+            .app
+            .carddav_card_delete(&mut self.inner.session, addressbook_id, card_id, if_match)
             .map_err(|err| card_error(addressbook_id, card_id, err))?;
         Ok(())
     }
@@ -373,7 +398,7 @@ mod tests {
     use pimalaya_cli::error::{code_of, with_code};
     use url::Url;
 
-    use super::{CarddavBackend, CarddavHost};
+    use super::{CarddavBackend, CarddavClient};
     use crate::{
         error::{self, ErrorCode},
         http_script::{self, Script},
@@ -387,7 +412,7 @@ mod tests {
         let (script, _) = Script::new([http_script::response(status, "application/xml", body)]);
         let base = Url::parse("https://dav.example.org/").unwrap();
         let home = base.join("/dav/").unwrap();
-        let inner = CarddavHost::from_parts(script, base, Some(home));
+        let inner = CarddavClient::from_parts(script, base, Some(home));
         CarddavBackend { inner }
     }
 
@@ -536,7 +561,7 @@ mod tests {
         ]);
         let base = Url::parse("https://dav.example.org/").unwrap();
         let home = base.join("/dav/").unwrap();
-        let inner = CarddavHost::from_parts(script, base, Some(home));
+        let inner = CarddavClient::from_parts(script, base, Some(home));
         CarddavBackend { inner }
     }
 
@@ -572,11 +597,9 @@ mod tests {
     fn a_specific_command_on_a_missing_card_is_coded() {
         use pimalaya_cli::printer::CapturePrinter;
 
-        use crate::carddav::{
-            client::CarddavClient, delete::CarddavDeleteCommand, get::CarddavGetCommand,
-        };
+        use crate::carddav::{delete::CarddavDeleteCommand, get::CarddavGetCommand};
 
-        let client = |status| CarddavClient::new(answering(status, "record Id not found").inner);
+        let client = |status| answering(status, "record Id not found").inner;
         let printer = &mut CapturePrinter::default();
         let missing = Some(ErrorCode::CardNotFound);
 
@@ -762,7 +785,7 @@ END:VCARD&#13;
         ]);
         let base = Url::parse("https://dav.example.org/").unwrap();
         let home = base.join("/dav/").unwrap();
-        let inner = CarddavHost::from_parts(script, base, Some(home));
+        let inner = CarddavClient::from_parts(script, base, Some(home));
 
         let config = "home = \"https://dav.example.org/dav/\"\nauth = \"none\"";
         let account = AccountConfig {
@@ -818,7 +841,7 @@ END:VCARD&#13;
         let (script, requests) = Script::new([http_script::response(201, "text/plain", "")]);
         let base = Url::parse("https://dav.example.org/").unwrap();
         let home = base.join("/dav/").unwrap();
-        let inner = CarddavHost::from_parts(script, base, Some(home));
+        let inner = CarddavClient::from_parts(script, base, Some(home));
 
         let config = "home = \"https://dav.example.org/dav/\"\nauth = \"none\"";
         let account = AccountConfig {
@@ -880,7 +903,7 @@ END:VCARD&#13;
         let (script, requests) = Script::new([read.into_bytes(), Vec::new()]);
         let base = Url::parse("https://dav.example.org/").unwrap();
         let home = base.join("/dav/").unwrap();
-        let inner = CarddavHost::from_parts(script, base, Some(home));
+        let inner = CarddavClient::from_parts(script, base, Some(home));
         let mut backend = CarddavBackend { inner };
 
         let updated = backend.update_card("book", "c1.vcf", CARD.to_vec(), None);

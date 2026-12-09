@@ -8,7 +8,7 @@ use std::num::NonZeroU32;
 use anyhow::{Result, anyhow};
 use clap::{Parser, ValueEnum};
 use io_webdav::{
-    client::WebdavClient as _,
+    client::WebdavRun,
     rfc6352::{
         card::list::CarddavCardListOptions,
         filter::{
@@ -78,7 +78,9 @@ impl CarddavReportQueryCommand {
             limit: self.limit,
             filter: self.filter()?,
         };
-        let ok = client.card_list(&self.addressbook_id, &opts)?;
+        let ok = client
+            .app
+            .carddav_card_list(&mut client.session, &self.addressbook_id, &opts)?;
 
         let output = CarddavCardEntriesOutput {
             rows: ok.cards.into_iter().map(EntryRow::from).collect(),

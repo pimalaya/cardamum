@@ -59,7 +59,7 @@ mod tests {
     use crate::{
         cli::{Cli, Command},
         http_script::{self, Script},
-        msgraph::client::{MsgraphClient, MsgraphHost},
+        msgraph::client::MsgraphClient,
     };
 
     /// Runs `cardamum msgraph <args>` over a Graph server answering
@@ -67,7 +67,7 @@ mod tests {
     fn run(args: &[&str], status: u16, body: Value) -> (Result<()>, Option<Value>) {
         let response = http_script::response(status, "application/json", &body.to_string());
         let (script, _) = Script::new([response]);
-        let client = MsgraphClient::over(MsgraphHost::scripted_me(script, "token"));
+        let client = MsgraphClient::scripted_me(script, "token");
         let line = ["cardamum", "msgraph"]
             .into_iter()
             .chain(args.iter().copied());
@@ -152,7 +152,7 @@ mod tests {
             let answer = json!({"id": "AAMk", "displayName": "Ada", "xUnmodeled": {"kept": true}});
             let response = http_script::response(200, "application/json", &answer.to_string());
             let (script, requests) = Script::new([response]);
-            let client = MsgraphClient::over(MsgraphHost::scripted_me(script, "token"));
+            let client = MsgraphClient::scripted_me(script, "token");
             let argv = ["cardamum", "msgraph"]
                 .into_iter()
                 .chain(line.iter().copied());
@@ -185,7 +185,7 @@ mod tests {
 
         for args in cases {
             let (script, requests) = Script::new([]);
-            let client = MsgraphClient::over(MsgraphHost::scripted_me(script, "token"));
+            let client = MsgraphClient::scripted_me(script, "token");
             let line = ["cardamum", "msgraph"]
                 .into_iter()
                 .chain(args.iter().copied());

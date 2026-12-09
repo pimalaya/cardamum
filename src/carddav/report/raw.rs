@@ -11,10 +11,9 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::Parser;
-use io_free::io::Io;
-use io_http::coroutine::Http;
+use io_free::run::Run;
 use io_webdav::{
-    client::WebdavClient as _,
+    client::error::WebdavClientError,
     rfc4918::{GETETAG, WebdavMultistatus, collection_path, report::webdav_report},
     rfc6352::addressbook::ADDRESS_DATA,
 };
@@ -57,27 +56,21 @@ impl CarddavReportRawCommand {
         check_addressbook_id(&self.addressbook_id)?;
         let body = read_xml(&self.xml)?;
 
-        let home = client
-            .context
+        let CarddavClient { app, session } = &mut client;
+        let home = session
             .addressbook_home_set
             .clone()
             .ok_or_else(|| anyhow!("Addressbook home-set is not resolved"))?;
         let path = collection_path(home.path(), &self.addressbook_id);
-        let base_url = client.context.base_url.clone();
-        let user_agent = client.context.user_agent.clone();
-        let http_auth = client.context.http_auth.clone();
+        let depth = self.depth;
 
-        let io = Io::<Http>::new();
-        let report = webdav_report::<WebdavMultistatus, _>(
-            io,
-            &base_url,
-            http_auth.as_ref(),
-            &user_agent,
-            &path,
-            self.depth,
-            body,
-        );
-        let multistatus = client.run(report)?;
+        let multistatus = app.run(|io| {
+            session.run(io, async |http, base, auth, ua| {
+                webdav_report::<WebdavMultistatus, _>(http, base, auth, ua, &path, depth, body)
+                    .await
+            })
+        });
+        let multistatus = multistatus.map_err(WebdavClientError::from)?;
 
         printer.out(CarddavReportRawOutput {
             sync_token: multistatus.sync_token,
@@ -195,7 +188,7 @@ mod tests {
 
     use super::CarddavReportRawCommand;
     use crate::{
-        carddav::client::{CarddavClient, CarddavHost, propfind_home},
+        carddav::client::{CarddavClient, propfind_home},
         error::{ErrorCode, code},
         http_script::{self, Requests, Script},
     };
@@ -240,8 +233,7 @@ END:VCARD&#13;
     fn client_over(script: Script) -> CarddavClient {
         let base = Url::parse("https://dav.example.org/").unwrap();
         let home = base.join("/dav/").unwrap();
-        let inner = CarddavHost::from_parts(script, base, Some(home));
-        CarddavClient::new(inner)
+        CarddavClient::from_parts(script, base, Some(home))
     }
 
     /// The command running a REPORT on `addressbook_id`.

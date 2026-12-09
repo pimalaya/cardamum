@@ -1,28 +1,23 @@
 //! # CardDAV client
 //!
-//! Cardamum's HTTP host serving CardDAV, built from the account's
-//! `[carddav]` block: the host implements io-webdav's [`WebdavClient`]
-//! over the [`WebdavContext`] it holds.
+//! The network catalogue beside io-webdav's [`WebdavSession`], built from
+//! the account's `[carddav]` block: every command runs on the catalogue,
+//! lent the session.
 //!
 //! The block picks one of two routes: `home` is the addressbook home set
 //! itself, and `server` the context root the principal and
 //! addressbook-home-set walk starts from.
 
-use std::{
-    ops::{Deref, DerefMut},
-    pin::pin,
-};
-
 use anyhow::{Context, Result, anyhow, bail};
-use io_free::io::Io;
+use io_free::run::Run;
 use io_http::{
-    coroutine::{Http, HttpSendParams},
+    coroutine::HttpSendParams,
     rfc6750::bearer::HttpAuthBearer,
     rfc7617::basic::HttpAuthBasic,
     rfc8615::well_known::{http_well_known, http_well_known_request},
 };
 use io_webdav::{
-    client::{WebdavClient, WebdavClientError, WebdavContext},
+    client::{WebdavRun, WebdavSession, error::WebdavClientError},
     rfc4918::{
         RESOURCETYPE, WebdavMultistatus, check_collection_id, check_resource_id,
         follow_redirects::WebdavFollowRedirectsError, propfind::webdav_propfind,
@@ -36,74 +31,38 @@ use secrecy::{ExposeSecret, SecretString};
 use url::Url;
 
 use crate::{
-    config::{AccountConfig, CarddavAuthConfig, CarddavConfig, ProxyConfig, parse_url},
+    boot,
+    config::{AccountConfig, CarddavAuthConfig, CarddavConfig, parse_url},
     error::{self, ErrorCode, coded_cause},
-    http::HttpHost,
+    net::App,
     shared::refusal::Refusal,
 };
 
-/// Cardamum's HTTP host serving CardDAV.
-pub type CarddavHost = HttpHost<WebdavContext>;
-
-impl WebdavClient for CarddavHost {
-    fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, WebdavClientError>
-    where
-        F: Future<Output = Result<T, E>>,
-        WebdavClientError: From<E>,
-    {
-        let coroutine = pin!(coroutine);
-        Ok(self.pump(coroutine)?)
-    }
-
-    fn context(&self) -> &WebdavContext {
-        &self.context
-    }
-
-    fn context_mut(&mut self) -> &mut WebdavContext {
-        &mut self.context
-    }
+/// The CardDAV client every command runs against.
+pub struct CarddavClient {
+    /// The catalogue io-webdav's commands run on.
+    pub app: App<'static>,
+    /// The session they are lent: the base URL, the credential, the
+    /// discovery caches and the connections.
+    pub session: WebdavSession,
 }
 
 #[cfg(test)]
-impl CarddavHost {
-    /// A host over `script` addressing `base_url`, its home set `home`
+impl CarddavClient {
+    /// A client over `script` addressing `base_url`, its home set `home`
     /// when given, sending no credential.
     pub fn from_parts(
         script: crate::http_script::Script,
         base_url: Url,
         home: Option<Url>,
     ) -> Self {
-        let mut context = WebdavContext::new(base_url, None);
-        context.addressbook_home_set = home;
-        Self::scripted(script, context)
-    }
-}
+        let mut session = WebdavSession::new(base_url, None);
+        session.addressbook_home_set = home;
 
-/// CardDAV client the protocol-specific commands run against.
-///
-/// Derefs to cardamum's CardDAV host.
-pub struct CarddavClient {
-    inner: CarddavHost,
-}
-
-impl CarddavClient {
-    /// Wraps a CardDAV host.
-    pub fn new(inner: CarddavHost) -> Self {
-        Self { inner }
-    }
-}
-
-impl Deref for CarddavClient {
-    type Target = CarddavHost;
-
-    fn deref(&self) -> &Self::Target {
-        &self.inner
-    }
-}
-
-impl DerefMut for CarddavClient {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.inner
+        Self {
+            app: App::scripted(script),
+            session,
+        }
     }
 }
 
@@ -118,13 +77,12 @@ pub fn build_carddav_client(
         .carddav
         .take()
         .ok_or_else(|| anyhow!("CardDAV config is missing for account `{name}`"))?;
-    let inner = open_carddav_client(carddav_config, &mut SecretResolver::new())?;
-    Ok(CarddavClient::new(inner))
+    open_carddav_client(carddav_config, &mut SecretResolver::new())
 }
 
-/// Opens a [`CarddavHost`] from a [`CarddavConfig`], resolving its
-/// credential through `resolver`, so an account naming one credential
-/// command from several of its backends spawns it once.
+/// Opens a [`CarddavClient`] from a [`CarddavConfig`], resolving its
+/// credentials through `resolver` first, so an account naming one
+/// credential command from several of its backends spawns it once.
 ///
 /// `home` skips every discovery step and connects at the first request;
 /// `server` resolves the principal and addressbook-home-set from the given
@@ -132,7 +90,7 @@ pub fn build_carddav_client(
 pub fn open_carddav_client(
     config: CarddavConfig,
     resolver: &mut SecretResolver,
-) -> Result<CarddavHost> {
+) -> Result<CarddavClient> {
     let CarddavConfig {
         server,
         home,
@@ -142,29 +100,34 @@ pub fn open_carddav_client(
         auth,
     } = config;
 
-    let tls = tls.into_tls(alpn);
     let http_auth = build_auth(auth, resolver)?;
-    let proxy = ProxyConfig::resolve(proxy, resolver)?;
+    let app = App::build(&tls, proxy.as_ref(), resolver)?;
 
     if let Some(home) = home {
-        let mut context = WebdavContext::new(home.clone(), http_auth);
-        context.addressbook_home_set = Some(home);
-        return Ok(CarddavHost::new(tls, proxy, context));
+        let mut session = WebdavSession::new(home.clone(), http_auth);
+        session.addressbook_home_set = Some(home);
+        session.layer.alpn = alpn;
+        return Ok(CarddavClient { app, session });
     }
 
     let server = server.ok_or_else(|| anyhow!("CardDAV config needs `server` or `home`"))?;
     let server = parse_carddav_server(&server)?;
-    let context = WebdavContext::new(server.clone(), http_auth);
-    let mut host = CarddavHost::new(tls, proxy, context);
+    let mut session = WebdavSession::new(server.clone(), http_auth);
+    session.layer.alpn = alpn;
+    let mut client = CarddavClient { app, session };
 
     if matches!(server.path(), "" | "/") && server.scheme() == "https" {
-        probe_carddav_context_root(&mut host, &server);
+        probe_carddav_context_root(&mut client, &server);
     }
 
-    host.current_user_principal()?;
-    host.addressbook_home_set()?;
+    client
+        .app
+        .webdav_current_user_principal(&mut client.session)?;
+    client
+        .app
+        .carddav_addressbook_home_set(&mut client.session)?;
 
-    Ok(host)
+    Ok(client)
 }
 
 /// Sends one `PROPFIND` of depth 0 to the addressbook home set of
@@ -174,28 +137,20 @@ pub fn open_carddav_client(
 /// authenticates its discovery walk, so `account check` proves the
 /// credential of a `home` block with this request. The error is
 /// io-webdav's, as the walk's: the same message and the same code.
-pub fn propfind_home(client: &mut CarddavHost) -> Result<(), WebdavClientError> {
-    let home = client
-        .context
-        .addressbook_home_set
-        .clone()
-        .ok_or(WebdavClientError::MissingAddressbookHomeSet)?;
-    let base_url = client.context.base_url.clone();
-    let user_agent = client.context.user_agent.clone();
-    let http_auth = client.context.http_auth.clone();
+pub fn propfind_home(client: &mut CarddavClient) -> Result<(), WebdavClientError> {
+    let CarddavClient { app, session } = client;
+    let home = session.addressbook_home_set.clone();
+    let home = home.ok_or(WebdavClientError::MissingAddressbookHomeSet)?;
 
     let props = [RESOURCETYPE];
-    let io = Io::<Http>::new();
-    let propfind = webdav_propfind::<WebdavMultistatus, _>(
-        io,
-        &base_url,
-        http_auth.as_ref(),
-        &user_agent,
-        home.path(),
-        0,
-        &props,
-    );
-    client.run(propfind).map(drop)
+    let multistatus = app.run(|io| {
+        session.run(io, async |http, base, auth, ua| {
+            webdav_propfind::<WebdavMultistatus, _>(http, base, auth, ua, home.path(), 0, &props)
+                .await
+        })
+    });
+
+    multistatus.map(drop).map_err(Into::into)
 }
 
 /// Probes `.well-known/carddav` on a bare-origin `server` with a GET,
@@ -207,29 +162,33 @@ pub fn propfind_home(client: &mut CarddavHost) -> Result<(), WebdavClientError> 
 /// Run on an `https` origin alone: a plain `http` port serving the DAV
 /// root rarely publishes one.
 ///
-/// Moves the host's base URL to the context-root redirect target when the
-/// server publishes one over `https`. Silent: a failed probe or a response
-/// without a redirect leaves the origin as-is.
+/// Moves the session's base URL to the context-root redirect target when
+/// the server publishes one over `https`. Silent: a failed probe or a
+/// response without a redirect leaves the origin as-is.
 ///
 /// The credential goes wherever the target points, so a redirect to any
 /// other scheme (`http`, which would send it in clear) is ignored with a
 /// warning, whoever serves the domain's web root.
-fn probe_carddav_context_root(host: &mut CarddavHost, server: &Url) {
+fn probe_carddav_context_root(client: &mut CarddavClient, server: &Url) {
     let Ok(request) = http_well_known_request(server.as_str(), "carddav") else {
         return;
     };
 
-    let params = HttpSendParams::new(request);
-    let probe = pin!(http_well_known(Io::<Http>::new(), params));
+    let CarddavClient { app, session } = client;
+    let probe = app.run(|io| {
+        session.run(io, async |http, _, _, _| {
+            http_well_known(http, HttpSendParams::new(request)).await
+        })
+    });
 
-    if let Ok(output) = host.pump(probe)
+    if let Ok(output) = probe
         && let Some(root) = output.redirect_url.and_then(https_only)
     {
         if let Some(warning) = origin_moved(server, &root) {
             warn!("{warning}");
         }
 
-        host.context.base_url = root;
+        session.base_url = root;
     }
 }
 
@@ -300,12 +259,12 @@ fn build_auth(
     Ok(match auth {
         CarddavAuthConfig::None => None,
         CarddavAuthConfig::Basic { username, password } => {
-            let password = resolver.resolve(password)?;
-            let basic = HttpAuthBasic::new(username, password.expose_secret());
+            let password = boot::secret(resolver, &password)?;
+            let basic = HttpAuthBasic::new(username, password)?;
             Some(basic.to_authorization().into())
         }
         CarddavAuthConfig::Bearer { token } => {
-            let token = resolver.resolve(token)?;
+            let token = boot::secret(resolver, &token)?;
             let bearer = HttpAuthBearer::new(token.expose_secret());
             Some(bearer.to_authorization().into())
         }
@@ -499,16 +458,19 @@ pub(crate) fn check_addressbook_name(name: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use io_free::net::NetEndpoint;
-    use io_webdav::client::WebdavContext;
+    use io_free::net::connect::NetEndpoint;
+    use io_webdav::client::WebdavSession;
     use secrecy::SecretString;
     use url::Url;
 
-    use super::{
-        CarddavHost, https_only, origin_moved, parse_carddav_server, probe_carddav_context_root,
-        propfind_home,
+    use crate::{
+        carddav::client::{
+            CarddavClient, https_only, origin_moved, parse_carddav_server,
+            probe_carddav_context_root, propfind_home,
+        },
+        http_script::{self, Script},
+        net::App,
     };
-    use crate::http_script::{self, Script};
 
     #[test]
     fn a_server_naming_no_scheme_reads_as_https() {
@@ -564,7 +526,7 @@ mod tests {
         let (script, sent) = Script::new([response(), Vec::new(), response()]);
         let base = Url::parse("https://dav.example.org/").unwrap();
         let home = base.join("/dav/").unwrap();
-        let mut client = CarddavHost::from_parts(script, base, Some(home));
+        let mut client = CarddavClient::from_parts(script, base, Some(home));
 
         propfind_home(&mut client).unwrap();
         propfind_home(&mut client).unwrap();
@@ -600,12 +562,13 @@ mod tests {
             let (script, sent) = Script::new([moved.into_bytes()]);
             let endpoints = script.endpoints();
             let http_auth = Some(SecretString::from("Basic YWxpY2U6c2VjcmV0"));
-            let context = WebdavContext::new(server.clone(), http_auth);
-            let mut host = CarddavHost::scripted(script, context);
+            let session = WebdavSession::new(server.clone(), http_auth);
+            let app = App::scripted(script);
+            let mut client = CarddavClient { app, session };
 
-            probe_carddav_context_root(&mut host, &server);
+            probe_carddav_context_root(&mut client, &server);
 
-            assert_eq!(host.context.base_url.as_str(), base, "{location}");
+            assert_eq!(client.session.base_url.as_str(), base, "{location}");
 
             let sent = sent.lock().unwrap();
             assert_eq!(sent.len(), 1, "{location}");

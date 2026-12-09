@@ -5,7 +5,7 @@
 use anyhow::Result;
 use clap::Parser;
 use io_msgraph::v1::{
-    client::MsgraphClient as _,
+    client::MsgraphRun,
     rest::users::contact_folders::{MsgraphContactFolder, list::MsgraphContactFolderListParams},
 };
 use pimalaya_cli::{clap::args::PageTokenArg, output::Paginated, printer::Printer};
@@ -43,7 +43,9 @@ impl MsgraphContactFolderListCommand {
                     ..Default::default()
                 };
 
-                client.contact_folder_list(&params)?
+                client
+                    .app
+                    .msgraph_contact_folder_list(&mut client.session, &params)?
             }
         }
         .response;

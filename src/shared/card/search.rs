@@ -411,7 +411,7 @@ mod tests {
         backend::Backend,
         config::{AccountConfig, Config},
         http_script::{self, Script},
-        msgraph::{backend::MsgraphBackend, client::MsgraphHost},
+        msgraph::{backend::MsgraphBackend, client::MsgraphClient},
         shared::{
             card::search::{CardSearch, CardSearchSort, matched_page},
             client::AddressbookClient,
@@ -458,7 +458,7 @@ mod tests {
             AddressbookClient::new(Config::default(), "work".into(), account, Backend::Auto)
                 .unwrap();
         client.open_msgraph(MsgraphBackend {
-            inner: MsgraphHost::scripted_me(script, "token"),
+            inner: MsgraphClient::scripted_me(script, "token"),
         });
 
         let found = matched_page(&mut client, &search("elodie")).unwrap();

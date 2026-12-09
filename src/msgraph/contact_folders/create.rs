@@ -4,9 +4,7 @@
 
 use anyhow::Result;
 use clap::Parser;
-use io_msgraph::v1::{
-    client::MsgraphClient as _, rest::users::contact_folders::MsgraphContactFolder,
-};
+use io_msgraph::v1::{client::MsgraphRun, rest::users::contact_folders::MsgraphContactFolder};
 use pimalaya_cli::printer::Printer;
 
 use crate::msgraph::{client::MsgraphClient, contact_folders::render::MsgraphContactFolderOutput};
@@ -27,7 +25,10 @@ impl MsgraphContactFolderCreateCommand {
             display_name: self.name,
             ..Default::default()
         };
-        let created = client.contact_folder_create(&folder)?.response;
+        let created = client
+            .app
+            .msgraph_contact_folder_create(&mut client.session, &folder)?
+            .response;
 
         printer.out(MsgraphContactFolderOutput(created))
     }

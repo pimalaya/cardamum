@@ -4,7 +4,7 @@
 
 use anyhow::Result;
 use clap::Parser;
-use io_gpeople::v1::{client::GpeopleClient as _, rest::contact_groups::GpeopleContactGroup};
+use io_gpeople::v1::{client::GpeopleRun, rest::contact_groups::GpeopleContactGroup};
 use pimalaya_cli::printer::Printer;
 
 use crate::gpeople::{client::GpeopleClient, render::GpeopleContactGroupOutput};
@@ -28,7 +28,10 @@ pub struct GpeopleContactGroupUpdateCommand {
 impl GpeopleContactGroupUpdateCommand {
     pub fn execute(self, printer: &mut impl Printer, mut client: GpeopleClient) -> Result<()> {
         let resource_name = format!("contactGroups/{}", self.group_id);
-        let current = client.contact_group_get(&resource_name, None, &[])?;
+        let current =
+            client
+                .app
+                .gpeople_contact_group_get(&mut client.session, &resource_name, None, &[])?;
 
         let group = GpeopleContactGroup {
             resource_name,
@@ -36,7 +39,10 @@ impl GpeopleContactGroupUpdateCommand {
             name: Some(self.name),
             ..Default::default()
         };
-        let updated = client.contact_group_update(&group, &[], &[])?;
+        let updated =
+            client
+                .app
+                .gpeople_contact_group_update(&mut client.session, &group, &[], &[])?;
 
         printer.out(GpeopleContactGroupOutput(updated))
     }

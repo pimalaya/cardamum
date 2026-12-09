@@ -213,7 +213,7 @@ mod tests {
         backend::Backend,
         config::{AccountConfig, Config},
         http_script::{self, Script},
-        msgraph::{backend::MsgraphBackend, client::MsgraphHost},
+        msgraph::{backend::MsgraphBackend, client::MsgraphClient},
         shared::client::AddressbookClient,
     };
 
@@ -254,7 +254,7 @@ mod tests {
             AddressbookClient::new(Config::default(), "work".into(), account, Backend::Auto)
                 .unwrap();
         client.open_msgraph(MsgraphBackend {
-            inner: MsgraphHost::scripted_me(script, "token"),
+            inner: MsgraphClient::scripted_me(script, "token"),
         });
 
         let mut out = Captured::default();

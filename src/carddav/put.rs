@@ -7,7 +7,7 @@ use core::fmt;
 
 use anyhow::Result;
 use clap::Parser;
-use io_webdav::client::WebdavClient as _;
+use io_webdav::client::WebdavRun;
 use pimalaya_cli::{printer::Printer, sanitize};
 use schemars::JsonSchema;
 use serde::Serialize;
@@ -53,10 +53,16 @@ impl CarddavPutCommand {
         let contents = read_source(&self.vcard)?;
 
         let (id, etag) = if self.if_none_match.is_some() {
-            let created = client.card_create(&self.addressbook_id, &self.card_id, contents)?;
+            let created = client.app.carddav_card_create(
+                &mut client.session,
+                &self.addressbook_id,
+                &self.card_id,
+                contents,
+            )?;
             (created.id, created.etag)
         } else {
-            let updated = client.card_update(
+            let updated = client.app.carddav_card_update(
+                &mut client.session,
                 &self.addressbook_id,
                 &self.card_id,
                 contents,

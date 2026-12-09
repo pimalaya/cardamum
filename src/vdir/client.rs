@@ -1,17 +1,16 @@
 //! # Vdir client
 //!
-//! Wraps cardamum's [`VdirHost`], resolving collection names to their
-//! paths under the vdir root.
+//! The vdir catalogue beside the root of the store, resolving collection
+//! names to their paths under it.
 
 use std::{
     fs,
-    ops::{Deref, DerefMut},
     path::{Component, Path},
 };
 
 use anyhow::{Result, anyhow};
 use io_vdir::{
-    client::{VdirClient as VdirClientMethods, VdirClientError},
+    client::{VdirRun, error::VdirClientError},
     item::{
         copy::VdirItemCopyError, delete::VdirItemDeleteError, get::VdirItemGetError,
         locate::VdirItemLocateError, r#move::VdirItemMoveError,
@@ -23,19 +22,25 @@ use pimalaya_cli::error::CodedError;
 use crate::{
     config::{AccountConfig, VdirConfig},
     error::ErrorCode,
-    vdir::host::VdirHost,
+    vdir::app::App,
 };
 
 /// The vdir client a command runs against.
 pub struct VdirClient {
-    inner: VdirHost,
+    /// The catalogue io-vdir's commands run on.
+    pub app: App<'static>,
+    /// The directory the collections are listed under.
+    pub root: VdirPath,
 }
 
 impl VdirClient {
-    /// Opens the client rooted at the configured home directory.
+    /// Opens the client rooted at the configured home directory. Nothing
+    /// is read yet.
     pub fn new(config: VdirConfig) -> Self {
-        let inner = VdirHost::new(config.root);
-        Self { inner }
+        Self {
+            app: App::new(&()),
+            root: VdirPath::from(config.root),
+        }
     }
 
     /// Resolves a collection name to its path under the vdir root.
@@ -44,7 +49,7 @@ impl VdirClient {
     /// would otherwise surface a raw OS error, or remove whatever a name
     /// that is not one directory name reaches.
     pub fn collection_path(&self, name: &str) -> Result<VdirPath> {
-        collection_dir(self.root(), name).ok_or_else(|| {
+        collection_dir(&self.root, name).ok_or_else(|| {
             let message = format!("Collection `{name}` not found");
             CodedError::new(ErrorCode::AddressbookNotFound, message).into()
         })
@@ -96,7 +101,7 @@ pub(crate) fn check_item_absent(
     id: &str,
     verb: &str,
 ) -> Result<()> {
-    match client.item_locate(target, id) {
+    match client.app.vdir_item_locate(target, id) {
         Ok(_) => {
             let message = format!(
                 "Cannot {verb} item `{id}` into `{target_name}`: it holds an item of that id already"
@@ -117,20 +122,6 @@ pub(crate) fn is_dir_name(id: &str) -> bool {
     match (components.next(), components.next()) {
         (Some(Component::Normal(name)), None) => name == id,
         _ => false,
-    }
-}
-
-impl Deref for VdirClient {
-    type Target = VdirHost;
-
-    fn deref(&self) -> &Self::Target {
-        &self.inner
-    }
-}
-
-impl DerefMut for VdirClient {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.inner
     }
 }
 

@@ -6,7 +6,7 @@
 use anyhow::Result;
 use clap::Parser;
 use io_gpeople::v1::{
-    client::GpeopleClient as _,
+    client::GpeopleRun,
     rest::people::{
         connections::list::GpeopleConnectionListParams, vcard::GPEOPLE_PERSON_VCARD_FIELDS,
     },
@@ -45,7 +45,11 @@ impl GpeopleConnectionListCommand {
             request_sync_token: true,
             ..Default::default()
         };
-        let page = client.connection_list(GPEOPLE_PERSON_VCARD_FIELDS, &params)?;
+        let page = client.app.gpeople_connection_list(
+            &mut client.session,
+            GPEOPLE_PERSON_VCARD_FIELDS,
+            &params,
+        )?;
 
         printer.out(Paginated {
             inner: GpeoplePersonsOutput {

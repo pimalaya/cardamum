@@ -6,7 +6,7 @@ status: current
 
 # Packaging
 
-Cardamum is an application, the top layer of the Pimalaya stack: it is an io-free host, running the sans-I/O io-* libraries' coroutines on hosts of its own built on pimalaya-stream's `NetHost` and `FsHost`, and renders their results, the CLI plumbing and the TOML configuration coming from pimalaya-cli and pimalaya-config.
+Cardamum is an application, the top layer of the Pimalaya stack: it is an io-free application, running the sans-I/O io-* libraries' commands on catalogues it declares with io-free's `app!` over io-free-hosts' modules, and renders their results, the CLI plumbing and the TOML configuration coming from pimalaya-cli and pimalaya-config.
 
 ### Requirement: Released dependencies, patched only while unreleased
 Dependencies SHALL name released versions. A `[patch.crates-io]` entry is allowed only while a needed change rides unreleased upstream, the cairn change adding it SHALL say what it waits on (Cargo.toml carrying no comment in its dependency or patch sections), and it SHALL be dropped as that crate publishes.
@@ -45,16 +45,16 @@ clippy `--all-targets -D warnings` SHALL pass on the default build, all features
 ### Requirement: Live provider suites
 tests/google.rs, tests/microsoft.rs and tests/fastmail.rs SHALL run the built binary against Google (People, CardDAV), Microsoft Graph and Fastmail (JMAP, CardDAV), ignored unless asked: `anonymous::` with a made-up token, `credentialed::` read-only on the test accounts with tokens the suite mints, in the cardamum repository once its secrets exist. CI SHALL run them weekly (Mondays 03:00 UTC, the family's slot for cardamum) and by hand (`gh workflow run tests.yml`), never on a push, and a release SHALL run them by hand on the commit it tags; the offline jobs run on every push. A token SHALL reach the binary through its environment only, and no assertion SHALL print a card's value.
 
-### Requirement: Cardamum is an io-free host
-Cardamum SHALL run every coroutine of io-http, io-webdav, io-jmap, io-msgraph, io-gpeople and io-vdir on a host of its own. src/http.rs `HttpHost` runs io-http's `HttpLayer` over pimalaya-stream's `NetHost` and implements `WebdavClient`, `JmapClient`, `MsgraphClient` and `GpeopleClient` over the context each backend gives it. src/vdir/host.rs `VdirHost` implements `VdirClient` over pimalaya-stream's `FsHost`, drawing the random bytes of each write itself. src/ SHALL name no std client of a family crate, and a build SHALL take those crates with their `client` feature and without `std`. io-oauth's std client MAY stay in the live suites, which mint their tokens with it. io-pimdir is apart: cardamum keeps its 1.x blocking client, which does its own I/O. A family crate SHALL appear once in a build's dependency graph.
+### Requirement: Cardamum runs on io-free's app catalogue
+Cardamum SHALL run every command of io-http, io-webdav, io-jmap, io-msgraph, io-gpeople and io-vdir on a catalogue it declares with io-free's `app!`, calling the library's extension traits (`WebdavRun`, `JmapRun`, `MsgraphRun`, `GpeopleRun`, `VdirRun`) or `app.run` for a coroutine no command wraps, and SHALL write no pump loop and build no host by hand. src/boot.rs declares the bootstrap catalogue (io-free-hosts' fs, env and process modules), on which the configuration loads (`pimalaya_config::toml::load`) and the secret commands run, lending them the terminal; src/net.rs the network catalogue (cardamum's net module over io-free-hosts' blocking one, and env), one `App` per network backend opened, built from the `NetView` of the backend's block (one profile from its `tls` and `proxy` tables through `pimalaya_config::net::profile_view`, the deadlines of "Network deadlines") and kept beside the session state its library lends to every command; src/vdir/app.rs the vdir catalogue (fs and random). The secrets a backend names (its credential and its proxy password) SHALL be resolved into the account's `SecretResolver` before its catalogue is built. src/ SHALL name no std client of a family crate, and a build SHALL take those crates with their `client` feature alone; the live suites mint their tokens through io-oauth's `Oauth20Run` on a catalogue of their own. io-pimdir is apart: cardamum keeps its 1.x blocking client, which does its own I/O. A family crate SHALL appear once in a build's dependency graph.
 
 #### Scenario: A CardDAV-only build takes the client halves
 - GIVEN `--no-default-features --features rustls-ring,carddav`
 - WHEN `cargo tree -e normal,features` and `cargo tree -d` run
 - THEN io-webdav and io-http show `client` and no `std`, and no family crate is listed twice
 
-### Requirement: TLS provider features reach pimalaya-stream alone
-`rustls-ring`, `rustls-aws` and `native-tls` SHALL forward to pimalaya-stream alone, the protocol crates declaring no TLS feature. `vendored` SHALL forward to pimalaya-stream and io-pimdir.
+### Requirement: TLS provider features reach io-free-hosts alone
+`rustls-ring`, `rustls-aws` and `native-tls` SHALL forward to io-free-hosts alone, the protocol crates declaring no TLS feature. `vendored` SHALL forward to io-free-hosts and io-pimdir.
 
 ### Requirement: Minimum Rust version
 `rust-version` SHALL be 1.92, the family's single MSRV.

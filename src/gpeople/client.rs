@@ -1,110 +1,103 @@
 //! # People client
 //!
-//! Cardamum's HTTP host serving Google People: the host implements
-//! io-gpeople's [`GpeopleClientMethods`] over the credential its
-//! [`GpeopleContext`] holds.
-
-use std::{
-    ops::{Deref, DerefMut},
-    pin::pin,
-};
+//! The network catalogue beside io-gpeople's [`GpeopleSession`], built from
+//! the account's `[gpeople]` block: every command runs on the catalogue,
+//! lent the session, which holds the credential.
 
 use anyhow::{Result, anyhow};
+use io_free::run::Run;
 use io_gpeople::v1::{
-    client::{GpeopleClient as GpeopleClientMethods, GpeopleClientError},
-    send::{GPEOPLE_API_BASE, GpeopleApiError, GpeopleSendError, gpeople_request},
+    client::GpeopleSession,
+    send::{GPEOPLE_API_BASE, GpeopleApiError, GpeopleSendError, gpeople_request, gpeople_send},
 };
+use io_http::rfc9110::request::HttpRequest;
 use pimalaya_config::secret::SecretResolver;
-use pimalaya_stream::{proxy::Proxy, tls::Tls};
 use secrecy::{ExposeSecret, SecretString};
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 use url::Url;
 
 use crate::{
-    config::{AccountConfig, ProxyConfig},
+    boot,
+    config::{AccountConfig, GpeopleConfig},
     error::{ErrorCode, coded_cause},
-    http::HttpHost,
+    net::App,
     shared::refusal::Refusal,
 };
 
-/// Cardamum's HTTP host serving Google People.
-pub type GpeopleHost = HttpHost<GpeopleContext>;
-
-/// What io-gpeople's client trait reads off the host.
-pub struct GpeopleContext {
-    /// The `Authorization` header value every request carries (`Bearer
-    /// <token>`).
-    pub http_auth: SecretString,
-}
-
-impl GpeopleClientMethods for GpeopleHost {
-    fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, GpeopleClientError>
-    where
-        F: Future<Output = Result<T, E>>,
-        GpeopleClientError: From<E>,
-    {
-        let coroutine = pin!(coroutine);
-        Ok(self.pump(coroutine)?)
-    }
-
-    fn http_auth(&self) -> &SecretString {
-        &self.context.http_auth
-    }
-}
-
-impl GpeopleHost {
-    /// A host sending the bearer `token`.
-    ///
-    /// The connection opens at the first request.
-    pub fn connect(token: &SecretString, tls: Tls, proxy: Proxy) -> Self {
-        let context = GpeopleContext {
-            http_auth: SecretString::from(format!("Bearer {}", token.expose_secret())),
-        };
-
-        Self::new(tls, proxy, context)
-    }
-}
-
-#[cfg(test)]
-impl GpeopleHost {
-    /// A host over `script` sending the bearer `token`.
-    pub fn scripted_token(script: crate::http_script::Script, token: &str) -> Self {
-        let context = GpeopleContext {
-            http_auth: SecretString::from(format!("Bearer {token}")),
-        };
-
-        Self::scripted(script, context)
-    }
-}
-
-/// The People host the protocol-specific commands run against.
+/// The People client every command runs against.
 pub struct GpeopleClient {
-    inner: GpeopleHost,
+    /// The catalogue io-gpeople's commands run on.
+    pub app: App<'static>,
+    /// The session they are lent: the credential and the connections.
+    pub session: GpeopleSession,
+}
+
+impl GpeopleClient {
+    /// Opens the client of a `[gpeople]` block, its credentials resolved
+    /// through `resolver` first. The connection opens at the first
+    /// request.
+    pub fn open(config: GpeopleConfig, resolver: &mut SecretResolver) -> Result<Self> {
+        let token = boot::secret(resolver, &config.auth.token)?;
+        let app = App::build(&config.tls, config.proxy.as_ref(), resolver)?;
+
+        let http_auth = SecretString::from(format!("Bearer {}", token.expose_secret()));
+        let mut session = GpeopleSession::new(http_auth);
+        session.layer.alpn = config.alpn;
+
+        Ok(Self { app, session })
+    }
+
+    /// Sends `request` as written, returning what People answered.
+    pub fn raw<T: DeserializeOwned>(
+        &mut self,
+        request: HttpRequest,
+    ) -> Result<T, GpeopleSendError> {
+        let Self { app, session } = self;
+        app.run(|io| session.run(io, async |http, _| gpeople_send(http, request).await))
+    }
+
+    /// The resource `<collection>/<id>`, queried by `pairs`, as People
+    /// sent it, the id one percent-encoded segment.
+    pub fn raw_get(
+        &mut self,
+        collection: &str,
+        id: &str,
+        pairs: &[(&str, String)],
+    ) -> Result<Value, GpeopleSendError> {
+        if matches!(id, "" | "." | "..") {
+            let err = format!("Resource name {collection}/{id:?} names no resource");
+            return Err(GpeopleSendError::InvalidRequest(err));
+        }
+
+        let mut url = Url::parse(GPEOPLE_API_BASE)?;
+        url.path_segments_mut()
+            .map_err(|()| GpeopleSendError::InvalidRequest(GPEOPLE_API_BASE.into()))?
+            .pop_if_empty()
+            .push(collection)
+            .push(id);
+        url.query_pairs_mut()
+            .extend_pairs(pairs.iter().map(|(key, value)| (*key, value.as_str())));
+
+        let request = gpeople_request(&self.session.http_auth, "GET", url)?;
+        self.raw::<Value>(request)
+    }
 }
 
 #[cfg(test)]
 impl GpeopleClient {
-    /// Wraps a People host, as a test drives one over a script.
-    pub fn over(inner: GpeopleHost) -> Self {
-        Self { inner }
+    /// A client over `script` sending the bearer `token`.
+    pub fn scripted_token(script: crate::http_script::Script, token: &str) -> Self {
+        let http_auth = SecretString::from(format!("Bearer {token}"));
+
+        Self {
+            app: App::scripted(script),
+            session: GpeopleSession::new(http_auth),
+        }
     }
 }
 
-impl Deref for GpeopleClient {
-    type Target = GpeopleHost;
-
-    fn deref(&self) -> &Self::Target {
-        &self.inner
-    }
-}
-
-impl DerefMut for GpeopleClient {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.inner
-    }
-}
-
-/// Opens the People host of the account.
+/// Opens the People client of the account.
 ///
 /// Bails when the account has no `[gpeople]` block.
 pub fn build_gpeople_client(
@@ -116,18 +109,13 @@ pub fn build_gpeople_client(
         .take()
         .ok_or_else(|| anyhow!("Google People config is missing for account `{name}`"))?;
 
-    let token = gpeople_config.auth.token.get()?;
-    let tls = gpeople_config.tls.into_tls(gpeople_config.alpn);
-    let proxy = ProxyConfig::resolve(gpeople_config.proxy, &mut SecretResolver::new())?;
-    let inner = GpeopleHost::connect(&token, tls, proxy);
-
-    Ok(GpeopleClient { inner })
+    GpeopleClient::open(gpeople_config, &mut SecretResolver::new())
 }
 
 /// The code of a People refusal in an error chain ([`google_code`]).
 pub(crate) fn refusal_code(cause: &(dyn std::error::Error + 'static)) -> Option<ErrorCode> {
-    match cause.downcast_ref::<GpeopleClientError>()? {
-        GpeopleClientError::Send(GpeopleSendError::Api(err)) => google_code(err),
+    match cause.downcast_ref::<GpeopleSendError>()? {
+        GpeopleSendError::Api(err) => google_code(err),
         _ => None,
     }
 }
@@ -136,12 +124,7 @@ pub(crate) fn refusal_code(cause: &(dyn std::error::Error + 'static)) -> Option<
 /// the status, the first reason (else the canonical status) and the
 /// message of what People answered.
 pub(crate) fn refusal(cause: &(dyn std::error::Error + 'static)) -> Option<Refusal> {
-    let err = match cause.downcast_ref::<GpeopleClientError>() {
-        Some(GpeopleClientError::Send(err)) => err,
-        Some(_) => return None,
-        None => cause.downcast_ref::<GpeopleSendError>()?,
-    };
-    let err = err.api()?;
+    let err = cause.downcast_ref::<GpeopleSendError>()?.api()?;
     let reason = err.reasons.first().or(err.google_status.as_ref());
 
     Some(Refusal {
@@ -153,38 +136,10 @@ pub(crate) fn refusal(cause: &(dyn std::error::Error + 'static)) -> Option<Refus
     })
 }
 
-impl GpeopleClient {
-    /// The resource `<collection>/<id>`, queried by `pairs`, as People
-    /// sent it, the id one percent-encoded segment.
-    pub fn raw_get(
-        &mut self,
-        collection: &str,
-        id: &str,
-        pairs: &[(&str, String)],
-    ) -> Result<Value, GpeopleClientError> {
-        if matches!(id, "" | "." | "..") {
-            let err = format!("Resource name {collection}/{id:?} names no resource");
-            return Err(GpeopleSendError::InvalidRequest(err).into());
-        }
-
-        let mut url = Url::parse(GPEOPLE_API_BASE).map_err(GpeopleSendError::from)?;
-        url.path_segments_mut()
-            .map_err(|()| GpeopleSendError::InvalidRequest(GPEOPLE_API_BASE.into()))?
-            .pop_if_empty()
-            .push(collection)
-            .push(id);
-        url.query_pairs_mut()
-            .extend_pairs(pairs.iter().map(|(key, value)| (*key, value.as_str())));
-
-        let auth = self.http_auth().clone();
-        self.raw::<Value>(gpeople_request(&auth, "GET", url)?)
-    }
-}
-
 /// The failure of a request naming one person, coded `card-not-found`
 /// when People holds no such person, its message People's: the specific
 /// commands code it as the unified ones do.
-pub(crate) fn person_refusal(err: GpeopleClientError) -> anyhow::Error {
+pub(crate) fn person_refusal(err: GpeopleSendError) -> anyhow::Error {
     match is_missing(&err) {
         true => coded_cause(err, ErrorCode::CardNotFound),
         false => err.into(),
@@ -194,19 +149,13 @@ pub(crate) fn person_refusal(err: GpeopleClientError) -> anyhow::Error {
 /// Whether People refused to create a contact group because the user
 /// holds one of that name already: the 409 contactGroups.create answers a
 /// duplicate name.
-pub(crate) fn is_group_taken(err: &GpeopleClientError) -> bool {
-    match err {
-        GpeopleClientError::Send(send) => send.status() == Some(409),
-        _ => false,
-    }
+pub(crate) fn is_group_taken(err: &GpeopleSendError) -> bool {
+    err.status() == Some(409)
 }
 
 /// Whether a person request found no person: 404, or 410 for one gone.
-pub(crate) fn is_missing(err: &GpeopleClientError) -> bool {
-    match err {
-        GpeopleClientError::Send(send) => matches!(send.status(), Some(404 | 410)),
-        _ => false,
-    }
+pub(crate) fn is_missing(err: &GpeopleSendError) -> bool {
+    matches!(err.status(), Some(404 | 410))
 }
 
 /// The code of a Google refusal, neverest's (its src/throttle.rs): a 429,
@@ -296,7 +245,7 @@ mod tests {
     use crate::{
         error::{self, ErrorCode},
         gpeople::{
-            client::{GpeopleClient, GpeopleHost},
+            client::GpeopleClient,
             connection::{
                 delete::GpeopleConnectionDeleteCommand, get::GpeopleConnectionGetCommand,
             },
@@ -308,8 +257,7 @@ mod tests {
     fn refusing(status: u16, message: &str) -> GpeopleClient {
         let body = json!({"error": {"code": status, "message": message}}).to_string();
         let (script, _) = Script::new([http_script::response(status, "application/json", &body)]);
-        let inner = GpeopleHost::scripted_token(script, "token");
-        GpeopleClient { inner }
+        GpeopleClient::scripted_token(script, "token")
     }
 
     /// A specific command naming a person People does not hold carries
@@ -351,9 +299,7 @@ mod tests {
         let run = |args: &[&str], body: Value| {
             let response = http_script::response(200, "application/json", &body.to_string());
             let (script, requests) = Script::new([response]);
-            let client = GpeopleClient {
-                inner: GpeopleHost::scripted_token(script, "token"),
-            };
+            let client = GpeopleClient::scripted_token(script, "token");
             let mut printer = CapturePrinter::default();
 
             match args[0] {

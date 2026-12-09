@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use anyhow::Result;
 use clap::Parser;
-use io_jmap::{client::JmapClient as _, rfc9610::contact_card::copy::JmapContactCardCopyArgs};
+use io_jmap::{client::JmapRun, rfc9610::contact_card::copy::JmapContactCardCopyArgs};
 use pimalaya_cli::printer::Printer;
 
 use crate::jmap::{client::JmapClient, set::JmapSetReceipt};
@@ -52,7 +52,9 @@ impl JmapContactCardCopyCommand {
             })
             .collect();
 
-        let out = client.contact_card_copy(self.from_account, cards)?;
+        let out = client
+            .app
+            .jmap_contact_card_copy(&mut client.state, self.from_account, cards)?;
 
         let ids: Vec<String> = out
             .created

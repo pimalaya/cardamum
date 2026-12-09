@@ -6,7 +6,7 @@
 
 use anyhow::{Context, Result};
 use io_jmap::{
-    client::JmapClient as _,
+    client::JmapRun,
     rfc8620::{JMAP_CORE_CAPABILITY, error::JmapMethodError, request::JmapRequest},
     rfc9610::JMAP_CONTACTS_CAPABILITY,
 };
@@ -47,7 +47,7 @@ impl JmapRawList {
 /// Sends `<object>/get` of `ids` (every object when `None`) under the
 /// contacts capability; a method answering `error` fails with it.
 pub fn get(client: &mut JmapClient, object: &str, ids: Option<Vec<String>>) -> Result<JmapRawList> {
-    let session = client.session().context("No JMAP session")?;
+    let session = client.state.session.as_ref().context("No JMAP session")?;
     let account_id = session.account_for(JMAP_CONTACTS_CAPABILITY)?.to_owned();
     let args = json!({"accountId": account_id, "ids": ids});
     let request = JmapRequest {
@@ -58,7 +58,7 @@ pub fn get(client: &mut JmapClient, object: &str, ids: Option<Vec<String>>) -> R
         method_calls: vec![(format!("{object}/get"), args, String::from("c0"))],
         created_ids: None,
     };
-    let response = client.raw(request)?;
+    let response = client.app.jmap_raw(&mut client.state, request)?;
 
     let Some((name, args, _)) = response.method_responses.into_iter().next() else {
         anyhow::bail!("The JMAP server answered no {object}/get");

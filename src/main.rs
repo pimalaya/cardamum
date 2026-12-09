@@ -44,12 +44,13 @@
 //! io-msgraph, people over io-gpeople, vdir over io-vdir and pimdir over
 //! io-pimdir, each behind its own cargo feature.
 //!
-//! The hosts: [`http`] runs io-http's layer over pimalaya-stream's
-//! `NetHost`, one connection per origin, and serves the four network
-//! backends, each implementing its library's client trait over the context
-//! it gives the host; [`vdir::host`] answers io-vdir's filesystem requests
-//! with pimalaya-stream's `FsHost`; [`net`] holds their one deadline.
-//! io-pimdir's blocking client does its own I/O, as before.
+//! The catalogues: each declares with io-free's `app!` the io-free-hosts
+//! modules its coroutines run on. [`boot`] loads the configuration and
+//! runs the secret commands before any backend opens; [`net`] serves the
+//! four network backends, each keeping one `App` beside the session state
+//! its library lends to every command (`app.carddav_card_list(&mut
+//! session, ..)`); [`vdir::app`] serves io-vdir's filesystem and random
+//! requests. io-pimdir's blocking client does its own I/O, as before.
 //!
 //! The cross-backend layer is owned here, not by a per-domain
 //! aggregator crate, per the org's aggregator-retirement decision: the
@@ -77,6 +78,7 @@
 
 mod account;
 mod backend;
+mod boot;
 mod capability;
 #[cfg(feature = "carddav")]
 mod carddav;
@@ -85,13 +87,6 @@ mod config;
 mod error;
 #[cfg(feature = "gpeople")]
 mod gpeople;
-#[cfg(any(
-    feature = "carddav",
-    feature = "gpeople",
-    feature = "jmap",
-    feature = "msgraph"
-))]
-mod http;
 #[cfg(all(
     test,
     any(
@@ -123,7 +118,7 @@ mod shared;
 #[cfg(feature = "vdir")]
 mod vdir;
 
-use std::process;
+use std::{path::Path, process};
 
 use anyhow::Result;
 use clap::CommandFactory;
@@ -134,12 +129,11 @@ use pimalaya_cli::{
     printer::StdoutPrinter,
     welcome::{is_wanted, shipped_sample},
 };
-use pimalaya_config::toml::{ConfigMissingError, TomlConfig};
+use pimalaya_config::toml::ConfigMissingError;
 use simd_cpu::SimdCpu;
 
 use crate::{
     cli::Cli,
-    config::Config,
     error::ErrorCode,
     session::{Session, SessionAccount},
 };
@@ -161,7 +155,8 @@ fn main() {
         && is_wanted(&printer)
     {
         let sample = shipped_sample("cardamum");
-        let welcome = cli::welcome(&missing.path, &config_paths, sample.as_deref());
+        let path = Path::new(&missing.path);
+        let welcome = cli::welcome(path, &config_paths, sample.as_deref());
         eprint!("{welcome}");
         process::exit(EXIT_FAILURE);
     }
@@ -180,7 +175,7 @@ fn execute(cli: Cli, printer: &mut StdoutPrinter) -> Result<()> {
 
     let Some(cmd) = cli.cmd else {
         let config_missing = || {
-            let config = Config::load(account.config_paths);
+            let config = boot::load(account.config_paths);
             config.err().filter(|err| err.is::<ConfigMissingError>())
         };
         return meet_bare_invocation(printer, Cli::command(), config_missing);

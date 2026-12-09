@@ -45,6 +45,7 @@ use crate::vdir::{cli::VdirCommand, client::build_vdir_client};
 use crate::{
     account::cli::AccountCommand,
     backend::{self, Backend},
+    boot,
     config::{AccountConfig, Config},
     error::{self, ErrorCode},
     json_schema,
@@ -149,7 +150,7 @@ pub fn resolve_account(
     config_paths: &[PathBuf],
     account_name: Option<&str>,
 ) -> Result<(Config, String, AccountConfig)> {
-    let mut config = Config::load(config_paths)?;
+    let mut config = boot::load(config_paths)?;
     let (name, account_config) = config.take_account(account_name)?;
     Ok((config, name, account_config))
 }

@@ -5,9 +5,7 @@
 
 use anyhow::Result;
 use clap::Parser;
-use io_jmap::{
-    client::JmapClient as _, rfc9610::contact_card::changes::JmapContactCardChangesOptions,
-};
+use io_jmap::{client::JmapRun, rfc9610::contact_card::changes::JmapContactCardChangesOptions};
 use pimalaya_cli::printer::Printer;
 
 use crate::jmap::{client::JmapClient, render::JmapChangesOutput};
@@ -25,8 +23,11 @@ pub struct JmapContactCardChangesCommand {
 
 impl JmapContactCardChangesCommand {
     pub fn execute(self, printer: &mut impl Printer, mut client: JmapClient) -> Result<()> {
-        let out = client
-            .contact_card_changes(self.since_state, JmapContactCardChangesOptions::default())?;
+        let out = client.app.jmap_contact_card_changes(
+            &mut client.state,
+            self.since_state,
+            JmapContactCardChangesOptions::default(),
+        )?;
 
         printer.out(JmapChangesOutput {
             created: out.created,

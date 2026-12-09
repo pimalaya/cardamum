@@ -618,6 +618,21 @@ mod tests {
         crate::boot::load(&[file.path().to_path_buf()])
     }
 
+    /// A `-c` path that is not UTF-8 reaches the filesystem as spelled,
+    /// never through lossy text.
+    #[cfg(unix)]
+    #[test]
+    fn a_configuration_path_that_is_not_utf8_loads() {
+        use std::{ffi::OsStr, fs, os::unix::ffi::OsStrExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(OsStr::from_bytes(b"config-\xff.toml"));
+        fs::write(&path, "[accounts.a]\n").unwrap();
+
+        let config = crate::boot::load(&[path]).unwrap();
+        assert!(config.accounts.contains_key("a"));
+    }
+
     #[cfg(feature = "pimdir")]
     #[test]
     fn a_mandatory_path_expands_the_leading_tilde() {

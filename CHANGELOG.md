@@ -23,8 +23,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - Changed the vdir backend to flush each file it writes and its directory before reporting the write done, staging it on a temporary file named at random that is never replaced.
 - Changed the `rustls-ring`, `rustls-aws`, `native-tls` and `vendored` features to enable io-free-hosts' alone, the io-* crates declaring no TLS feature any more.
 - Changed every backend to run its library's commands on io-free's app catalogue: the network backends on io-free-hosts' net module, which decides each connection's proxy and TLS, vdir on its filesystem and random modules, and the configuration loading and the secret commands on a bootstrap catalogue before any backend connects. pimalaya-stream and io-proxy are no longer dependencies.
-- Changed the `tls` and `proxy` tables to pimalaya-config's, read with the same keys: a refused proxy table reads pimalaya-config's message (`Invalid proxy url`, `Proxy password requires a username`), and SOCKS5 credentials outside 1 to 255 octets or an HTTP proxy username holding a colon are refused before connecting.
-- Changed a connection taking its proxy from the environment to read `https_proxy` before `all_proxy` for an `https` server, and `all_proxy` alone for a plain `http` one, where `all_proxy` came first for both: the system proxy rule of io-free-hosts, shared by the family.
+- Changed the `tls` and `proxy` tables to pimalaya-config's, read with the same keys, and a `proxy.username` and `proxy.password` that could never authenticate, SOCKS5 credentials outside 1 to 255 octets or an HTTP username holding a colon, to be refused before connecting where the connection to the proxy failed.
 - Changed a CardDAV `auth.basic.username` holding a colon to be refused before connecting, the Basic credentials unable to carry it (RFC 7617 section 2).
 
 ### Fixed
@@ -34,7 +33,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 ### Security
 
 - Fixed a proxy named `https://`, in `proxy.url` or in a proxy environment variable, being reached as a plain HTTP proxy, its `Proxy-Authorization` sent in clear: Cardamum speaks no TLS to a proxy, so such a URL is now refused. A proxy speaking plain HTTP is named `http://`.
-- Fixed a connection taking its proxy from the environment skipping a first proxy variable (lowercase before uppercase) that is not a proxy URL, going on to the next variable and finally connecting directly: the connection now fails naming the variable.
+- Fixed a connection taking its proxy from the environment skipping a first proxy variable (`all_proxy` before `https_proxy`, lowercase before uppercase) that is not a proxy URL, going on to the next variable and finally connecting directly: the connection now fails naming the variable.
 - Fixed proxy credentials that could never authenticate being sent anyway, a SOCKS5 username without a password sending an empty password: they are now refused before connecting.
 
 ## [1.0.0] - 2026-11-26

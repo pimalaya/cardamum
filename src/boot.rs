@@ -7,7 +7,8 @@
 use std::path::PathBuf;
 
 use anyhow::Result;
-use io_free::run::Run;
+use io_free::{fs::path::FsPath, run::Run};
+use io_free_hosts::fs::std::fs_path_from_std;
 use pimalaya_config::toml::{self, LoadError};
 
 use crate::config::Config;
@@ -33,10 +34,7 @@ impl App<'static> {
 /// A missing configuration fails with the loader's `ConfigMissingError`
 /// itself, which main meets with the welcome.
 pub fn load(paths: &[PathBuf]) -> Result<Config> {
-    let paths: Vec<String> = paths
-        .iter()
-        .map(|path| path.to_string_lossy().into_owned())
-        .collect();
+    let paths: Vec<FsPath> = paths.iter().map(|path| fs_path_from_std(path)).collect();
 
     let mut app = App::boot();
 

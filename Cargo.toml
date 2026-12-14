@@ -20,10 +20,10 @@ default = ["rustls-ring", "carddav", "jmap", "msgraph", "gpeople", "vdir", "pimd
 native-tls = ["io-net-std?/native-tls"]
 rustls-aws = ["io-net-std?/rustls-aws"]
 rustls-ring = ["io-net-std?/rustls-ring"]
-carddav = ["dep:io-webdav", "dep:io-http", "dep:io-env", "dep:io-net", "dep:io-net-std", "pimalaya-config/net", "dep:io-pimdir", "dep:ariadne", "io-pimdir/contact"]
-jmap = ["dep:io-jmap", "dep:io-http", "dep:io-env", "dep:io-net", "dep:io-net-std", "pimalaya-config/net", "dep:blake3", "vcard-rs/jscontact", "dep:io-pimdir", "dep:ariadne", "io-pimdir/contact"]
-msgraph = ["dep:io-msgraph", "dep:io-http", "dep:io-env", "dep:io-net", "dep:io-net-std", "pimalaya-config/net", "io-msgraph/vcard", "dep:io-pimdir", "dep:ariadne", "io-pimdir/contact"]
-gpeople = ["dep:io-gpeople", "dep:io-http", "dep:io-env", "dep:io-net", "dep:io-net-std", "pimalaya-config/net", "io-gpeople/vcard", "dep:io-pimdir", "dep:ariadne", "io-pimdir/contact"]
+carddav = ["dep:io-webdav", "dep:io-http", "dep:io-env", "dep:io-net", "dep:io-net-std", "pimalaya-config/net-std", "dep:io-pimdir", "dep:ariadne", "io-pimdir/contact"]
+jmap = ["dep:io-jmap", "dep:io-http", "dep:io-env", "dep:io-net", "dep:io-net-std", "pimalaya-config/net-std", "dep:blake3", "vcard-rs/jscontact", "dep:io-pimdir", "dep:ariadne", "io-pimdir/contact"]
+msgraph = ["dep:io-msgraph", "dep:io-http", "dep:io-env", "dep:io-net", "dep:io-net-std", "pimalaya-config/net-std", "io-msgraph/vcard", "dep:io-pimdir", "dep:ariadne", "io-pimdir/contact"]
+gpeople = ["dep:io-gpeople", "dep:io-http", "dep:io-env", "dep:io-net", "dep:io-net-std", "pimalaya-config/net-std", "io-gpeople/vcard", "dep:io-pimdir", "dep:ariadne", "io-pimdir/contact"]
 vdir = ["dep:io-vdir", "dep:io-random-std", "dep:io-pimdir", "dep:ariadne", "io-pimdir/contact"]
 pimdir = ["dep:io-pimdir", "dep:ariadne", "io-pimdir/client", "io-pimdir/contact", "io-pimdir/search"]
 vendored = ["io-net-std?/vendored", "io-pimdir?/vendored"]
@@ -72,7 +72,7 @@ io-vdir = { version = "0.3", default-features = false, features = ["client", "se
 io-webdav = { version = "0.14.0", default-features = false, features = ["client"], optional = true }
 log = { version = "0.4", default-features = false }
 pimalaya-cli = { version = "0.8.1", default-features = false, features = ["mcp", "prompt", "repl", "terminal"] }
-pimalaya-config = { version = "0.6.0", default-features = false, features = ["toml"] }
+pimalaya-config = { version = "0.6.0", default-features = false, features = ["net", "toml"] }
 schemars = { version = "1", default-features = false, features = ["derive", "std"] }
 secrecy = { version = "0.10", default-features = false }
 serde = { version = "1", default-features = false, features = ["derive", "std"] }

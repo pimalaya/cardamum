@@ -26,7 +26,7 @@ Each of the three ways account resolution fails SHALL name what is missing and w
 Each account block SHALL carry at most one sub-block per backend (`vdir`, `pimdir`, `carddav`, `jmap`, `msgraph`, `gpeople`), each deserialized with `deny_unknown_fields` when its backend is compiled in. An account may declare several, and `--backend` picks between them (see [backends.md](backends.md)).
 
 ### Requirement: An unknown key is refused
-Every table of the configuration, the root and each account included, SHALL refuse a key it does not know, failing the load with the key's name, so a typo is an error rather than a silently ignored option. The block of a backend the build leaves out (and `proxy` in a build with no network backend) SHALL load unread, so one file serves every build; a command reaching that backend fails coded `backend-not-built` (see [backends.md](backends.md), "A backend left out of the build is named"). A key inside such a block is not checked by that build.
+Every table of the configuration, the root and each account included, SHALL refuse a key it does not know, failing the load with the key's name, so a typo is an error rather than a silently ignored option. The block of a backend the build leaves out SHALL load unread, so one file serves every build; a command reaching that backend fails coded `backend-not-built` (see [backends.md](backends.md), "A backend left out of the build is named"). A key inside such a block is not checked by that build. The account's `tls` and `proxy` tables SHALL be read in every build, one with no network backend included, so every build refuses a malformed one alike.
 
 #### Scenario: A typo in an account
 - GIVEN `[accounts.example]` holding `defualt = true`

@@ -54,7 +54,7 @@ Cardamum SHALL run every command of io-http, io-webdav, io-jmap, io-msgraph, io-
 - THEN io-webdav and io-http show `client` and no `std`, and no family crate is listed twice
 
 ### Requirement: TLS provider features reach io-net-std alone
-`rustls-ring`, `rustls-aws` and `native-tls` SHALL forward to io-net-std alone, weakly, the protocol crates declaring no TLS feature: a provider SHALL build no network host in a build without a network backend. `vendored` SHALL forward, weakly, to io-net-std and io-pimdir.
+`rustls-ring`, `rustls-aws` and `native-tls` SHALL forward to io-net-std alone, weakly, the protocol crates declaring no TLS feature: a provider SHALL build no network host in a build without a network backend. `vendored` SHALL forward, weakly, to io-net-std and io-pimdir. pimalaya-config SHALL come with its `net` feature, the `tls` and `proxy` tables, in every build, and with `net-std`, their projection onto io-net-std, only from the network backend features. The `features` job of .github/workflows/tests.yml SHALL fail when a build of the local backends with a TLS provider (`rustls-ring,vdir`, `rustls-ring,pimdir`, `rustls-ring,vdir,pimdir`) has io-net-std, io-http, io-socks, rustls or native-tls among its normal dependencies.
 
 ### Requirement: Minimum Rust version
 `rust-version` SHALL be 1.92, the family's single MSRV.

@@ -27,7 +27,7 @@ use io_net_std::{
     view::{NetProfileView, NetView},
 };
 use pimalaya_config::{
-    net::{ProxyConfig, TlsConfig, profile_view},
+    net::{ProxyConfig, TlsConfig, view::profile_view},
     secret::SecretResolver,
 };
 

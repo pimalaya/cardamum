@@ -13,22 +13,23 @@ use std::path::PathBuf;
 #[cfg(any(feature = "carddav", feature = "jmap"))]
 use anyhow::{Result, bail};
 #[cfg(any(
+    feature = "carddav",
+    feature = "jmap",
+    feature = "msgraph",
+    feature = "gpeople"
+))]
+use pimalaya_config::secret::Secret;
+#[cfg(any(
     feature = "vdir",
     feature = "pimdir",
     feature = "carddav",
     feature = "jmap"
 ))]
 use pimalaya_config::shell::expanded;
-use pimalaya_config::{command::CommandConfig, toml::TomlConfig};
-#[cfg(any(
-    feature = "carddav",
-    feature = "jmap",
-    feature = "msgraph",
-    feature = "gpeople"
-))]
 use pimalaya_config::{
+    command::CommandConfig,
     net::{ProxyConfig, TlsConfig},
-    secret::Secret,
+    toml::TomlConfig,
 };
 use serde::Deserialize;
 #[cfg(not(all(
@@ -192,23 +193,29 @@ pub struct AccountConfig {
     #[serde(default)]
     pub card: CardConfig,
     /// Proxy every network backend of this account goes through, unless
-    /// its own block names one.
-    #[cfg(any(
-        feature = "carddav",
-        feature = "jmap",
-        feature = "msgraph",
-        feature = "gpeople"
-    ))]
+    /// its own block names one, read by every build.
+    #[cfg_attr(
+        not(any(
+            feature = "carddav",
+            feature = "jmap",
+            feature = "msgraph",
+            feature = "gpeople"
+        )),
+        allow(dead_code)
+    )]
     #[serde(default)]
     pub proxy: Option<ProxyConfig>,
     /// TLS every network backend of this account uses, each field its own
-    /// `tls` leaves unset taking the account's.
-    #[cfg(any(
-        feature = "carddav",
-        feature = "jmap",
-        feature = "msgraph",
-        feature = "gpeople"
-    ))]
+    /// `tls` leaves unset taking the account's, read by every build.
+    #[cfg_attr(
+        not(any(
+            feature = "carddav",
+            feature = "jmap",
+            feature = "msgraph",
+            feature = "gpeople"
+        )),
+        allow(dead_code)
+    )]
     pub tls: Option<TlsConfig>,
     /// The local vdir home this account reads.
     #[cfg(feature = "vdir")]
@@ -228,26 +235,6 @@ pub struct AccountConfig {
     /// The Google People account this account talks to.
     #[cfg(feature = "gpeople")]
     pub gpeople: Option<GpeopleConfig>,
-    /// The account proxy, unread by a build with no network backend.
-    #[cfg(not(any(
-        feature = "carddav",
-        feature = "jmap",
-        feature = "msgraph",
-        feature = "gpeople"
-    )))]
-    #[serde(default)]
-    #[allow(dead_code)]
-    pub proxy: Option<IgnoredAny>,
-    /// The account TLS, unread by a build with no network backend.
-    #[cfg(not(any(
-        feature = "carddav",
-        feature = "jmap",
-        feature = "msgraph",
-        feature = "gpeople"
-    )))]
-    #[serde(default)]
-    #[allow(dead_code)]
-    pub tls: Option<IgnoredAny>,
     /// The vdir block, unread by a build without vdir.
     #[cfg(not(feature = "vdir"))]
     #[serde(default)]
@@ -595,16 +582,7 @@ fn host_of(input: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashMap, io::Write};
-
-    #[cfg(any(
-        feature = "carddav",
-        feature = "jmap",
-        feature = "msgraph",
-        feature = "gpeople",
-        feature = "pimdir"
-    ))]
-    use std::{env::var, path::PathBuf};
+    use std::{collections::HashMap, env::var, io::Write, path::PathBuf};
 
     use tempfile::NamedTempFile;
 
@@ -643,12 +621,6 @@ mod tests {
         assert_eq!(pimdir.root, home.join("Contacts"));
     }
 
-    #[cfg(any(
-        feature = "carddav",
-        feature = "jmap",
-        feature = "msgraph",
-        feature = "gpeople"
-    ))]
     #[test]
     fn an_optional_path_expands_the_leading_tilde_and_stays_absent() {
         let home = PathBuf::from(var("HOME").expect("HOME must be set"));
@@ -663,13 +635,7 @@ mod tests {
     }
 
     /// A client certificate comes with its key, both paths expanded, and
-    /// a certificate without its key is refused.
-    #[cfg(any(
-        feature = "carddav",
-        feature = "jmap",
-        feature = "msgraph",
-        feature = "gpeople"
-    ))]
+    /// a certificate without its key is refused, in every build.
     #[test]
     fn a_client_certificate_needs_its_key() {
         let home = PathBuf::from(var("HOME").expect("HOME must be set"));

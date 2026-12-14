@@ -54,7 +54,7 @@ Cardamum SHALL run every command of io-http, io-webdav, io-jmap, io-msgraph, io-
 - THEN io-webdav and io-http show `client` and no `std`, and no family crate is listed twice
 
 ### Requirement: TLS provider features reach io-net-std alone
-`rustls-ring`, `rustls-aws` and `native-tls` SHALL forward to io-net-std alone, the protocol crates declaring no TLS feature. `vendored` SHALL forward to io-net-std and io-pimdir.
+`rustls-ring`, `rustls-aws` and `native-tls` SHALL forward to io-net-std alone, weakly, the protocol crates declaring no TLS feature: a provider SHALL build no network host in a build without a network backend. `vendored` SHALL forward, weakly, to io-net-std and io-pimdir.
 
 ### Requirement: Minimum Rust version
 `rust-version` SHALL be 1.92, the family's single MSRV.

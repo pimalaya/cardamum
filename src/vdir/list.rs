@@ -109,7 +109,7 @@ impl fmt::Display for VdirCollectionListOutput {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::vdir::list::*;
 
     /// A collection prints the metadata it holds, description and colour
     /// as its JSON does, and no empty line for a file it lacks.

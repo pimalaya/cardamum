@@ -17,10 +17,24 @@
 
 #[cfg(any(feature = "gpeople", feature = "jmap", feature = "msgraph"))]
 use pimalaya_cli::output::Paginated;
-use pimalaya_cli::{clap::commands::json_schema::JsonSchemaRegistry, error::ErrorReport};
+use pimalaya_cli::{
+    account::{AccountCheckOutput, AccountListOutput},
+    capability::AccountCapabilityOutput,
+    clap::commands::json_schema::JsonSchemaRegistry,
+    error::ErrorReport,
+    output::SavedOutput,
+};
 use schemars::JsonSchema;
 
-use crate::error::ErrorCode;
+#[cfg(any(
+    feature = "vdir",
+    feature = "pimdir",
+    feature = "carddav",
+    feature = "jmap",
+    feature = "msgraph",
+    feature = "gpeople"
+))]
+use crate::shared::card::search::CardSearchOutput;
 #[cfg(any(
     feature = "carddav",
     feature = "gpeople",
@@ -29,6 +43,24 @@ use crate::error::ErrorCode;
     feature = "vdir"
 ))]
 use crate::shared::receipt::IdReceipt;
+#[cfg(any(
+    feature = "carddav",
+    feature = "gpeople",
+    feature = "jmap",
+    feature = "msgraph"
+))]
+use crate::shared::refusal::Refusable;
+use crate::{
+    error::{ErrorCode, ItemError},
+    shared::{
+        addressbook::{create::AddressbookCreateOutput, list::AddressbookListOutput},
+        card::{
+            add::CardAddOutput, build::CardBuildOutput, list::CardListOutput, read::CardReadOutput,
+            update::CardUpdateOutput,
+        },
+        receipt::WriteReceipt,
+    },
+};
 
 /// Builds the command-to-schema registry consumed by `json-schema <DIR>`.
 ///
@@ -52,38 +84,17 @@ pub fn registry() -> JsonSchemaRegistry {
     ))]
     macro_rules! refusable {
         ($key:expr, $ty:ty) => {
-            registry.insert::<crate::shared::refusal::Refusable<$ty>>($key);
+            registry.insert::<Refusable<$ty>>($key);
         };
     }
 
-    insert!(
-        "cardamum-account-capability",
-        pimalaya_cli::capability::AccountCapabilityOutput
-    );
-    insert!(
-        "cardamum-account-list",
-        pimalaya_cli::account::AccountListOutput
-    );
-    insert!(
-        "cardamum-account-check",
-        pimalaya_cli::account::AccountCheckOutput<ErrorCode>
-    );
-    insert!(
-        "cardamum-addressbook-list",
-        crate::shared::addressbook::list::AddressbookListOutput
-    );
-    insert!(
-        "cardamum-addressbook-create",
-        crate::shared::addressbook::create::AddressbookCreateOutput
-    );
-    insert!(
-        "cardamum-card-list",
-        crate::shared::card::list::CardListOutput
-    );
-    insert!(
-        "cardamum-card-read",
-        crate::shared::card::read::CardReadOutput
-    );
+    insert!("cardamum-account-capability", AccountCapabilityOutput);
+    insert!("cardamum-account-list", AccountListOutput);
+    insert!("cardamum-account-check", AccountCheckOutput<ErrorCode>);
+    insert!("cardamum-addressbook-list", AddressbookListOutput);
+    insert!("cardamum-addressbook-create", AddressbookCreateOutput);
+    insert!("cardamum-card-list", CardListOutput);
+    insert!("cardamum-card-read", CardReadOutput);
     #[cfg(any(
         feature = "vdir",
         feature = "pimdir",
@@ -92,64 +103,45 @@ pub fn registry() -> JsonSchemaRegistry {
         feature = "msgraph",
         feature = "gpeople"
     ))]
-    insert!(
-        "cardamum-card-search",
-        crate::shared::card::search::CardSearchOutput
-    );
+    insert!("cardamum-card-search", CardSearchOutput);
     // NOTE: a build prints the card, or under `-o` the file written.
     insert!(
         "cardamum-card-build",
-        OneOf<crate::shared::card::build::CardBuildOutput, pimalaya_cli::output::SavedOutput>
+        OneOf<CardBuildOutput, SavedOutput>
     );
-    insert!("cardamum-card-add", crate::shared::card::add::CardAddOutput);
-    insert!(
-        "cardamum-card-update",
-        crate::shared::card::update::CardUpdateOutput
-    );
+    insert!("cardamum-card-add", CardAddOutput);
+    insert!("cardamum-card-update", CardUpdateOutput);
     for key in [
         "cardamum-addressbook-update",
         "cardamum-addressbook-delete",
         "cardamum-card-delete",
     ] {
-        insert!(key, crate::shared::receipt::WriteReceipt);
+        insert!(key, WriteReceipt);
     }
 
     #[cfg(feature = "carddav")]
     {
-        refusable!(
-            "cardamum-carddav-discover",
-            crate::carddav::discover::CarddavDiscoverOutput
-        );
-        refusable!(
-            "cardamum-carddav-propfind",
-            crate::carddav::propfind::CarddavPropfindOutput
-        );
-        refusable!(
-            "cardamum-carddav-get",
-            crate::carddav::get::CarddavGetOutput
-        );
+        use crate::carddav::{
+            discover::CarddavDiscoverOutput,
+            get::CarddavGetOutput,
+            propfind::CarddavPropfindOutput,
+            put::CarddavPutOutput,
+            report::{
+                entries::CarddavCardEntriesOutput, raw::CarddavReportRawOutput,
+                sync::CarddavReportSyncOutput,
+            },
+        };
+
+        refusable!("cardamum-carddav-discover", CarddavDiscoverOutput);
+        refusable!("cardamum-carddav-propfind", CarddavPropfindOutput);
+        refusable!("cardamum-carddav-get", CarddavGetOutput);
         // NOTE: `report query` and `report multiget` both answer with the
         // card table of `report::entries`.
-        refusable!(
-            "cardamum-carddav-report-query",
-            crate::carddav::report::entries::CarddavCardEntriesOutput
-        );
-        refusable!(
-            "cardamum-carddav-report-multiget",
-            crate::carddav::report::entries::CarddavCardEntriesOutput
-        );
-        refusable!(
-            "cardamum-carddav-report-sync",
-            crate::carddav::report::sync::CarddavReportSyncOutput
-        );
-        refusable!(
-            "cardamum-carddav-report-raw",
-            crate::carddav::report::raw::CarddavReportRawOutput
-        );
-        refusable!(
-            "cardamum-carddav-put",
-            crate::carddav::put::CarddavPutOutput
-        );
+        refusable!("cardamum-carddav-report-query", CarddavCardEntriesOutput);
+        refusable!("cardamum-carddav-report-multiget", CarddavCardEntriesOutput);
+        refusable!("cardamum-carddav-report-sync", CarddavReportSyncOutput);
+        refusable!("cardamum-carddav-report-raw", CarddavReportRawOutput);
+        refusable!("cardamum-carddav-put", CarddavPutOutput);
         for key in [
             "cardamum-carddav-mkcol",
             "cardamum-carddav-rmcol",
@@ -162,9 +154,16 @@ pub fn registry() -> JsonSchemaRegistry {
 
     #[cfg(feature = "jmap")]
     {
-        use crate::jmap::render::{
-            JmapAddressBooksOutput, JmapChangesOutput, JmapContactCardOutput,
-            JmapContactCardsOutput,
+        use crate::{
+            jmap::{
+                render::{
+                    JmapAddressBooksOutput, JmapChangesOutput, JmapContactCardOutput,
+                    JmapContactCardsOutput,
+                },
+                session::get::JmapSessionGetOutput,
+                set::JmapSetReceipt,
+            },
+            shared::raw_json::RawJsonOutput,
         };
 
         refusable!("cardamum-jmap-address-book-get", JmapAddressBooksOutput);
@@ -183,26 +182,27 @@ pub fn registry() -> JsonSchemaRegistry {
             OneOf<JmapContactCardOutput, IdReceipt>
         );
         refusable!("cardamum-jmap-contact-card-destroy", IdReceipt);
-        refusable!(
-            "cardamum-jmap-contact-card-copy",
-            crate::jmap::set::JmapSetReceipt
-        );
+        refusable!("cardamum-jmap-contact-card-copy", JmapSetReceipt);
         refusable!("cardamum-jmap-contact-card-changes", JmapChangesOutput);
-        refusable!(
-            "cardamum-jmap-session-get",
-            crate::jmap::session::get::JmapSessionGetOutput
-        );
-        refusable!(
-            "cardamum-jmap-request",
-            crate::shared::raw_json::RawJsonOutput
-        );
+        refusable!("cardamum-jmap-session-get", JmapSessionGetOutput);
+        refusable!("cardamum-jmap-request", RawJsonOutput);
     }
 
     #[cfg(feature = "msgraph")]
     {
-        use crate::msgraph::{
-            contact_folders::render::{MsgraphContactFolderOutput, MsgraphContactFoldersOutput},
-            contacts::render::{MsgraphContactGetOutput, MsgraphContactsOutput},
+        use crate::{
+            msgraph::{
+                contact_folders::render::{
+                    MsgraphContactFolderGetOutput, MsgraphContactFolderOutput,
+                    MsgraphContactFoldersOutput,
+                },
+                contacts::{
+                    delta::MsgraphContactDeltaOutput,
+                    render::{MsgraphContactGetOutput, MsgraphContactsOutput},
+                },
+                profile::get::MsgraphProfileGetOutput,
+            },
+            shared::raw_json::RawJsonOutput,
         };
 
         refusable!(
@@ -215,7 +215,7 @@ pub fn registry() -> JsonSchemaRegistry {
         );
         refusable!(
             "cardamum-msgraph-contact-folders-get",
-            crate::msgraph::contact_folders::render::MsgraphContactFolderGetOutput
+            MsgraphContactFolderGetOutput
         );
         refusable!(
             "cardamum-msgraph-contact-folders-create",
@@ -234,25 +234,26 @@ pub fn registry() -> JsonSchemaRegistry {
         refusable!("cardamum-msgraph-contacts-update", MsgraphContactGetOutput);
         refusable!(
             "cardamum-msgraph-contacts-delta",
-            Paginated<crate::msgraph::contacts::delta::MsgraphContactDeltaOutput>
+            Paginated<MsgraphContactDeltaOutput>
         );
-        refusable!(
-            "cardamum-msgraph-profile-get",
-            crate::msgraph::profile::get::MsgraphProfileGetOutput
-        );
-        refusable!(
-            "cardamum-msgraph-request",
-            crate::shared::raw_json::RawJsonOutput
-        );
+        refusable!("cardamum-msgraph-profile-get", MsgraphProfileGetOutput);
+        refusable!("cardamum-msgraph-request", RawJsonOutput);
         refusable!("cardamum-msgraph-contacts-delete", IdReceipt);
         refusable!("cardamum-msgraph-contact-folders-delete", IdReceipt);
     }
 
     #[cfg(feature = "gpeople")]
     {
-        use crate::gpeople::render::{
-            GpeopleContactGroupOutput, GpeopleContactGroupsOutput, GpeoplePersonOutput,
-            GpeoplePersonsOutput,
+        use crate::{
+            gpeople::{
+                contact_group::members::GpeopleMembersOutput,
+                render::{
+                    GpeopleContactGroupGetOutput, GpeopleContactGroupOutput,
+                    GpeopleContactGroupsOutput, GpeoplePersonGetOutput, GpeoplePersonOutput,
+                    GpeoplePersonsOutput,
+                },
+            },
+            shared::raw_json::RawJsonOutput,
         };
 
         refusable!(
@@ -261,7 +262,7 @@ pub fn registry() -> JsonSchemaRegistry {
         );
         refusable!(
             "cardamum-gpeople-contact-groups-get",
-            crate::gpeople::render::GpeopleContactGroupGetOutput
+            GpeopleContactGroupGetOutput
         );
         refusable!(
             "cardamum-gpeople-contact-groups-create",
@@ -275,10 +276,7 @@ pub fn registry() -> JsonSchemaRegistry {
             "cardamum-gpeople-connections-list",
             Paginated<GpeoplePersonsOutput>
         );
-        refusable!(
-            "cardamum-gpeople-connections-get",
-            crate::gpeople::render::GpeoplePersonGetOutput
-        );
+        refusable!("cardamum-gpeople-connections-get", GpeoplePersonGetOutput);
         refusable!("cardamum-gpeople-connections-create", GpeoplePersonOutput);
         refusable!("cardamum-gpeople-connections-update", GpeoplePersonOutput);
         refusable!("cardamum-gpeople-connections-search", GpeoplePersonsOutput);
@@ -291,68 +289,47 @@ pub fn registry() -> JsonSchemaRegistry {
             GpeoplePersonsOutput
         );
         refusable!("cardamum-gpeople-other-contacts-copy", GpeoplePersonOutput);
-        refusable!(
-            "cardamum-gpeople-profile-get",
-            crate::gpeople::render::GpeoplePersonGetOutput
-        );
-        refusable!(
-            "cardamum-gpeople-request",
-            crate::shared::raw_json::RawJsonOutput
-        );
+        refusable!("cardamum-gpeople-profile-get", GpeoplePersonGetOutput);
+        refusable!("cardamum-gpeople-request", RawJsonOutput);
         refusable!("cardamum-gpeople-connections-delete", IdReceipt);
         refusable!("cardamum-gpeople-contact-groups-delete", IdReceipt);
         refusable!(
             "cardamum-gpeople-contact-groups-members",
-            crate::gpeople::contact_group::members::GpeopleMembersOutput
+            GpeopleMembersOutput
         );
     }
 
     #[cfg(feature = "pimdir")]
     {
-        insert!(
-            "cardamum-pimdir-status",
-            crate::pimdir::status::PimdirStatusOutput
-        );
-        insert!(
-            "cardamum-pimdir-queue-list",
-            crate::pimdir::queue::list::PimdirQueueListOutput
-        );
-        insert!(
-            "cardamum-pimdir-queue-show",
-            crate::pimdir::queue::show::PimdirQueueShowOutput
-        );
-        insert!(
-            "cardamum-pimdir-queue-cancel",
-            crate::pimdir::queue::cancel::PimdirQueueCancelOutput
-        );
-        insert!(
-            "cardamum-pimdir-search",
-            crate::pimdir::search::PimdirSearchOutput
-        );
-        insert!(
-            "cardamum-pimdir-count",
-            crate::pimdir::count::PimdirCountOutput
-        );
+        use crate::pimdir::{
+            count::PimdirCountOutput,
+            queue::{
+                cancel::PimdirQueueCancelOutput, list::PimdirQueueListOutput,
+                show::PimdirQueueShowOutput,
+            },
+            search::PimdirSearchOutput,
+            status::PimdirStatusOutput,
+        };
+
+        insert!("cardamum-pimdir-status", PimdirStatusOutput);
+        insert!("cardamum-pimdir-queue-list", PimdirQueueListOutput);
+        insert!("cardamum-pimdir-queue-show", PimdirQueueShowOutput);
+        insert!("cardamum-pimdir-queue-cancel", PimdirQueueCancelOutput);
+        insert!("cardamum-pimdir-search", PimdirSearchOutput);
+        insert!("cardamum-pimdir-count", PimdirCountOutput);
     }
 
     #[cfg(feature = "vdir")]
     {
-        insert!(
-            "cardamum-vdir-list",
-            crate::vdir::list::VdirCollectionListOutput
-        );
-        insert!(
-            "cardamum-vdir-item-list",
-            crate::vdir::item::list::VdirItemListOutput
-        );
-        insert!(
-            "cardamum-vdir-item-get",
-            crate::vdir::item::get::VdirItemGetOutput
-        );
-        insert!(
-            "cardamum-vdir-item-add",
-            crate::vdir::item::add::VdirItemAddOutput
-        );
+        use crate::vdir::{
+            item::{add::VdirItemAddOutput, get::VdirItemGetOutput, list::VdirItemListOutput},
+            list::VdirCollectionListOutput,
+        };
+
+        insert!("cardamum-vdir-list", VdirCollectionListOutput);
+        insert!("cardamum-vdir-item-list", VdirItemListOutput);
+        insert!("cardamum-vdir-item-get", VdirItemGetOutput);
+        insert!("cardamum-vdir-item-add", VdirItemAddOutput);
         for key in [
             "cardamum-vdir-create",
             "cardamum-vdir-rename",
@@ -367,7 +344,7 @@ pub fn registry() -> JsonSchemaRegistry {
     }
 
     insert!("cardamum-error", ErrorReport<ErrorCode>);
-    insert!("cardamum-item-error", crate::error::ItemError);
+    insert!("cardamum-item-error", ItemError);
 
     registry
 }
@@ -386,8 +363,8 @@ enum OneOf<A, B> {
 mod tests {
     use clap::{Command, CommandFactory};
 
-    use super::registry;
     use crate::cli::Cli;
+    use crate::json_schema::registry;
 
     /// Collects every command path of the tree, hyphen-joined.
     fn paths(command: &Command, prefix: &str, into: &mut Vec<String>) {

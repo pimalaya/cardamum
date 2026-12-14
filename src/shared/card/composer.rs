@@ -220,7 +220,9 @@ fn seed_file(path: &Path, seed: &[u8]) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::seed_file;
+    use std::fs;
+
+    use crate::shared::card::composer::seed_file;
 
     /// The file a composer is handed is its owner's alone, and one planted
     /// at its path, a symbolic link included, is not written through.
@@ -232,15 +234,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("card.vcf");
         seed_file(&path, b"BEGIN:VCARD\r\n").unwrap();
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        let mode = fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
-        assert_eq!(std::fs::read(&path).unwrap(), b"BEGIN:VCARD\r\n");
+        assert_eq!(fs::read(&path).unwrap(), b"BEGIN:VCARD\r\n");
 
         let target = dir.path().join("target");
-        std::fs::write(&target, b"kept").unwrap();
+        fs::write(&target, b"kept").unwrap();
         let link = dir.path().join("link.vcf");
         symlink(&target, &link).unwrap();
         assert!(seed_file(&link, b"seed").is_err());
-        assert_eq!(std::fs::read(&target).unwrap(), b"kept");
+        assert_eq!(fs::read(&target).unwrap(), b"kept");
     }
 }

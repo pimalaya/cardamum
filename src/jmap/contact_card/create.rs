@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use clap::Parser;
 use io_jmap::{
     client::JmapRun,
@@ -51,7 +51,7 @@ impl JmapContactCardAddCommand {
             .created
             .into_values()
             .next()
-            .ok_or_else(|| anyhow::anyhow!("ContactCard create returned no object"))?;
+            .ok_or_else(|| anyhow!("ContactCard create returned no object"))?;
 
         printer.out(JmapContactCardOutput(created))
     }

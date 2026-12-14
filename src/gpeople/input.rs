@@ -12,7 +12,10 @@ use std::{
 use anyhow::{Context, Result};
 use clap::Parser;
 use io_gpeople::v1::rest::people::GpeoplePersonField;
+use pimalaya_cli::session::check_stdin;
 use serde_json::Value;
+
+use crate::error::ErrorCode;
 
 /// Positional raw People person JSON source, read by `connections
 /// create` and `connections update`.
@@ -30,7 +33,7 @@ impl PersonJsonArg {
     /// is the JSON itself.
     pub fn read(self) -> Result<Value> {
         let raw = if self.body == "-" {
-            pimalaya_cli::session::check_stdin(crate::error::ErrorCode::StdinTaken)?;
+            check_stdin(ErrorCode::StdinTaken)?;
             let mut buf = String::new();
             stdin()
                 .read_to_string(&mut buf)

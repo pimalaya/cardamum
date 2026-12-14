@@ -367,7 +367,9 @@ impl fmt::Display for PimdirCardCoverage {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use core::slice;
+
+    use std::{fs, path::Path};
 
     use io_pimdir::{
         change::PimdirWriteOp,
@@ -377,14 +379,20 @@ mod tests {
             PimdirBase, PimdirFlags, PimdirHandle, PimdirLevel, PimdirLinkId, PimdirPlacement,
             PimdirStatus,
         },
+        property::LABEL,
+        search::plan::PimdirSearchSort,
         sql::search::FORMAT_VERSION,
         summary::{contact, mail::PimdirMailSummary},
     };
     use pimalaya_cli::error::code_of;
+    use serde_json::json;
     use tempfile::TempDir;
 
     use crate::{
-        config::PimdirConfig, error::ErrorCode, pimdir::index::*, shared::query::parse_query,
+        config::PimdirConfig,
+        error::ErrorCode,
+        pimdir::index::*,
+        shared::{card::Card, query::parse_query},
     };
 
     const BOOK: &str = "book";
@@ -586,7 +594,7 @@ mod tests {
 
     fn page(backend: &PimdirBackend, text: &str, addressbook: Option<&str>) -> PimdirCardPage {
         let options = PimdirSearchOptions {
-            sort: io_pimdir::search::plan::PimdirSearchSort::Title,
+            sort: PimdirSearchSort::Title,
             ..Default::default()
         };
         backend
@@ -900,11 +908,7 @@ mod tests {
         let alice = page(&backend, "peanuts", None).hits[0].card.id.clone();
         let seq: i64 = alice.parse().unwrap();
         let mut store = PimdirStore::open(dir.path()).unwrap();
-        assert!(
-            store
-                .add_property(seq, io_pimdir::property::LABEL, "VIP")
-                .unwrap()
-        );
+        assert!(store.add_property(seq, LABEL, "VIP").unwrap());
         assert!(store.add_property(seq, "app/tier", "gold").unwrap());
         drop(store);
         refresh(dir.path());
@@ -1009,7 +1013,7 @@ mod tests {
                 .zip(matched)
                 .filter(|(_, matched)| *matched)
                 .map(|(body, _)| {
-                    CardRow::from(crate::shared::card::Card {
+                    CardRow::from(Card {
                         id: String::new(),
                         addressbook_id: String::new(),
                         etag: None,
@@ -1025,7 +1029,7 @@ mod tests {
             assert_eq!(hits, indexed, "{text}");
 
             let options = PimdirSearchOptions {
-                sort: io_pimdir::search::plan::PimdirSearchSort::Relevance,
+                sort: PimdirSearchSort::Relevance,
                 ..Default::default()
             };
             let mut ranked: Vec<String> = backend
@@ -1045,7 +1049,7 @@ mod tests {
     fn hits_come_in_name_order_and_pages() {
         let (_dir, backend) = indexed_store();
         let options = |after| PimdirSearchOptions {
-            sort: io_pimdir::search::plan::PimdirSearchSort::Title,
+            sort: PimdirSearchSort::Title,
             limit: 2,
             after,
             ..Default::default()
@@ -1090,7 +1094,7 @@ mod tests {
         let reader = &backend.inner.reader;
         let item = reader.get_item(BOOK, bob.parse().unwrap()).unwrap();
         let hash = item.unwrap().object.unwrap();
-        std::fs::remove_file(reader.blobs().path(&hash).unwrap()).unwrap();
+        fs::remove_file(reader.blobs().path(&hash).unwrap()).unwrap();
 
         let found = page(&backend, "kind:contact", None);
         let names: Vec<_> = found
@@ -1190,9 +1194,7 @@ mod tests {
 
         for (text, span) in [(long, "1024..1025"), (deep, "32..33"), (wide, "256..257")] {
             for json in [true, false] {
-                let err = parse_query(std::slice::from_ref(&text), json)
-                    .err()
-                    .unwrap();
+                let err = parse_query(slice::from_ref(&text), json).err().unwrap();
                 assert_eq!(code_of(&err), Some(ErrorCode::QueryRefused), "{err}");
                 let err = err.to_string();
                 assert!(err.contains("limit-exceeded"), "{err}");
@@ -1259,13 +1261,13 @@ mod tests {
 
         // NOTE: an index another store built is one the owner rebuilds.
         for name in ["index.db", "index.db-wal", "index.db-shm"] {
-            let _ = std::fs::remove_file(dir.path().join(name));
-            let _ = std::fs::copy(other.path().join(name), dir.path().join(name));
+            let _ = fs::remove_file(dir.path().join(name));
+            let _ = fs::copy(other.path().join(name), dir.path().join(name));
         }
         assert_refused(&backend, ErrorCode::IndexOutdated);
 
         for name in ["index.db", "index.db-wal", "index.db-shm"] {
-            let _ = std::fs::remove_file(dir.path().join(name));
+            let _ = fs::remove_file(dir.path().join(name));
         }
         assert_refused(&backend, ErrorCode::IndexMissing);
         assert!(!dir.path().join("index.db").exists(), "the index was built");
@@ -1289,11 +1291,11 @@ mod tests {
         assert_eq!(marked, 1, "no version in the index");
         drop(index);
         assert!(!dir.path().join("index.db-wal").exists());
-        let db = std::fs::read(&path).unwrap();
+        let db = fs::read(&path).unwrap();
 
         let err = assert_refused(&backend, ErrorCode::IndexVersion);
         assert!(err.contains("search-draft-11"), "{err}");
-        assert_eq!(std::fs::read(&path).unwrap(), db, "the index was rebuilt");
+        assert_eq!(fs::read(&path).unwrap(), db, "the index was rebuilt");
     }
 
     #[test]
@@ -1360,7 +1362,7 @@ mod tests {
 
         assert_eq!(
             serde_json::to_value(&coverage).unwrap(),
-            serde_json::json!({
+            json!({
                 "complete": false,
                 "bodiless": 2,
                 "missing": 4,

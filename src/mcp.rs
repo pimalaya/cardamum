@@ -285,7 +285,7 @@ struct McpLine {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::mcp::*;
 
     fn names(tools: &[McpToolSpec]) -> Vec<String> {
         tools

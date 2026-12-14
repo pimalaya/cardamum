@@ -79,8 +79,8 @@ mod tests {
     use anyhow::anyhow;
     use pimalaya_cli::{error::PartialOutcome, printer::CapturePrinter};
 
-    use super::*;
     use crate::config::{AccountConfig, Config, VdirConfig};
+    use crate::session::*;
 
     /// A session holding a vdir client over an empty home.
     fn session() -> Session<'static> {

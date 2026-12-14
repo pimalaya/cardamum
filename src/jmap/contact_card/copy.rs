@@ -6,7 +6,10 @@ use std::collections::BTreeMap;
 
 use anyhow::Result;
 use clap::Parser;
-use io_jmap::{client::JmapRun, rfc9610::contact_card::copy::JmapContactCardCopyArgs};
+use io_jmap::{
+    client::JmapRun,
+    rfc9610::contact_card::copy::{JmapContactCardCopyArgs, JmapContactCardCopyOutput},
+};
 use pimalaya_cli::printer::Printer;
 
 use crate::jmap::{client::JmapClient, set::JmapSetReceipt};
@@ -56,11 +59,50 @@ impl JmapContactCardCopyCommand {
             .app
             .jmap_contact_card_copy(&mut client.state, self.from_account, cards)?;
 
-        let ids: Vec<String> = out
-            .created
-            .into_values()
-            .filter_map(|card| card.id)
-            .collect();
-        JmapSetReceipt::new("ContactCards copied", ids, out.not_created).print(printer)
+        copy_receipt(out).print(printer)
+    }
+}
+
+/// The receipt of a copy the server answered `out`: the ids of the copies
+/// made, an item error per card it refused, keyed by the id given.
+fn copy_receipt(out: JmapContactCardCopyOutput) -> JmapSetReceipt {
+    let ids: Vec<String> = out
+        .created
+        .into_values()
+        .filter_map(|card| card.id)
+        .collect();
+    JmapSetReceipt::new("ContactCards copied", ids, out.not_created)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use io_jmap::rfc9610::contact_card::{JmapContactCard, copy::JmapContactCardCopyOutput};
+    use pimalaya_cli::{error::partial_outcome_of, printer::CapturePrinter};
+    use serde_json::json;
+
+    use crate::jmap::contact_card::copy::copy_receipt;
+
+    /// A copy the server applies in part names both halves: the copies
+    /// made under `ids`, an item error per card refused, exit 3.
+    #[test]
+    fn a_copy_applied_in_part_names_both_halves() {
+        let copied = json!({"id": "n1", "addressBookIds": {}, "@type": "Card"});
+        let copied: JmapContactCard = serde_json::from_value(copied).unwrap();
+        let refused = serde_json::from_value(json!({"type": "notFound"})).unwrap();
+        let out = JmapContactCardCopyOutput {
+            new_state: String::from("s2"),
+            created: BTreeMap::from([(String::from("c1"), copied)]),
+            not_created: BTreeMap::from([(String::from("c2"), refused)]),
+        };
+
+        let mut printer = CapturePrinter::default();
+        let err = copy_receipt(out).print(&mut printer).unwrap_err();
+        assert!(partial_outcome_of(&err).is_some(), "{err:#}");
+        let printed = printer.into_single().unwrap();
+        assert_eq!(printed["ids"], json!(["n1"]), "{printed}");
+        assert_eq!(printed["errors"][0]["id"], "c2", "{printed}");
+        assert_eq!(printed["errors"][0]["code"], "card-not-found", "{printed}");
     }
 }

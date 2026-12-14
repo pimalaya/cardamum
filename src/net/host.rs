@@ -2,8 +2,7 @@
 //!
 //! [`NetModule`], the net module of cardamum's network catalogue:
 //! io-net-std's blocking net module, which decides each connection's
-//! proxy and TLS from the backend's [`NetView`]. The tests swap its host
-//! for a scripted network.
+//! proxy and TLS from the backend's [`NetView`].
 
 use std::{future::Future, sync::Arc};
 
@@ -18,13 +17,11 @@ use io_free::{
 use io_net::{Net, NetIo, NetOpenIo, NetSlot, NetYield, datagram::DatagramIo, tls::NetTlsAccept};
 use io_net_std::{NetHostStd, view::NetView};
 
-#[cfg(test)]
-use crate::http_script::Script;
-
 /// The net module of the catalogue.
 pub struct NetModule {
-    /// What answers the network requests.
-    pub host: NetHost,
+    /// io-net-std's blocking net module, over real sockets, answering the
+    /// network requests.
+    pub host: NetHostStd,
 }
 
 /// Built from the backend's view.
@@ -33,24 +30,19 @@ impl app::Module<'_> for NetModule {
     type View = Arc<NetView>;
 
     fn new(view: Arc<NetView>) -> Self {
-        let host = NetHost::Std(NetHostStd::new(view));
+        let host = NetHostStd::new(view);
         Self { host }
     }
 }
 
 /// Serves io-net's network group through the host, each `NetConnect`
-/// through io-net-std's route decision, the scripted network answering
-/// it alone.
+/// through io-net-std's route decision.
 impl<V> Serve<Net, V> for NetModule
 where
     V: NetIo + NetOpenIo + DatagramIo + Yields<NetTlsAccept> + Yields<EnvGet>,
 {
     fn serve<B: HostBuffers>(&mut self, ask: NetYield, answer: Answer<'_, V, B>) {
-        match &mut self.host {
-            NetHost::Std(host) => Serve::<Net, V>::serve(host, ask, answer),
-            #[cfg(test)]
-            NetHost::Script(script) => script.serve(ask, answer),
-        }
+        Serve::<Net, V>::serve(&mut self.host, ask, answer)
     }
 
     fn front(
@@ -58,11 +50,7 @@ where
         io: Io<V>,
         ask: NetYield,
     ) -> Result<impl Future<Output = <V as Vocab>::Output<'static>> + use<V>, NetYield> {
-        match &self.host {
-            NetHost::Std(host) => Serve::<Net, V>::front(host, io, ask),
-            #[cfg(test)]
-            NetHost::Script(_) => Err(ask),
-        }
+        Serve::<Net, V>::front(&self.host, io, ask)
     }
 }
 
@@ -71,12 +59,3 @@ pub type Module<'a> = NetModule;
 
 /// Its slot.
 pub type Slot = NetSlot;
-
-/// What answers the network requests of a [`NetModule`].
-pub enum NetHost {
-    /// io-net-std's blocking net module, over real sockets.
-    Std(NetHostStd),
-    /// A scripted network, for the tests.
-    #[cfg(test)]
-    Script(Script),
-}

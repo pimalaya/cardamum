@@ -17,29 +17,36 @@ use std::collections::BTreeMap;
 
 use anyhow::{Error, Result, anyhow, bail};
 use base64_codec::codec::Base64Codec;
+use io_free::{io::Io, run::Run};
+use io_http::coroutine::Http;
 use io_jmap::{
-    client::JmapRun,
+    client::{JmapRun, error::JmapClientError},
+    rfc8620::session::JmapSession,
     rfc9610::{
         JMAP_CONTACTS_CAPABILITY,
         address_book::{
             JmapAddressBook,
-            get::JmapAddressBookGetOptions,
+            get::{JmapAddressBookGetOptions, jmap_address_book_get},
             set::{JmapAddressBookCreate, JmapAddressBookSetArgs, JmapAddressBookUpdate},
         },
         contact_card::{
             JmapContactCard,
-            get::JmapContactCardGetOptions,
+            get::{JmapContactCardGetOptions, JmapContactCardGetOutput, jmap_contact_card_get},
             query::{
                 JmapContactCardFilter, JmapContactCardQueryOptions, JmapContactCardQueryOutput,
+                jmap_contact_card_query,
             },
-            set::{JmapContactCardPatch, JmapContactCardSetArgs, JmapContactCardSetItemError},
+            set::{
+                JmapContactCardPatch, JmapContactCardSetArgs, JmapContactCardSetItemError,
+                jmap_contact_card_set,
+            },
         },
     },
 };
 use pimalaya_cli::error::CodedError;
 use pimalaya_config::secret::SecretResolver;
 use secrecy::{ExposeSecret, SecretString};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::{
     boot,
@@ -100,7 +107,9 @@ impl JmapBackend {
             bail!("JMAP AddressBooks do not support color");
         }
 
-        if self.may_create_addressbook() == Some(false) {
+        let session = self.inner.state.session.as_deref();
+
+        if session.and_then(may_create_addressbook) == Some(false) {
             let message = "The JMAP account may not create address books (`mayCreateAddressBook`)";
             return Err(CodedError::new(ErrorCode::PermissionDenied, message).into());
         }
@@ -187,18 +196,12 @@ impl JmapBackend {
     /// Lists the AddressBook's cards as vCard documents, the `take` after
     /// the first `skip`.
     ///
-    /// The query asks for that window alone (`position`, `limit`), in
-    /// chunks no wider than the session's `maxObjectsInGet`, the chained
-    /// `ContactCard/get` fetching what the query found. A server answering
-    /// fewer cards than asked is asked again from where it stopped while
-    /// its `total` says more follow, or, giving none, while it answered
-    /// every card asked. A card that does not convert to a vCard is left
-    /// out, an entry naming it instead, on the page holding it.
-    ///
-    /// A first query that fails or finds nothing is checked against the
-    /// address books, one `AddressBook/get`, so an unknown one fails
-    /// `addressbook-not-found` naming it rather than reading as empty or as
-    /// the server's refusal of the filter.
+    /// The query asks for that window alone, in chunks no wider than the
+    /// session's `maxObjectsInGet` ([`query_window`]), the chained
+    /// `ContactCard/get` fetching what the query found, until
+    /// [`query_done`]. A card that does not convert to a vCard is left out,
+    /// an entry naming it instead, on the page holding it. The first query
+    /// is checked against the address books ([`jmap_card_query`]).
     pub fn list_cards(
         &mut self,
         addressbook_id: &str,
@@ -213,30 +216,20 @@ impl JmapBackend {
             .and_then(|session| session.core_capability().max_objects_in_get)
             .filter(|max| *max > 0);
         let mut places = Vec::new();
-        let mut position = skip as u64;
 
         loop {
-            let left = take.map(|take| take.saturating_sub(places.len()) as u64);
-            let limit = match (left, max_get) {
-                (Some(left), Some(max)) => Some(left.min(max)),
-                (left, max) => left.or(max),
-            };
-            let first = places.is_empty() && position == skip as u64;
-            let out = self.query_cards(addressbook_id, position, limit, first)?;
+            let (position, limit) = query_window(skip, take, max_get, places.len());
+            let opts = query_options(addressbook_id, position, limit);
+            let first = places.is_empty();
+            let out = self.run(async |http, session, auth| {
+                jmap_card_query(http, session, auth, addressbook_id, opts, first).await
+            })?;
 
             let listed = (out.cards.len() + out.not_found.len()) as u64;
-            position += listed;
             places.extend(out.cards.into_iter().map(Some));
             places.extend(out.not_found.iter().map(|_| None));
 
-            let done = listed == 0
-                || left.is_some_and(|left| listed >= left)
-                || match out.total {
-                    Some(total) => position >= total,
-                    None => limit.is_none_or(|limit| listed < limit),
-                };
-
-            if done {
+            if query_done(skip, take, places.len(), listed, limit, out.total) {
                 break;
             }
         }
@@ -244,165 +237,42 @@ impl JmapBackend {
         Ok(project_cards(addressbook_id, places, take))
     }
 
-    /// Queries the AddressBook's cards from `position`, `limit` at most,
-    /// the `first` query of a listing checked against the address books
-    /// when it fails or finds nothing.
-    fn query_cards(
+    /// Runs `coroutine`, lent the session and the credential, inside the
+    /// HTTP layer of the state.
+    fn run<T>(
         &mut self,
-        addressbook_id: &str,
-        position: u64,
-        limit: Option<u64>,
-        first: bool,
-    ) -> Result<JmapContactCardQueryOutput> {
-        let opts = JmapContactCardQueryOptions {
-            filter: Some(JmapContactCardFilter {
-                in_address_book: Some(addressbook_id.to_string()),
-                ..Default::default()
-            }),
-            position: Some(position),
-            limit,
-            ..Default::default()
-        };
-
-        match self
-            .inner
-            .app
-            .jmap_contact_card_query(&mut self.inner.state, opts)
-        {
-            Ok(out) if !first || !out.cards.is_empty() => Ok(out),
-            Err(err) if !first => Err(err.into()),
-            queried => match (self.holds_addressbook(addressbook_id)?, queried) {
-                (true, queried) => Ok(queried?),
-                (false, Ok(_)) => {
-                    let cause = anyhow!("JMAP AddressBook/get answered the id as `notFound`");
-                    Err(error::addressbook_not_found(addressbook_id, cause))
-                }
-                (false, Err(err)) => Err(error::addressbook_not_found(addressbook_id, err.into())),
-            },
-        }
+        coroutine: impl AsyncFnOnce(Io<Http>, &JmapSession, &SecretString) -> Result<T>,
+    ) -> Result<T> {
+        let JmapClient { app, state } = &mut self.inner;
+        let (session, auth) = state.context()?;
+        let coroutine =
+            async { Ok::<_, JmapClientError>(coroutine(Io::new(), &session, &auth).await) };
+        app.run(|io| state.run(io, coroutine))?
     }
 
-    /// Whether the account holds the AddressBook `id`.
-    fn holds_addressbook(&mut self, id: &str) -> Result<bool> {
-        let opts = JmapAddressBookGetOptions {
-            ids: Some(vec![id.to_string()]),
-            ..Default::default()
-        };
-        let out = self
-            .inner
-            .app
-            .jmap_address_book_get(&mut self.inner.state, opts)?;
-
-        Ok(out
-            .address_books
-            .iter()
-            .any(|book| book.id.as_deref() == Some(id)))
-    }
-
-    /// Whether the account may create AddressBooks, as its contacts
-    /// capability states (RFC 9610 §1.4.1), `None` when it states nothing.
-    fn may_create_addressbook(&self) -> Option<bool> {
-        let session = self.inner.state.session.as_ref()?;
-        let account = session.account_for(JMAP_CONTACTS_CAPABILITY).ok()?;
-        let capabilities = &session.accounts.get(account)?.account_capabilities;
-        let contacts = capabilities.get(JMAP_CONTACTS_CAPABILITY)?;
-        contacts.get("mayCreateAddressBook")?.as_bool()
-    }
-
-    /// Reads the ContactCard `card_id`, converted to a vCard document.
-    ///
-    /// A card the AddressBook `addressbook_id` does not hold, per its
-    /// `addressBookIds`, is a card not found there.
+    /// Reads the ContactCard `card_id`, converted to a vCard document
+    /// ([`jmap_card_held`]).
     pub fn get_card(&mut self, addressbook_id: &str, card_id: &str) -> Result<Card> {
-        let card = self.held_card(addressbook_id, card_id, None)?;
+        let card = self.run(async |http, session, auth| {
+            jmap_card_held(http, session, auth, addressbook_id, card_id, None).await
+        })?;
         project::to_card(addressbook_id, card).map_err(Error::msg)
     }
 
-    /// Reads the ContactCard `card_id`, its `properties` alone when given,
-    /// failing `card-not-found` unless the AddressBook `addressbook_id`
-    /// holds it per its `addressBookIds`.
-    fn held_card(
-        &mut self,
-        addressbook_id: &str,
-        card_id: &str,
-        properties: Option<Vec<String>>,
-    ) -> Result<JmapContactCard> {
-        let opts = JmapContactCardGetOptions {
-            ids: Some(vec![card_id.to_string()]),
-            properties,
-        };
-        let out = self
-            .inner
-            .app
-            .jmap_contact_card_get(&mut self.inner.state, opts)?;
-
-        let card = out.cards.into_iter().next().ok_or_else(|| {
-            let cause = anyhow!("JMAP ContactCard/get answered the id as `notFound`");
-            error::card_not_found(addressbook_id, card_id, cause)
-        })?;
-
-        if card.address_book_ids.get(addressbook_id) != Some(&true) {
-            let cause = anyhow!("JMAP ContactCard is not in the AddressBook");
-            return Err(error::card_not_found(addressbook_id, card_id, cause));
-        }
-
-        Ok(card)
-    }
-
-    /// Creates the vCard as a ContactCard, returning the id the server minted.
-    ///
-    /// A create refused with no code of its own, or `notFound`, is checked
-    /// against the address books, one `AddressBook/get`, so a card added
-    /// to an unknown one fails `addressbook-not-found` naming it, the
-    /// server's refusal in `sources`.
+    /// Creates the vCard as a ContactCard, returning the id the server
+    /// minted ([`jmap_card_create`]).
     pub fn create_card(&mut self, addressbook_id: &str, contents: Vec<u8>) -> Result<String> {
         let vcard = into_vcard_text(contents)?;
         let card = project::to_jscontact(&vcard).map_err(Error::msg)?;
         let unmapped = unmapped_properties(card.get("vCardProps"));
 
-        let create = BTreeMap::from([(
-            "c0".to_string(),
-            JmapContactCard {
-                id: None,
-                address_book_ids: BTreeMap::from([(addressbook_id.to_string(), true)]),
-                card,
-            },
-        )]);
-        let args = JmapContactCardSetArgs {
-            create: Some(create),
-            ..Default::default()
-        };
-        let out = self
-            .inner
-            .app
-            .jmap_contact_card_set(&mut self.inner.state, args)?;
-
-        if let Some(err) = out.not_created.into_values().next() {
-            let refusal = card_write_error("create", &err, &unmapped);
-
-            if matches!(err.code(), None | Some(ErrorCode::CardNotFound))
-                && !self.holds_addressbook(addressbook_id)?
-            {
-                return Err(error::addressbook_not_found(addressbook_id, refusal));
-            }
-
-            return Err(refusal);
-        }
-
-        out.created
-            .into_values()
-            .next()
-            .and_then(|created| created.id)
-            .ok_or_else(|| anyhow!("JMAP create response is missing the card id"))
+        self.run(async |http, session, auth| {
+            jmap_card_create(http, session, auth, addressbook_id, card, &unmapped).await
+        })
     }
 
-    /// Updates the ContactCard `card_id` from the vCard.
-    ///
-    /// The current server card serves as patch base, so the patch
-    /// shrinks to the changed properties, plus nulls for the removed
-    /// ones. JMAP has no If-Match guard (updates are last-write-wins),
-    /// so `if_match` is compared with the base's hash, a write landing
-    /// between that read and the set not caught.
+    /// Updates the ContactCard `card_id` from the vCard
+    /// ([`jmap_card_write`]).
     pub fn update_card(
         &mut self,
         addressbook_id: &str,
@@ -411,79 +281,365 @@ impl JmapBackend {
         if_match: Option<&str>,
     ) -> Result<CardUpdateOutcome> {
         let vcard = into_vcard_text(contents)?;
-        let base = self.get_card(addressbook_id, card_id)?;
+        let vcard = Some(vcard.as_str());
 
-        if let Some(expected) = if_match
-            && !error::version_matches(base.etag.as_deref(), expected)
-        {
-            return Err(error::card_changed(card_id, SERVER));
-        }
-
-        let base_vcard = into_vcard_text(base.contents)?;
-
-        let patch = project::to_patch(&vcard, Some(&base_vcard)).map_err(Error::msg)?;
-        let unmapped = unmapped_properties(patch.get("vCardProps"));
-
-        let update = BTreeMap::from([(card_id.to_string(), JmapContactCardPatch(patch))]);
-        let args = JmapContactCardSetArgs {
-            update: Some(update),
-            ..Default::default()
-        };
-        let out = self
-            .inner
-            .app
-            .jmap_contact_card_set(&mut self.inner.state, args)?;
-
-        if let Some(err) = out.not_updated.into_values().next() {
-            let refusal = card_write_error("update", &err, &unmapped);
-            return Err(card_refusal(addressbook_id, card_id, &err, refusal));
-        }
+        self.run(async |http, session, auth| {
+            jmap_card_write(
+                http,
+                session,
+                auth,
+                addressbook_id,
+                card_id,
+                vcard,
+                if_match,
+            )
+            .await
+        })?;
 
         Ok(CardUpdateOutcome::default())
     }
 
-    /// Destroys the ContactCard `card_id`.
-    ///
-    /// The card is read first, its `addressBookIds` alone without an
-    /// `if_match`, so one the AddressBook `addressbook_id` does not hold is
-    /// a card not found there, nothing destroyed. An `if_match` reads it
-    /// whole, compared with its hash as an update compares it.
+    /// Destroys the ContactCard `card_id` ([`jmap_card_write`]).
     pub fn delete_card(
         &mut self,
         addressbook_id: &str,
         card_id: &str,
         if_match: Option<&str>,
     ) -> Result<()> {
-        match if_match {
-            Some(expected) => {
-                let current = self.get_card(addressbook_id, card_id)?;
+        self.run(async |http, session, auth| {
+            jmap_card_write(http, session, auth, addressbook_id, card_id, None, if_match).await
+        })
+    }
+}
 
-                if !error::version_matches(current.etag.as_deref(), expected) {
-                    return Err(error::card_changed(card_id, SERVER));
-                }
-            }
-            None => {
-                let properties = vec!["addressBookIds".to_string()];
-                self.held_card(addressbook_id, card_id, Some(properties))?;
-            }
+/// Queries the cards of the AddressBook `addressbook_id` as `opts` asks,
+/// with the chained `ContactCard/get`.
+///
+/// The `first` query of a listing that fails or finds nothing
+/// ([`needs_book_check`]) is checked against the address books, one
+/// `AddressBook/get`, so an unknown one fails `addressbook-not-found`
+/// naming it ([`unknown_book`]) rather than reading as empty or as the
+/// server's refusal of the filter.
+pub(crate) async fn jmap_card_query(
+    http: Io<Http>,
+    session: &JmapSession,
+    auth: &SecretString,
+    addressbook_id: &str,
+    opts: JmapContactCardQueryOptions,
+    first: bool,
+) -> Result<JmapContactCardQueryOutput> {
+    let queried = jmap_contact_card_query(http, session, auth, opts)
+        .await
+        .map_err(JmapClientError::from);
+
+    if !needs_book_check(first, &queried) {
+        return Ok(queried?);
+    }
+
+    match jmap_addressbook_held(http, session, auth, addressbook_id).await? {
+        true => Ok(queried?),
+        false => Err(unknown_book(addressbook_id, queried)),
+    }
+}
+
+/// Whether the account holds the AddressBook `id`, read by one
+/// `AddressBook/get` of it.
+pub(crate) async fn jmap_addressbook_held(
+    http: Io<Http>,
+    session: &JmapSession,
+    auth: &SecretString,
+    id: &str,
+) -> Result<bool, JmapClientError> {
+    let opts = JmapAddressBookGetOptions {
+        ids: Some(vec![id.to_string()]),
+        ..Default::default()
+    };
+    let out = jmap_address_book_get(http, session, auth, opts).await?;
+
+    Ok(out
+        .address_books
+        .iter()
+        .any(|book| book.id.as_deref() == Some(id)))
+}
+
+/// Reads the ContactCard `card_id`, its `properties` alone when given,
+/// failing `card-not-found` unless the AddressBook `addressbook_id` holds
+/// it ([`held`]).
+pub(crate) async fn jmap_card_held(
+    http: Io<Http>,
+    session: &JmapSession,
+    auth: &SecretString,
+    addressbook_id: &str,
+    card_id: &str,
+    properties: Option<Vec<String>>,
+) -> Result<JmapContactCard> {
+    let opts = JmapContactCardGetOptions {
+        ids: Some(vec![card_id.to_string()]),
+        properties,
+    };
+    let out = jmap_contact_card_get(http, session, auth, opts)
+        .await
+        .map_err(JmapClientError::from)?;
+
+    held(addressbook_id, card_id, out)
+}
+
+/// Creates `card` as a ContactCard of the AddressBook `addressbook_id`,
+/// returning the id the server minted.
+///
+/// A create refused with no code of its own, or `notFound`
+/// ([`asks_book_check`]), is checked against the address books, one
+/// `AddressBook/get`, so a card added to an unknown one fails
+/// `addressbook-not-found` naming it ([`create_refusal`]), the server's
+/// refusal in `sources`, the properties `unmapped` named in its hint.
+pub(crate) async fn jmap_card_create(
+    http: Io<Http>,
+    session: &JmapSession,
+    auth: &SecretString,
+    addressbook_id: &str,
+    card: Map<String, Value>,
+    unmapped: &[String],
+) -> Result<String> {
+    let create = BTreeMap::from([(
+        "c0".to_string(),
+        JmapContactCard {
+            id: None,
+            address_book_ids: BTreeMap::from([(addressbook_id.to_string(), true)]),
+            card,
+        },
+    )]);
+    let args = JmapContactCardSetArgs {
+        create: Some(create),
+        ..Default::default()
+    };
+    let out = jmap_contact_card_set(http, session, auth, args)
+        .await
+        .map_err(JmapClientError::from)?;
+
+    if let Some(err) = out.not_created.into_values().next() {
+        let held = match asks_book_check(&err) {
+            true => jmap_addressbook_held(http, session, auth, addressbook_id).await?,
+            false => true,
+        };
+
+        return Err(create_refusal(addressbook_id, &err, unmapped, held));
+    }
+
+    out.created
+        .into_values()
+        .next()
+        .and_then(|created| created.id)
+        .ok_or_else(|| anyhow!("JMAP create response is missing the card id"))
+}
+
+/// Updates the ContactCard `card_id` from the vCard text `vcard`, or
+/// destroys it when `vcard` is `None`.
+///
+/// The card is read first ([`jmap_card_held`]), so one the AddressBook
+/// `addressbook_id` does not hold is a card not found there, nothing
+/// written; a destroy without `if_match` reads its `addressBookIds` alone.
+/// JMAP has no If-Match guard (writes are last-write-wins), so `if_match`
+/// is compared with the hash of the card read, a write landing between
+/// that read and the set not caught. An update patches the card read: the
+/// changed properties alone, plus nulls for the removed ones.
+pub(crate) async fn jmap_card_write(
+    http: Io<Http>,
+    session: &JmapSession,
+    auth: &SecretString,
+    addressbook_id: &str,
+    card_id: &str,
+    vcard: Option<&str>,
+    if_match: Option<&str>,
+) -> Result<()> {
+    let base = match (vcard, if_match) {
+        (None, None) => {
+            let properties = vec!["addressBookIds".to_string()];
+            let properties = Some(properties);
+            jmap_card_held(http, session, auth, addressbook_id, card_id, properties).await?;
+            None
         }
+        _ => {
+            let card = jmap_card_held(http, session, auth, addressbook_id, card_id, None).await?;
+            let base = project::to_card(addressbook_id, card).map_err(Error::msg)?;
 
+            if let Some(expected) = if_match
+                && !error::version_matches(base.etag.as_deref(), expected)
+            {
+                return Err(error::card_changed(card_id, SERVER));
+            }
+
+            Some(base)
+        }
+    };
+
+    let Some(vcard) = vcard else {
         let args = JmapContactCardSetArgs {
             destroy: Some(vec![card_id.to_string()]),
             ..Default::default()
         };
-        let out = self
-            .inner
-            .app
-            .jmap_contact_card_set(&mut self.inner.state, args)?;
+        let out = jmap_contact_card_set(http, session, auth, args)
+            .await
+            .map_err(JmapClientError::from)?;
 
         if let Some(err) = out.not_destroyed.into_values().next() {
             let refusal = set_error("JMAP ContactCard destroy rejected", &err);
             return Err(card_refusal(addressbook_id, card_id, &err, refusal));
         }
 
-        Ok(())
+        return Ok(());
+    };
+
+    let base_vcard = into_vcard_text(base.map(|base| base.contents).unwrap_or_default())?;
+    let patch = project::to_patch(vcard, Some(&base_vcard)).map_err(Error::msg)?;
+    let unmapped = unmapped_properties(patch.get("vCardProps"));
+
+    let update = BTreeMap::from([(card_id.to_string(), JmapContactCardPatch(patch))]);
+    let args = JmapContactCardSetArgs {
+        update: Some(update),
+        ..Default::default()
+    };
+    let out = jmap_contact_card_set(http, session, auth, args)
+        .await
+        .map_err(JmapClientError::from)?;
+
+    if let Some(err) = out.not_updated.into_values().next() {
+        let refusal = card_write_error("update", &err, &unmapped);
+        return Err(card_refusal(addressbook_id, card_id, &err, refusal));
     }
+
+    Ok(())
+}
+
+/// The query of the cards of `addressbook_id` from `position`, `limit` at
+/// most.
+fn query_options(
+    addressbook_id: &str,
+    position: u64,
+    limit: Option<u64>,
+) -> JmapContactCardQueryOptions {
+    JmapContactCardQueryOptions {
+        filter: Some(JmapContactCardFilter {
+            in_address_book: Some(addressbook_id.to_string()),
+            ..Default::default()
+        }),
+        position: Some(position),
+        limit,
+        ..Default::default()
+    }
+}
+
+/// The position and the limit of the next query of a listing of the
+/// `take` after the first `skip`, holding `held` cards already: from where
+/// the last one stopped, no more than the window has left nor than the
+/// session's `maxObjectsInGet` (`max_get`) allows.
+fn query_window(
+    skip: usize,
+    take: Option<usize>,
+    max_get: Option<u64>,
+    held: usize,
+) -> (u64, Option<u64>) {
+    let left = take.map(|take| take.saturating_sub(held) as u64);
+    let limit = match (left, max_get) {
+        (Some(left), Some(max)) => Some(left.min(max)),
+        (left, max) => left.or(max),
+    };
+
+    ((skip + held) as u64, limit)
+}
+
+/// Whether a listing of the `take` after the first `skip` stops, holding
+/// `held` cards once a query asking `limit` listed `listed` of a `total`:
+/// on a query listing nothing or the window full; else while `total` says
+/// more follow, or, giving none, while the server answered every card
+/// asked.
+fn query_done(
+    skip: usize,
+    take: Option<usize>,
+    held: usize,
+    listed: u64,
+    limit: Option<u64>,
+    total: Option<u64>,
+) -> bool {
+    listed == 0
+        || take.is_some_and(|take| held >= take)
+        || match total {
+            Some(total) => (skip + held) as u64 >= total,
+            None => limit.is_none_or(|limit| listed < limit),
+        }
+}
+
+/// Whether the `first` query of a listing, answered `queried`, is checked
+/// against the address books: when it failed or found no card.
+fn needs_book_check<T>(first: bool, queried: &Result<JmapContactCardQueryOutput, T>) -> bool {
+    first && !matches!(queried, Ok(out) if !out.cards.is_empty())
+}
+
+/// The failure of a listing of the AddressBook `id` the account does not
+/// hold: `addressbook-not-found` naming it, the refusal of its query, if
+/// any, as its cause.
+fn unknown_book<T>(id: &str, queried: Result<T, JmapClientError>) -> Error {
+    match queried {
+        Ok(_) => {
+            let cause = anyhow!("JMAP AddressBook/get answered the id as `notFound`");
+            error::addressbook_not_found(id, cause)
+        }
+        Err(err) => error::addressbook_not_found(id, err.into()),
+    }
+}
+
+/// The card `card_id` a `ContactCard/get` answered `out`, failing
+/// `card-not-found` when it answered none, or one the AddressBook
+/// `addressbook_id` does not hold per its `addressBookIds`.
+fn held(
+    addressbook_id: &str,
+    card_id: &str,
+    out: JmapContactCardGetOutput,
+) -> Result<JmapContactCard> {
+    let card = out.cards.into_iter().next().ok_or_else(|| {
+        let cause = anyhow!("JMAP ContactCard/get answered the id as `notFound`");
+        error::card_not_found(addressbook_id, card_id, cause)
+    })?;
+
+    if card.address_book_ids.get(addressbook_id) != Some(&true) {
+        let cause = anyhow!("JMAP ContactCard is not in the AddressBook");
+        return Err(error::card_not_found(addressbook_id, card_id, cause));
+    }
+
+    Ok(card)
+}
+
+/// Whether a create refused with `err` is checked against the address
+/// books: when it carries no code of its own, or `notFound`.
+fn asks_book_check(err: &JmapContactCardSetItemError) -> bool {
+    matches!(err.code(), None | Some(ErrorCode::CardNotFound))
+}
+
+/// The failure of a create into the AddressBook `addressbook_id` refused
+/// with `err` ([`card_write_error`], the properties `unmapped` named in its
+/// hint): `addressbook-not-found` naming the book unless the account
+/// `held` it, the refusal as its cause.
+fn create_refusal(
+    addressbook_id: &str,
+    err: &JmapContactCardSetItemError,
+    unmapped: &[String],
+    held: bool,
+) -> Error {
+    let refusal = card_write_error("create", err, unmapped);
+
+    match held {
+        true => refusal,
+        false => error::addressbook_not_found(addressbook_id, refusal),
+    }
+}
+
+/// Whether the account of `session` may create AddressBooks, as its
+/// contacts capability states (RFC 9610 §1.4.1), `None` when it states
+/// nothing.
+fn may_create_addressbook(session: &JmapSession) -> Option<bool> {
+    let account = session.account_for(JMAP_CONTACTS_CAPABILITY).ok()?;
+    let capabilities = &session.accounts.get(account)?.account_capabilities;
+    let contacts = capabilities.get(JMAP_CONTACTS_CAPABILITY)?;
+    contacts.get("mayCreateAddressBook")?.as_bool()
 }
 
 /// The refusal of a write on the card `card_id`, worded `refusal`: a
@@ -598,7 +754,7 @@ fn into_addressbook(book: JmapAddressBook) -> Addressbook {
 
 /// Decodes raw card bytes as UTF-8 vCard text.
 fn into_vcard_text(contents: Vec<u8>) -> Result<String> {
-    String::from_utf8(contents).map_err(|_| anyhow::anyhow!("Card contents are not valid UTF-8"))
+    String::from_utf8(contents).map_err(|_| anyhow!("Card contents are not valid UTF-8"))
 }
 
 /// The vCard property names carried by a JSContact `vCardProps` member.
@@ -645,35 +801,112 @@ fn card_write_error(verb: &str, err: &JmapContactCardSetItemError, unmapped: &[S
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{future::Future, pin::pin};
 
+    use anyhow::Error;
+    use io_free::{
+        buffer::ReadBufferNone,
+        io::Io,
+        pump::{Pump, PumpState},
+    };
+    use io_http::{
+        coroutine::{Http, HttpOutput, HttpYield},
+        rfc9110::{request::HttpRequest, response::HttpResponse, status::HttpStatusCode},
+    };
+    use io_jmap::{
+        client::error::JmapClientError,
+        rfc8620::{error::JmapMethodError, send::JmapSendError, session::JmapSession},
+        rfc9610::{
+            address_book::JmapAddressBook,
+            contact_card::{
+                JmapContactCard, get::JmapContactCardGetOutput, query::JmapContactCardQueryError,
+            },
+        },
+    };
+    use pimalaya_cli::error::code_of;
     use pimalaya_config::secret::{Secret, SecretResolver};
     use secrecy::{ExposeSecret, SecretString};
-    use serde_json::Value;
+    use serde_json::{Map, Value, json};
 
-    use super::jmap_http_auth;
-    use crate::{config::JmapAuthConfig, jmap::client::JmapClient};
+    use crate::{
+        config::JmapAuthConfig,
+        error::{self, ErrorCode},
+        jmap::{
+            backend::{
+                held, into_addressbook, jmap_card_create, jmap_card_held, jmap_card_query,
+                jmap_card_write, jmap_http_auth, may_create_addressbook, project_cards, query_done,
+                query_options, query_window,
+            },
+            project,
+        },
+    };
 
-    /// The backend over a JMAP server answering each request with the next
-    /// of `bodies`, and the requests it receives.
-    fn scripted(bodies: &[&str]) -> (super::JmapBackend, crate::http_script::Requests) {
-        use io_jmap::rfc8620::session::JmapSession;
+    const CARD: &str = "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Ada Byron\r\nEND:VCARD\r\n";
 
-        let session: JmapSession = serde_json::from_value(serde_json::json!({
-            "username": "", "accounts": {}, "capabilities": {},
+    /// A session addressing the contacts of the account `a1`, its
+    /// `accounts` holding `accounts`.
+    fn session(accounts: Value) -> JmapSession {
+        serde_json::from_value(json!({
+            "username": "", "accounts": accounts, "capabilities": {},
             "primaryAccounts": {"urn:ietf:params:jmap:contacts": "a1"},
             "apiUrl": "https://jmap.example.org/api/", "downloadUrl": "",
             "uploadUrl": "", "eventSourceUrl": "", "state": "",
         }))
-        .unwrap();
-        let responses = bodies
-            .iter()
-            .map(|body| crate::http_script::response(200, "application/json", body));
-        let (script, requests) = crate::http_script::Script::new(responses);
-        let auth = SecretString::from("Bearer token");
-        let inner = JmapClient::from_parts(script, auth, session);
+        .unwrap()
+    }
 
-        (super::JmapBackend { inner }, requests)
+    /// Runs `coroutine` by hand, each request it sends answered with the
+    /// next of `replies`: its output and the requests, in order.
+    fn drive<F: Future>(coroutine: F, replies: Vec<HttpResponse>) -> (F::Output, Vec<HttpRequest>) {
+        let coroutine = pin!(coroutine);
+        let mut pump = Pump::<Http, _, _>::new(coroutine, ReadBufferNone::default());
+        let mut replies = replies.into_iter();
+        let mut sent = Vec::new();
+
+        let output = loop {
+            match pump.resume() {
+                PumpState::Yielded {
+                    request: HttpYield::Send(params),
+                    answer,
+                } => {
+                    sent.push(params.request);
+                    let reply = replies.next().expect("a reply for each request");
+                    answer.reply(HttpOutput::Send(Ok(reply)));
+                }
+                PumpState::Yielded { .. } => panic!("the coroutine sends whole requests only"),
+                PumpState::Complete(output) => break output,
+            }
+        };
+
+        assert!(replies.next().is_none(), "a reply was never asked");
+        (output, sent)
+    }
+
+    /// A 200 JSON answer of `body`.
+    fn response(body: &str) -> HttpResponse {
+        HttpResponse {
+            status: HttpStatusCode(200),
+            version: String::from("HTTP/1.1"),
+            headers: vec![(
+                String::from("content-type"),
+                String::from("application/json"),
+            )],
+            body: body.as_bytes().to_vec(),
+        }
+    }
+
+    /// The answers each of `bodies`.
+    fn responses(bodies: &[&str]) -> Vec<HttpResponse> {
+        bodies.iter().map(|body| response(body)).collect()
+    }
+
+    /// The first method each request calls, in order.
+    fn methods(sent: &[HttpRequest]) -> Vec<String> {
+        let method = |request: &HttpRequest| {
+            let body: Value = serde_json::from_slice(&request.body).unwrap();
+            body["methodCalls"][0][0].as_str().unwrap().to_owned()
+        };
+        sent.iter().map(method).collect()
     }
 
     /// A `ContactCard/get` answering the card `c1`.
@@ -689,7 +922,33 @@ mod tests {
         "updated": {"c1": null}, "destroyed": ["c1"]
     }, "c0"]], "sessionState": "s"}"#;
 
-    const CARD: &[u8] = b"BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Ada Byron\r\nEND:VCARD\r\n";
+    /// An `AddressBook/get` answering `found` as found, the others not.
+    fn books(found: &[&str], not_found: &[&str]) -> String {
+        let list: Vec<_> = found
+            .iter()
+            .map(|id| json!({"id": id, "name": id}))
+            .collect();
+        let args = json!({
+            "accountId": "a1", "state": "s1", "list": list, "notFound": not_found,
+        });
+        json!({"methodResponses": [["AddressBook/get", args, "c0"]], "sessionState": "s"})
+            .to_string()
+    }
+
+    /// The card `c1`, held by the AddressBook `book`.
+    fn card() -> JmapContactCard {
+        let card = json!({"id": "c1", "addressBookIds": {"book": true}, "@type": "Card"});
+        serde_json::from_value(card).unwrap()
+    }
+
+    /// A `ContactCard/get` answering `cards`, `not_found` alongside.
+    fn got(cards: Vec<JmapContactCard>, not_found: &[&str]) -> JmapContactCardGetOutput {
+        JmapContactCardGetOutput {
+            cards,
+            not_found: not_found.iter().map(|id| id.to_string()).collect(),
+            new_state: String::from("s1"),
+        }
+    }
 
     /// A write `--if-match` guards is compared with the hash of the card
     /// read before it, which an update reads as its patch base anyway: a
@@ -697,50 +956,42 @@ mod tests {
     /// a read reports lets it through.
     #[test]
     fn a_write_is_guarded_by_the_hash_of_the_card_it_reads() {
-        use pimalaya_cli::error::code_of;
+        let session = session(json!({}));
+        let auth = SecretString::from("Bearer token");
+        let http = Io::<Http>::new();
 
-        use crate::error::ErrorCode;
-
-        let (mut backend, _) = scripted(&[GET]);
-        let etag = backend.get_card("book", "c1").unwrap().etag.unwrap();
-
-        let stale = Some(ErrorCode::PreconditionFailed);
-        let (mut backend, requests) = scripted(&[GET]);
-        let err = backend
-            .update_card("book", "c1", CARD.to_vec(), Some("0"))
-            .unwrap_err();
-        assert_eq!(code_of(&err), stale, "{err:#}");
-        assert_eq!(requests.lock().unwrap().len(), 1);
-
-        let (mut backend, requests) = scripted(&[GET, SET]);
-        backend
-            .update_card("book", "c1", CARD.to_vec(), Some(&etag))
+        let read = jmap_card_held(http, &session, &auth, "book", "c1", None);
+        let (card, _) = drive(read, responses(&[GET]));
+        let etag = project::to_card("book", card.unwrap())
+            .unwrap()
+            .etag
             .unwrap();
-        assert_eq!(requests.lock().unwrap().len(), 2);
+        let stale = Some(ErrorCode::PreconditionFailed);
 
-        let (mut backend, requests) = scripted(&[GET]);
-        let err = backend.delete_card("book", "c1", Some("0")).unwrap_err();
-        assert_eq!(code_of(&err), stale, "{err:#}");
-        assert_eq!(requests.lock().unwrap().len(), 1);
+        for vcard in [Some(CARD), None] {
+            let write = jmap_card_write(http, &session, &auth, "book", "c1", vcard, Some("0"));
+            let (written, sent) = drive(write, responses(&[GET]));
+            let err = written.unwrap_err();
+            assert_eq!(code_of(&err), stale, "{vcard:?}: {err:#}");
+            assert_eq!(methods(&sent), ["ContactCard/get"], "{vcard:?}");
 
-        let (mut backend, requests) = scripted(&[GET, SET]);
-        backend.delete_card("book", "c1", Some(&etag)).unwrap();
-        assert_eq!(requests.lock().unwrap().len(), 2);
+            let guard = Some(etag.as_str());
+            let write = jmap_card_write(http, &session, &auth, "book", "c1", vcard, guard);
+            let (written, sent) = drive(write, responses(&[GET, SET]));
+            written.unwrap();
+            assert_eq!(
+                methods(&sent),
+                ["ContactCard/get", "ContactCard/set"],
+                "{vcard:?}"
+            );
+        }
     }
 
     /// A card the server does not hold reads as cardamum words a card not
     /// found, the server's answer in `sources`.
     #[test]
     fn a_missing_card_reads_as_a_card_not_found() {
-        use pimalaya_cli::error::code_of;
-
-        use crate::error::ErrorCode;
-
-        let missing = r#"{"methodResponses": [["ContactCard/get", {
-            "accountId": "a1", "state": "s1", "list": [], "notFound": ["c9"]
-        }, "c0"]], "sessionState": "s"}"#;
-        let (mut backend, _) = scripted(&[missing]);
-        let err = backend.get_card("book", "c9").unwrap_err();
+        let err = held("book", "c9", got(Vec::new(), &["c9"])).unwrap_err();
 
         assert_eq!(code_of(&err), Some(ErrorCode::CardNotFound));
         assert_eq!(
@@ -751,48 +1002,34 @@ mod tests {
     }
 
     /// A card the server holds outside the named address book is a card
-    /// not found there: a read does not print it under that book, an
+    /// not found there: a read does not give it under that book, an
     /// update and a delete send no `ContactCard/set`.
     #[test]
     fn a_card_of_another_address_book_is_not_found() {
-        use pimalaya_cli::error::code_of;
-
-        use crate::error::ErrorCode;
-
         let missing = Some(ErrorCode::CardNotFound);
 
-        let (mut backend, _) = scripted(&[GET]);
-        let err = backend.get_card("other", "c1").unwrap_err();
+        let err = held("other", "c1", got(vec![card()], &[])).unwrap_err();
         assert_eq!(code_of(&err), missing, "{err:#}");
         assert_eq!(
             err.to_string(),
             "Card `c1` not found in address book `other`"
         );
+        assert_eq!(
+            held("book", "c1", got(vec![card()], &[])).unwrap().id,
+            card().id
+        );
 
-        let (mut backend, requests) = scripted(&[GET, SET]);
-        let err = backend
-            .update_card("other", "c1", CARD.to_vec(), None)
-            .unwrap_err();
-        assert_eq!(code_of(&err), missing, "{err:#}");
-        assert_eq!(requests.lock().unwrap().len(), 1);
+        let session = session(json!({}));
+        let auth = SecretString::from("Bearer token");
+        let http = Io::<Http>::new();
 
-        let (mut backend, requests) = scripted(&[GET, SET]);
-        let err = backend.delete_card("other", "c1", None).unwrap_err();
-        assert_eq!(code_of(&err), missing, "{err:#}");
-        assert_eq!(requests.lock().unwrap().len(), 1);
-    }
-
-    /// An `AddressBook/get` answering `ids` as found, the others not.
-    fn books(found: &[&str], not_found: &[&str]) -> String {
-        let list: Vec<_> = found
-            .iter()
-            .map(|id| serde_json::json!({"id": id, "name": id}))
-            .collect();
-        let args = serde_json::json!({
-            "accountId": "a1", "state": "s1", "list": list, "notFound": not_found,
-        });
-        serde_json::json!({"methodResponses": [["AddressBook/get", args, "c0"]], "sessionState": "s"})
-            .to_string()
+        for vcard in [Some(CARD), None] {
+            let write = jmap_card_write(http, &session, &auth, "other", "c1", vcard, None);
+            let (written, sent) = drive(write, responses(&[GET]));
+            let err = written.unwrap_err();
+            assert_eq!(code_of(&err), missing, "{vcard:?}: {err:#}");
+            assert_eq!(methods(&sent), ["ContactCard/get"], "{vcard:?}");
+        }
     }
 
     /// A listing of an address book the account does not hold fails
@@ -800,10 +1037,6 @@ mod tests {
     /// filter or answers nothing; an empty one it holds lists empty.
     #[test]
     fn an_unknown_address_book_is_not_found() {
-        use pimalaya_cli::error::code_of;
-
-        use crate::error::ErrorCode;
-
         let refused = r#"{"methodResponses": [["error", {
             "type": "invalidArguments", "arguments": ["filter/inAddressBook"]
         }, "c0"]], "sessionState": "s"}"#;
@@ -814,41 +1047,52 @@ mod tests {
                 "notFound": []}, "c1"]
         ], "sessionState": "s"}"#;
         let unknown = books(&[], &["nope"]);
-        let missing = Some(ErrorCode::AddressbookNotFound);
+        let session = session(json!({}));
+        let auth = SecretString::from("Bearer token");
+        let http = Io::<Http>::new();
+        let query = |id: &'static str| {
+            let opts = query_options(id, 0, None);
+            jmap_card_query(http, &session, &auth, id, opts, true)
+        };
+        let listed = ["ContactCard/query", "AddressBook/get"];
 
-        for query in [refused, empty] {
-            let (mut backend, requests) = scripted(&[query, &unknown]);
-            let err = backend.list_cards("nope", 0, None).unwrap_err();
+        for answer in [refused, empty] {
+            let (queried, sent) = drive(query("nope"), responses(&[answer, &unknown]));
+            let err = queried.unwrap_err();
 
+            let missing = Some(ErrorCode::AddressbookNotFound);
             assert_eq!(code_of(&err), missing, "{err:#}");
             assert_eq!(err.to_string(), "Addressbook `nope` not found");
             assert!(err.chain().nth(1).is_some(), "{err:#}");
-            assert_eq!(requests.lock().unwrap().len(), 2);
+            assert_eq!(methods(&sent), listed);
         }
 
-        let (mut backend, _) = scripted(&[empty, &books(&["RBk"], &[])]);
-        let listed = backend.list_cards("RBk", 0, None).unwrap();
-        assert!(listed.cards.is_empty() && listed.errors.is_empty());
+        let held = books(&["RBk"], &[]);
+        let (queried, _) = drive(query("RBk"), responses(&[empty, &held]));
+        let out = queried.unwrap();
+        assert!(out.cards.is_empty() && out.not_found.is_empty());
 
-        let (mut backend, _) = scripted(&[refused, &books(&["RBk"], &[])]);
-        let err = backend.list_cards("RBk", 0, None).unwrap_err();
+        let (queried, _) = drive(query("RBk"), responses(&[refused, &held]));
+        let err = queried.unwrap_err();
         assert_eq!(code_of::<ErrorCode>(&err), None, "{err:#}");
     }
 
     /// The address book the server states is the default says so.
     #[test]
     fn the_default_address_book_is_the_one_the_server_states() {
-        let get = r#"{"methodResponses": [["AddressBook/get", {
-            "accountId": "a1", "state": "s1", "notFound": [], "list": [
-                {"id": "RBk", "name": "Personal", "isDefault": true},
-                {"id": "B2", "name": "Work", "isDefault": false}
-            ]
-        }, "c0"]], "sessionState": "s"}"#;
-        let (mut backend, _) = scripted(&[get]);
-        let books = backend.list_addressbooks().unwrap();
+        let books = json!([
+            {"id": "RBk", "name": "Personal", "isDefault": true},
+            {"id": "B2", "name": "Work", "isDefault": false},
+        ]);
+        let books: Vec<JmapAddressBook> = serde_json::from_value(books).unwrap();
 
-        let defaults: Vec<_> = books.iter().map(|book| (&*book.id, book.default)).collect();
-        assert_eq!(defaults, [("RBk", true), ("B2", false)]);
+        let defaults: Vec<_> = books
+            .into_iter()
+            .map(into_addressbook)
+            .map(|book| (book.id, book.default))
+            .collect();
+        let default = |id: &str, default| (id.to_owned(), default);
+        assert_eq!(defaults, [default("RBk", true), default("B2", false)]);
     }
 
     #[test]
@@ -866,12 +1110,6 @@ mod tests {
     /// never converted, and a card the get did not find.
     #[test]
     fn a_card_that_does_not_project_is_an_entry_the_others_listed() {
-        use io_jmap::rfc9610::contact_card::JmapContactCard;
-        use serde_json::json;
-
-        use super::project_cards;
-        use crate::error::ErrorCode;
-
         let card = |id: Option<&str>, name: &str| JmapContactCard {
             id: id.map(String::from),
             address_book_ids: Default::default(),
@@ -902,123 +1140,38 @@ mod tests {
         );
     }
 
-    /// The backend over a JMAP server whose session states `max_get` as
-    /// its `maxObjectsInGet`, answering each request with the next of
-    /// `bodies`.
-    fn scripted_limited(
-        max_get: u64,
-        bodies: &[String],
-    ) -> (super::JmapBackend, crate::http_script::Requests) {
-        let bodies: Vec<&str> = bodies.iter().map(String::as_str).collect();
-        let (mut backend, requests) = scripted(&bodies);
-        let core = serde_json::json!({"maxObjectsInGet": max_get});
-        let session = Arc::get_mut(backend.inner.state.session.as_mut().unwrap()).unwrap();
-        session
-            .capabilities
-            .insert("urn:ietf:params:jmap:core".into(), core);
-        (backend, requests)
-    }
-
-    /// A `ContactCard/query` and its `ContactCard/get` answering the cards
-    /// `ids` from `position`, out of `total` when given.
-    fn query_page(ids: &[&str], position: usize, total: Option<usize>) -> String {
-        use serde_json::json;
-
-        let list: Vec<_> = ids
-            .iter()
-            .map(|id| {
-                json!({"id": id, "addressBookIds": {"book": true},
-                       "@type": "Card", "name": {"full": id}})
-            })
-            .collect();
-        let mut query = json!({
-            "accountId": "a1", "queryState": "q", "ids": ids,
-            "position": position, "canCalculateChanges": false,
-        });
-        if let Some(total) = total {
-            query["total"] = json!(total);
-        }
-        let get = json!({"accountId": "a1", "state": "s1", "list": list, "notFound": []});
-        json!({"methodResponses": [
-            ["ContactCard/query", query, "c0"],
-            ["ContactCard/get", get, "c1"],
-        ], "sessionState": "s"})
-        .to_string()
-    }
-
-    /// The `position` and `limit` each `ContactCard/query` a server
-    /// received asked for.
-    fn query_windows(requests: &crate::http_script::Requests) -> Vec<(Value, Value)> {
-        let requests = requests.lock().unwrap();
-        requests
-            .iter()
-            .map(|request| {
-                let request = String::from_utf8_lossy(request);
-                let (_, body) = request.split_once("\r\n\r\n").unwrap();
-                let body: Value = serde_json::from_str(body).unwrap();
-                let args = &body["methodCalls"][0][1];
-                (args["position"].clone(), args["limit"].clone())
-            })
-            .collect()
-    }
-
     /// A page asks the query for its own window alone, the page and the
     /// card telling whether another follows, from the cards before it.
     #[test]
     fn a_page_queries_its_window_alone() {
-        use serde_json::json;
-
-        let (mut backend, requests) = scripted(&[&query_page(&["c3", "c4", "c5"], 2, Some(9))]);
-        let window = backend.list_cards("book", 2, Some(3)).unwrap();
-
-        let ids: Vec<&str> = window.cards.iter().map(|card| card.id.as_str()).collect();
-        assert_eq!(ids, ["c3", "c4", "c5"]);
-        assert_eq!(query_windows(&requests), [(json!(2), json!(3))]);
+        assert_eq!(query_window(2, Some(3), None, 0), (2, Some(3)));
+        assert!(query_done(2, Some(3), 3, 3, Some(3), Some(9)));
     }
 
     /// A page wider than the session's `maxObjectsInGet` is read in
     /// chunks no wider, and a server answering fewer cards than asked is
     /// asked again from where it stopped while its `total` says more
-    /// follow.
+    /// follow, or, giving none, while it answered every card asked.
     #[test]
     fn a_page_is_read_in_chunks_the_server_takes() {
-        use serde_json::json;
+        assert_eq!(query_window(0, Some(3), Some(2), 0), (0, Some(2)));
+        assert!(!query_done(0, Some(3), 2, 2, Some(2), Some(9)));
+        assert_eq!(query_window(0, Some(3), Some(2), 2), (2, Some(1)));
+        assert!(query_done(0, Some(3), 3, 1, Some(1), Some(9)));
 
-        let bodies = [
-            query_page(&["c1", "c2"], 0, Some(9)),
-            query_page(&["c3"], 2, Some(9)),
-        ];
-        let (mut backend, requests) = scripted_limited(2, &bodies);
-        let window = backend.list_cards("book", 0, Some(3)).unwrap();
-        assert_eq!(window.cards.len(), 3);
-        assert_eq!(
-            query_windows(&requests),
-            [(json!(0), json!(2)), (json!(2), json!(1))]
-        );
+        assert_eq!(query_window(0, Some(3), None, 0), (0, Some(3)));
+        assert!(!query_done(0, Some(3), 1, 1, Some(3), Some(9)));
+        assert_eq!(query_window(0, Some(3), None, 1), (1, Some(2)));
+        assert!(query_done(0, Some(3), 3, 2, Some(2), Some(9)));
 
-        let bodies = [
-            query_page(&["c1"], 0, Some(9)),
-            query_page(&["c2", "c3"], 1, Some(9)),
-        ];
-        let (mut backend, requests) = scripted(&bodies.each_ref().map(String::as_str));
-        let window = backend.list_cards("book", 0, Some(3)).unwrap();
-        assert_eq!(window.cards.len(), 3);
-        assert_eq!(
-            query_windows(&requests),
-            [(json!(0), json!(3)), (json!(1), json!(2))]
-        );
+        assert_eq!(query_window(0, None, Some(2), 0), (0, Some(2)));
+        assert!(!query_done(0, None, 2, 2, Some(2), Some(3)));
+        assert_eq!(query_window(0, None, Some(2), 2), (2, Some(2)));
+        assert!(query_done(0, None, 3, 1, Some(2), Some(3)));
 
-        let bodies = [
-            query_page(&["c1", "c2"], 0, Some(3)),
-            query_page(&["c3"], 2, Some(3)),
-        ];
-        let (mut backend, requests) = scripted_limited(2, &bodies);
-        let window = backend.list_cards("book", 0, None).unwrap();
-        assert_eq!(window.cards.len(), 3);
-        assert_eq!(
-            query_windows(&requests),
-            [(json!(0), json!(2)), (json!(2), json!(2))]
-        );
+        assert!(!query_done(0, None, 2, 2, Some(2), None));
+        assert!(query_done(0, None, 3, 1, Some(2), None));
+        assert!(query_done(0, None, 2, 0, Some(2), None));
     }
 
     /// A card added to an address book the account does not hold is
@@ -1027,10 +1180,6 @@ mod tests {
     /// one it holds keeps the server's refusal as it is.
     #[test]
     fn a_card_added_to_an_unknown_address_book_is_not_found() {
-        use pimalaya_cli::error::code_of;
-
-        use crate::error::ErrorCode;
-
         let refused = |set_error: &str| {
             format!(
                 r#"{{"methodResponses": [["ContactCard/set", {{
@@ -1041,33 +1190,39 @@ mod tests {
         };
         let invalid = refused(r#"{"type": "invalidProperties", "properties": ["addressBookIds"]}"#);
         let not_found = refused(r#"{"type": "notFound"}"#);
+        let session = session(json!({}));
+        let auth = SecretString::from("Bearer token");
+        let http = Io::<Http>::new();
+        let card = project::to_jscontact(CARD).unwrap();
+        let create = |id: &'static str, card: Map<String, Value>| {
+            jmap_card_create(http, &session, &auth, id, card, &[])
+        };
 
         for set in [&invalid, &not_found] {
-            let (mut backend, requests) = scripted(&[set, &books(&[], &["nope"])]);
-            let err = backend.create_card("nope", CARD.to_vec()).unwrap_err();
+            let unknown = books(&[], &["nope"]);
+            let replies = responses(&[set, &unknown]);
+            let (created, sent) = drive(create("nope", card.clone()), replies);
+            let err = created.unwrap_err();
 
-            assert_eq!(
-                code_of(&err),
-                Some(ErrorCode::AddressbookNotFound),
-                "{err:#}"
-            );
+            let missing = Some(ErrorCode::AddressbookNotFound);
+            assert_eq!(code_of(&err), missing, "{err:#}");
             assert_eq!(err.to_string(), "Addressbook `nope` not found");
             assert!(format!("{err:#}").contains("rejected"), "{err:#}");
-            assert_eq!(requests.lock().unwrap().len(), 2);
+            assert_eq!(methods(&sent), ["ContactCard/set", "AddressBook/get"]);
         }
 
-        let (mut backend, _) = scripted(&[&invalid, &books(&["RBk"], &[])]);
-        let err = backend.create_card("RBk", CARD.to_vec()).unwrap_err();
-        assert_eq!(crate::error::code(&err), None, "{err:#}");
-    }
+        let held = books(&["RBk"], &[]);
+        let (created, _) = drive(create("RBk", card.clone()), responses(&[&invalid, &held]));
+        let err = created.unwrap_err();
+        assert_eq!(error::code(&err), None, "{err:#}");
 
-    /// The backend over a JMAP server answering each request with the
-    /// next of `responses`, whole HTTP answers.
-    fn answering(responses: Vec<Vec<u8>>) -> super::JmapBackend {
-        let (mut backend, _) = scripted(&[]);
-        let (script, _) = crate::http_script::Script::new(responses);
-        backend.inner.app = crate::net::App::scripted(script);
-        backend
+        let minted = r#"{"methodResponses": [["ContactCard/set", {
+            "accountId": "a1", "oldState": "s1", "newState": "s2",
+            "created": {"c0": {"id": "n1"}}
+        }, "c0"]], "sessionState": "s"}"#;
+        let (created, sent) = drive(create("RBk", card), responses(&[minted]));
+        assert_eq!(created.unwrap(), "n1");
+        assert_eq!(methods(&sent), ["ContactCard/set"]);
     }
 
     /// A listing the server refuses carries the code of its refusal: an
@@ -1076,58 +1231,43 @@ mod tests {
     /// the account holds.
     #[test]
     fn a_refused_listing_carries_its_code() {
-        use crate::{error::ErrorCode, http_script::response};
-
-        let refusing = |status| {
-            let refusal = response(status, "application/json", "{}");
-            answering(vec![refusal.clone(), refusal])
+        let refused = |err: JmapContactCardQueryError| Error::from(JmapClientError::from(err));
+        let status = |status| {
+            refused(JmapContactCardQueryError::Send(JmapSendError::HttpStatus(
+                status,
+            )))
         };
-
-        let err = refusing(403).list_cards("RBk", 0, Some(3)).unwrap_err();
         let denied = Some(ErrorCode::PermissionDenied);
-        assert_eq!(crate::error::code(&err), denied, "{err:#}");
 
-        let err = refusing(429).list_cards("RBk", 0, Some(3)).unwrap_err();
-        let limited = Some(ErrorCode::RateLimited);
-        assert_eq!(crate::error::code(&err), limited, "{err:#}");
+        let err = status(403);
+        assert_eq!(error::code(&err), denied, "{err:#}");
 
-        let forbidden = r#"{"methodResponses": [["error", {
-            "type": "forbidden"
-        }, "c0"]], "sessionState": "s"}"#;
-        let (mut backend, _) = scripted(&[forbidden, &books(&["RBk"], &[])]);
-        let err = backend.list_cards("RBk", 0, Some(3)).unwrap_err();
-        assert_eq!(crate::error::code(&err), denied, "{err:#}");
+        let err = status(429);
+        assert_eq!(error::code(&err), Some(ErrorCode::RateLimited), "{err:#}");
+
+        let forbidden: JmapMethodError =
+            serde_json::from_value(json!({"type": "forbidden"})).unwrap();
+        let err = refused(JmapContactCardQueryError::QueryMethod(forbidden));
+        assert_eq!(error::code(&err), denied, "{err:#}");
     }
 
     /// An account whose contacts capability states
-    /// `mayCreateAddressBook: false` is refused `permission-denied` before
-    /// any `AddressBook/set`; one stating nothing is left to the server.
+    /// `mayCreateAddressBook: false` is refused before any
+    /// `AddressBook/set`; one stating nothing is left to the server.
     #[test]
     fn an_account_that_may_not_create_is_refused_before_the_set() {
-        use crate::error::ErrorCode;
-
         let with_contacts = |contacts: Value| {
-            let (mut backend, requests) = scripted(&[]);
-            let session = Arc::get_mut(backend.inner.state.session.as_mut().unwrap()).unwrap();
-            let account = serde_json::json!({
+            session(json!({"a1": {
                 "name": "a", "isPersonal": true, "isReadOnly": false,
                 "accountCapabilities": {"urn:ietf:params:jmap:contacts": contacts},
-            });
-            let account = serde_json::from_value(account).unwrap();
-            session.accounts.insert("a1".to_owned(), account);
-            (backend, requests)
+            }}))
         };
 
-        let contacts = serde_json::json!({"mayCreateAddressBook": false});
-        let (mut backend, requests) = with_contacts(contacts);
-        let err = backend.create_addressbook("Work", None, None).unwrap_err();
-        let denied = Some(ErrorCode::PermissionDenied);
-        assert_eq!(crate::error::code(&err), denied, "{err:#}");
-        assert!(err.to_string().contains("mayCreateAddressBook"), "{err:#}");
-        assert!(requests.lock().unwrap().is_empty());
-
-        let (mut backend, requests) = with_contacts(serde_json::json!({}));
-        assert!(backend.create_addressbook("Work", None, None).is_err());
-        assert_eq!(requests.lock().unwrap().len(), 1);
+        let session = with_contacts(json!({"mayCreateAddressBook": false}));
+        assert_eq!(may_create_addressbook(&session), Some(false));
+        let session = with_contacts(json!({"mayCreateAddressBook": true}));
+        assert_eq!(may_create_addressbook(&session), Some(true));
+        let session = with_contacts(json!({}));
+        assert_eq!(may_create_addressbook(&session), None);
     }
 }

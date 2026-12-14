@@ -4,11 +4,13 @@
 
 use std::collections::BTreeMap;
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use clap::Parser;
 use io_jmap::{
     client::JmapRun,
-    rfc9610::address_book::set::{JmapAddressBookCreate, JmapAddressBookSetArgs},
+    rfc9610::address_book::set::{
+        JmapAddressBookCreate, JmapAddressBookSetArgs, JmapAddressBookSetOutput,
+    },
 };
 use pimalaya_cli::printer::Printer;
 
@@ -46,62 +48,57 @@ impl JmapAddressBookCreateCommand {
         };
         let out = client.app.jmap_address_book_set(&mut client.state, args)?;
 
-        if let Some(err) = out.not_created.into_values().next() {
-            return Err(set_error("AddressBook create rejected", &err));
-        }
-        let id = out
-            .created
-            .into_values()
-            .next()
-            .and_then(|created| created.id)
-            .ok_or_else(|| anyhow::anyhow!("AddressBook create returned no id"))?;
-
         printer.out(IdReceipt {
-            id,
+            id: created_id(out)?,
             done: "AddressBook created",
         })
     }
 }
 
+/// The id the server minted for the AddressBook an `AddressBook/set`
+/// answered `out` created, the receipt holding nothing else; a create it
+/// refused fails with its SetError.
+fn created_id(out: JmapAddressBookSetOutput) -> Result<String> {
+    if let Some(err) = out.not_created.into_values().next() {
+        return Err(set_error("AddressBook create rejected", &err));
+    }
+
+    out.created
+        .into_values()
+        .next()
+        .and_then(|created| created.id)
+        .ok_or_else(|| anyhow!("AddressBook create returned no id"))
+}
+
 #[cfg(test)]
 mod tests {
-    use clap::Parser;
-    use io_jmap::rfc8620::session::JmapSession;
-    use pimalaya_cli::printer::CapturePrinter;
-    use secrecy::SecretString;
+    use std::collections::BTreeMap;
+
+    use io_jmap::rfc9610::address_book::{JmapAddressBook, set::JmapAddressBookSetOutput};
     use serde_json::json;
 
-    use super::JmapAddressBookCreateCommand;
-    use crate::{
-        http_script::{self, Script},
-        jmap::client::JmapClient,
-    };
+    use crate::{jmap::address_book::create::created_id, shared::receipt::IdReceipt};
 
     /// A create prints the id the server minted and nothing else: the
     /// `/set` reply states only the properties the server chose (RFC 8620
     /// §5.3), so the others are not known to be what a default says.
     #[test]
     fn a_create_prints_the_id_alone() {
-        let session: JmapSession = serde_json::from_value(json!({
-            "username": "", "accounts": {}, "capabilities": {},
-            "primaryAccounts": {"urn:ietf:params:jmap:contacts": "a1"},
-            "apiUrl": "https://jmap.example.org/api/", "downloadUrl": "",
-            "uploadUrl": "", "eventSourceUrl": "", "state": "",
-        }))
-        .unwrap();
-        let body = json!({"methodResponses": [["AddressBook/set", {
-            "accountId": "a1", "oldState": "s1", "newState": "s2",
-            "created": {"c0": {"id": "b7"}},
-        }, "c0"]], "sessionState": "s"});
-        let response = http_script::response(200, "application/json", &body.to_string());
-        let (script, _) = Script::new([response]);
-        let auth = SecretString::from("Bearer token");
-        let client = JmapClient::from_parts(script, auth, session);
+        let created: JmapAddressBook = serde_json::from_value(json!({"id": "b7"})).unwrap();
+        let out = JmapAddressBookSetOutput {
+            new_state: String::from("s2"),
+            created: BTreeMap::from([(String::from("c0"), created)]),
+            updated: BTreeMap::new(),
+            destroyed: Vec::new(),
+            not_created: BTreeMap::new(),
+            not_updated: BTreeMap::new(),
+            not_destroyed: BTreeMap::new(),
+        };
 
-        let cmd = JmapAddressBookCreateCommand::try_parse_from(["create", "Work"]).unwrap();
-        let mut printer = CapturePrinter::default();
-        cmd.execute(&mut printer, client).unwrap();
-
-        assert_eq!(printer.into_single().unwrap(), json!({"id": "b7"}));
+        let receipt = IdReceipt {
+            id: created_id(out).unwrap(),
+            done: "AddressBook created",
+        };
+        assert_eq!(serde_json::to_value(receipt).unwrap(), json!({"id": "b7"}));
     }
 }

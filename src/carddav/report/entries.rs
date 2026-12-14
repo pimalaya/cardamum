@@ -4,7 +4,7 @@
 
 use std::fmt;
 
-use io_webdav::rfc6352::card::CarddavCardEntry;
+use io_webdav::{rfc4918::typed::WebdavUnreadableEntry, rfc6352::card::CarddavCardEntry};
 use pimalaya_cli::{columns::Columns, error::ItemErrors, sanitize};
 use schemars::JsonSchema;
 use serde::Serialize;
@@ -32,6 +32,23 @@ pub struct CarddavCardEntriesOutput {
     /// The error of each card the server answered without its data, in
     /// the order met.
     pub errors: Vec<ItemError>,
+}
+
+impl CarddavCardEntriesOutput {
+    /// The output of a REPORT returning `cards` and the rows `unreadable`
+    /// the server answered without the card's data, each read by `row`.
+    pub fn of(
+        cards: impl IntoIterator<Item = CarddavCardEntry>,
+        truncated: bool,
+        unreadable: Vec<WebdavUnreadableEntry>,
+        row: fn(WebdavUnreadableEntry) -> ItemError,
+    ) -> Self {
+        Self {
+            rows: cards.into_iter().map(EntryRow::from).collect(),
+            truncated,
+            errors: unreadable.into_iter().map(row).collect(),
+        }
+    }
 }
 
 /// One returned card: its id, ETag and raw vCard body.
@@ -123,7 +140,7 @@ fn formatted_name(data: &[u8]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::formatted_name;
+    use crate::carddav::report::entries::formatted_name;
 
     #[test]
     fn decodes_the_first_formatted_name() {
@@ -140,42 +157,65 @@ mod tests {
 
 #[cfg(test)]
 mod report_tests {
-    use anyhow::{Result, anyhow};
-    use clap::Parser;
-    use pimalaya_cli::{error::partial_outcome_of, printer::CapturePrinter};
+    use anyhow::anyhow;
+    use io_webdav::{
+        rfc4918::{WebdavPropFailure, typed::WebdavUnreadableEntry},
+        rfc6352::card::CarddavCardEntry,
+    };
+    use pimalaya_cli::error::partial_outcome_of;
     use serde_json::{Value, json};
-    use url::Url;
 
-    use super::{CardContents, CarddavCardEntriesOutput, EntryRow};
     use crate::{
         carddav::{
-            client::CarddavClient,
-            report::{multiget::CarddavReportMultigetCommand, query::CarddavReportQueryCommand},
+            backend::unreadable_row,
+            report::{
+                entries::{CarddavCardEntriesOutput, EntryRow},
+                multiget::multiget_row,
+            },
         },
-        error::ItemError,
-        http_script::{self, Script},
+        error::{ItemError, partial_when},
+        shared::card::read::CardContents,
     };
 
-    /// A client over a CardDAV server answering `body` with a 207, its
-    /// home set already discovered.
-    fn answering(body: &str) -> CarddavClient {
-        let (script, _) = Script::new([http_script::response(207, "application/xml", body)]);
-        let base = Url::parse("https://dav.example.org/").unwrap();
-        let home = base.join("/dav/").unwrap();
-        CarddavClient::from_parts(script, base, Some(home))
+    const CARD: &str = "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:c1\r\nFN:Jane\r\nEND:VCARD\r\n";
+
+    /// The card `c1.vcf` a REPORT returned whole.
+    fn c1() -> CarddavCardEntry {
+        CarddavCardEntry {
+            id: String::from("c1.vcf"),
+            href: String::from("/dav/book/c1.vcf"),
+            etag: Some(String::from("e1")),
+            data: CARD.as_bytes().to_vec(),
+        }
     }
 
-    /// The JSON a command printed and the exit status it ends with: 0, or
-    /// the status of its partial outcome.
-    fn run(execute: impl FnOnce(&mut CapturePrinter) -> Result<()>) -> (Value, i32) {
-        let mut printer = CapturePrinter::default();
-        let status = match execute(&mut printer) {
+    /// A row of `id` the server answered with `status`, refusing
+    /// `failures`.
+    fn unread(id: &str, status: Option<u16>, failures: &[(&str, u16)]) -> WebdavUnreadableEntry {
+        WebdavUnreadableEntry {
+            id: id.to_owned(),
+            href: format!("/dav/book/{id}"),
+            status,
+            failures: failures
+                .iter()
+                .map(|(property, status)| WebdavPropFailure {
+                    status: *status,
+                    property: String::from(*property),
+                })
+                .collect(),
+        }
+    }
+
+    /// The JSON `output` prints and the exit status its command ends with:
+    /// 0, or the status of its partial outcome.
+    fn run(output: CarddavCardEntriesOutput) -> (Value, i32) {
+        let status = match partial_when(&output.errors) {
             Ok(()) => 0,
             Err(err) => partial_outcome_of(&err)
                 .expect("a partial outcome")
                 .status(),
         };
-        (printer.into_single().unwrap(), status)
+        (serde_json::to_value(&output).unwrap(), status)
     }
 
     /// The `(id, code, error, sources)` of each entry of `json`'s errors.
@@ -188,70 +228,18 @@ mod report_tests {
         errors.iter().map(fields).collect()
     }
 
-    const C1: &str = r#"
-  <d:response>
-    <d:href>/dav/book/c1.vcf</d:href>
-    <d:propstat>
-      <d:prop>
-        <d:getetag>"e1"</d:getetag>
-        <c:address-data>BEGIN:VCARD&#13;
-VERSION:4.0&#13;
-UID:c1&#13;
-FN:Jane&#13;
-END:VCARD&#13;
-</c:address-data>
-      </d:prop>
-      <d:status>HTTP/1.1 200 OK</d:status>
-    </d:propstat>
-  </d:response>"#;
-
-    const C2_REFUSED: &str = r#"
-  <d:response>
-    <d:href>/dav/book/c2.vcf</d:href>
-    <d:status>HTTP/1.1 403 Forbidden</d:status>
-  </d:response>"#;
-
-    /// A multistatus holding `responses`.
-    fn multistatus(responses: &[&str]) -> String {
-        let open = r#"<?xml version="1.0"?>
-<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:carddav">"#;
-        format!("{open}{}\n</d:multistatus>", responses.concat())
-    }
-
     /// Each row a query answered without the card's data is an entry, as
     /// `card list` codes it; the truncation stays `truncated`, no entry,
     /// since a query `--limit` cuts on purpose.
     #[test]
     fn a_query_names_the_rows_it_could_not_read() {
-        let c3 = r#"
-  <d:response>
-    <d:href>/dav/book/c3.vcf</d:href>
-    <d:propstat>
-      <d:prop><d:getetag>"e3"</d:getetag></d:prop>
-      <d:status>HTTP/1.1 200 OK</d:status>
-    </d:propstat>
-    <d:propstat>
-      <d:prop><c:address-data/></d:prop>
-      <d:status>HTTP/1.1 403 Forbidden</d:status>
-    </d:propstat>
-  </d:response>"#;
-        let c4 = r#"
-  <d:response>
-    <d:href>/dav/book/c4.vcf</d:href>
-    <d:propstat>
-      <d:prop><d:getetag>"e4"</d:getetag></d:prop>
-      <d:status>HTTP/1.1 200 OK</d:status>
-    </d:propstat>
-  </d:response>"#;
-        let truncation = r#"
-  <d:response>
-    <d:href>/dav/book/</d:href>
-    <d:status>HTTP/1.1 507 Insufficient Storage</d:status>
-  </d:response>"#;
-        let body = multistatus(&[C1, C2_REFUSED, c3, c4, truncation]);
-
-        let cmd = CarddavReportQueryCommand::try_parse_from(["query", "book"]).unwrap();
-        let (json, status) = run(|printer| cmd.execute(printer, answering(&body)));
+        let unreadable = vec![
+            unread("c2.vcf", Some(403), &[]),
+            unread("c3.vcf", None, &[("address-data", 403)]),
+            unread("c4.vcf", None, &[]),
+        ];
+        let output = CarddavCardEntriesOutput::of(vec![c1()], true, unreadable, unreadable_row);
+        let (json, status) = run(output);
 
         assert_eq!(json["cards"][0]["id"], "c1.vcf");
         assert_eq!(json["cards"].as_array().unwrap().len(), 1);
@@ -286,16 +274,12 @@ END:VCARD&#13;
     /// reads as a listing row.
     #[test]
     fn a_multiget_names_the_cards_it_could_not_read() {
-        let c9 = r#"
-  <d:response>
-    <d:href>/dav/book/c9.vcf</d:href>
-    <d:status>HTTP/1.1 404 Not Found</d:status>
-  </d:response>"#;
-        let body = multistatus(&[C1, C2_REFUSED, c9]);
-
-        let argv = ["multiget", "book", "c1.vcf", "c2.vcf", "c9.vcf"];
-        let cmd = CarddavReportMultigetCommand::try_parse_from(argv).unwrap();
-        let (json, status) = run(|printer| cmd.execute(printer, answering(&body)));
+        let unreadable = vec![
+            unread("c2.vcf", Some(403), &[]),
+            unread("c9.vcf", Some(404), &[]),
+        ];
+        let output = CarddavCardEntriesOutput::of(vec![c1()], false, unreadable, multiget_row);
+        let (json, status) = run(output);
 
         assert_eq!(json["cards"][0]["id"], "c1.vcf");
         assert_eq!(json["cards"].as_array().unwrap().len(), 1);
@@ -323,13 +307,10 @@ END:VCARD&#13;
     /// vCard beside its `encoding`.
     #[test]
     fn a_multiget_reading_every_card_prints_no_error() {
-        let body = multistatus(&[C1]);
+        let output = CarddavCardEntriesOutput::of(vec![c1()], false, Vec::new(), multiget_row);
+        let (json, status) = run(output);
 
-        let cmd = CarddavReportMultigetCommand::try_parse_from(["multiget", "book", "c1.vcf"]);
-        let (json, status) = run(|printer| cmd.unwrap().execute(printer, answering(&body)));
-
-        let card = "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:c1\r\nFN:Jane\r\nEND:VCARD\r\n";
-        assert_eq!(json["cards"][0]["contents"], card, "{json}");
+        assert_eq!(json["cards"][0]["contents"], CARD, "{json}");
         assert_eq!(json["cards"][0]["encoding"], "utf-8", "{json}");
         assert_eq!(json["errors"], json!([]));
         assert_eq!(status, 0);

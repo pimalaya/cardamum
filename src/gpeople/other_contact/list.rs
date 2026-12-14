@@ -36,14 +36,19 @@ pub struct GpeopleOtherContactListCommand {
 }
 
 impl GpeopleOtherContactListCommand {
-    pub fn execute(self, printer: &mut impl Printer, mut client: GpeopleClient) -> Result<()> {
-        let params = GpeopleOtherContactListParams {
+    /// The parameters of the page of other contacts the flags ask.
+    pub(crate) fn params(&self) -> GpeopleOtherContactListParams<'_> {
+        GpeopleOtherContactListParams {
             page_size: self.page_size,
             page_token: self.page_token.token.as_deref(),
             sync_token: self.sync_token.as_deref(),
             request_sync_token: true,
             ..Default::default()
-        };
+        }
+    }
+
+    pub fn execute(self, printer: &mut impl Printer, mut client: GpeopleClient) -> Result<()> {
+        let params = self.params();
         let page = client.app.gpeople_other_contact_list(
             &mut client.session,
             OTHER_CONTACT_FIELDS,

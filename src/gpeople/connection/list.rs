@@ -37,14 +37,19 @@ pub struct GpeopleConnectionListCommand {
 }
 
 impl GpeopleConnectionListCommand {
-    pub fn execute(self, printer: &mut impl Printer, mut client: GpeopleClient) -> Result<()> {
-        let params = GpeopleConnectionListParams {
+    /// The parameters of the page of connections the flags ask.
+    pub(crate) fn params(&self) -> GpeopleConnectionListParams<'_> {
+        GpeopleConnectionListParams {
             page_size: self.page_size,
             page_token: self.page_token.token.as_deref(),
             sync_token: self.sync_token.as_deref(),
             request_sync_token: true,
             ..Default::default()
-        };
+        }
+    }
+
+    pub fn execute(self, printer: &mut impl Printer, mut client: GpeopleClient) -> Result<()> {
+        let params = self.params();
         let page = client.app.gpeople_connection_list(
             &mut client.session,
             GPEOPLE_PERSON_VCARD_FIELDS,

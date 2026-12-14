@@ -17,21 +17,33 @@
 //! command names, or the default one it takes, is coded the same way,
 //! read from the `AccountError` pimalaya-config returns.
 
+use core::error;
 #[cfg(any(
     feature = "carddav",
     feature = "gpeople",
     feature = "jmap",
     feature = "msgraph"
 ))]
-use std::fmt;
+use core::fmt;
 
 use anyhow::Error;
 #[cfg(feature = "pimdir")]
 use io_pimdir::client::PimdirError;
-use pimalaya_cli::error::{PartialOutcome, code_of, with_code};
+use pimalaya_cli::error::{CodedError, PartialOutcome, code_of, with_code};
 use pimalaya_config::toml::AccountError;
 use schemars::JsonSchema;
 use serde::Serialize;
+
+#[cfg(feature = "carddav")]
+use crate::carddav;
+#[cfg(feature = "gpeople")]
+use crate::gpeople;
+#[cfg(feature = "jmap")]
+use crate::jmap;
+#[cfg(feature = "msgraph")]
+use crate::msgraph;
+#[cfg(feature = "vdir")]
+use crate::vdir::client::missing_code;
 
 /// The stable codes, each serialised in kebab-case.
 ///
@@ -250,7 +262,7 @@ const PIMDIR_CODES: &[(&str, ErrorCode)] = &[
 /// `page-token-invalid`.
 pub fn page_token_invalid(token: &str) -> Error {
     let message = format!("Invalid page token {token}");
-    pimalaya_cli::error::CodedError::new(ErrorCode::PageTokenInvalid, message).into()
+    CodedError::new(ErrorCode::PageTokenInvalid, message).into()
 }
 
 #[cfg(feature = "pimdir")]
@@ -273,7 +285,7 @@ pub fn code(err: &Error) -> Option<ErrorCode> {
 }
 
 /// A reader of one kind of typed errors, coding those it knows.
-type Reader = fn(&(dyn std::error::Error + 'static)) -> Option<ErrorCode>;
+type Reader = fn(&(dyn error::Error + 'static)) -> Option<ErrorCode>;
 
 /// The code a typed error of `err`'s chain names, the account taken or
 /// the refusal of the backend that answered: the first cause a reader
@@ -289,15 +301,15 @@ fn typed_code(err: &Error) -> Option<ErrorCode> {
         coded_cause_code,
         account_code,
         #[cfg(feature = "jmap")]
-        crate::jmap::error::refusal_code,
+        jmap::error::refusal_code,
         #[cfg(feature = "carddav")]
-        crate::carddav::client::refusal_code,
+        carddav::client::refusal_code,
         #[cfg(feature = "gpeople")]
-        crate::gpeople::client::refusal_code,
+        gpeople::client::refusal_code,
         #[cfg(feature = "msgraph")]
-        crate::msgraph::client::refusal_code,
+        msgraph::client::refusal_code,
         #[cfg(feature = "vdir")]
-        crate::vdir::client::missing_code,
+        missing_code,
     ];
 
     err.chain()
@@ -317,7 +329,7 @@ fn typed_code(err: &Error) -> Option<ErrorCode> {
 #[derive(Debug)]
 pub struct CodedCause {
     code: ErrorCode,
-    cause: Box<dyn std::error::Error + Send + Sync + 'static>,
+    cause: Box<dyn error::Error + Send + Sync + 'static>,
 }
 
 #[cfg(any(
@@ -328,7 +340,7 @@ pub struct CodedCause {
 ))]
 impl CodedCause {
     /// The typed error, as the backend returned it.
-    pub fn cause(&self) -> &(dyn std::error::Error + 'static) {
+    pub fn cause(&self) -> &(dyn error::Error + 'static) {
         &*self.cause
     }
 }
@@ -351,8 +363,8 @@ impl fmt::Display for CodedCause {
     feature = "jmap",
     feature = "msgraph"
 ))]
-impl std::error::Error for CodedCause {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+impl error::Error for CodedCause {
+    fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         self.cause.source()
     }
 }
@@ -367,10 +379,7 @@ impl std::error::Error for CodedCause {
     ),
     any(feature = "carddav", feature = "gpeople", feature = "msgraph", test)
 ))]
-pub fn coded_cause(
-    cause: impl std::error::Error + Send + Sync + 'static,
-    code: ErrorCode,
-) -> Error {
+pub fn coded_cause(cause: impl error::Error + Send + Sync + 'static, code: ErrorCode) -> Error {
     Error::new(CodedCause {
         code,
         cause: Box::new(cause),
@@ -384,12 +393,12 @@ pub fn coded_cause(
     feature = "jmap",
     feature = "msgraph"
 ))]
-fn coded_cause_code(cause: &(dyn std::error::Error + 'static)) -> Option<ErrorCode> {
+fn coded_cause_code(cause: &(dyn error::Error + 'static)) -> Option<ErrorCode> {
     cause.downcast_ref::<CodedCause>().map(|coded| coded.code)
 }
 
 /// The code of the account `-a` names, or the default one, not taken.
-fn account_code(cause: &(dyn std::error::Error + 'static)) -> Option<ErrorCode> {
+fn account_code(cause: &(dyn error::Error + 'static)) -> Option<ErrorCode> {
     match cause.downcast_ref::<AccountError>()? {
         AccountError::Missing { .. } => Some(ErrorCode::AccountMissing),
         AccountError::NoDefault => Some(ErrorCode::AccountDefaultMissing),
@@ -429,7 +438,7 @@ pub fn version_matches(version: Option<&str>, if_match: &str) -> bool {
 #[cfg(any(feature = "jmap", feature = "msgraph"))]
 pub fn card_changed(card_id: &str, server: &str) -> Error {
     let message = format!("Card `{card_id}` changed on {server} since it was read");
-    pimalaya_cli::error::CodedError::new(ErrorCode::PreconditionFailed, message).into()
+    CodedError::new(ErrorCode::PreconditionFailed, message).into()
 }
 
 /// The failure of the card `card_id` the address book `addressbook_id`
@@ -483,7 +492,7 @@ pub fn addressbook_duplicate(name: &str, cause: Error) -> Error {
 
 #[cfg(test)]
 mod account_tests {
-    use super::*;
+    use crate::error::*;
 
     /// Every way of not taking an account carries its own code, read off
     /// the error pimalaya-config returns as `resolve_account` passes it.
@@ -521,7 +530,7 @@ mod tests {
         search::query::PimdirQuery,
     };
 
-    use super::*;
+    use crate::error::*;
 
     /// Every relayed code keeps io-pimdir's spelling.
     #[test]
@@ -599,5 +608,35 @@ mod tests {
             let code = ErrorCode::of_pimdir(&err).unwrap_or_else(|| panic!("no code for {err}"));
             assert_eq!(serde_json::to_value(code).unwrap(), err.code(), "{err}");
         }
+    }
+}
+
+#[cfg(all(test, any(feature = "jmap", feature = "msgraph")))]
+mod guard_tests {
+    use pimalaya_cli::error::code_of;
+
+    use crate::error::{ErrorCode, card_changed, version_matches};
+
+    /// `--if-match` names the version a read reports, quoted or not: a
+    /// write it guards goes through on that version alone.
+    #[test]
+    fn an_if_match_names_the_version_read_quoted_or_not() {
+        assert!(version_matches(Some("abc"), "abc"));
+        assert!(version_matches(Some("\"abc\""), "abc"));
+        assert!(version_matches(Some("abc"), "\"abc\""));
+        assert!(!version_matches(Some("abc"), "abd"));
+        assert!(!version_matches(None, "abc"));
+    }
+
+    /// A write refused on a stale `--if-match` is `precondition-failed`,
+    /// naming the card and the server.
+    #[test]
+    fn a_stale_if_match_is_a_failed_precondition() {
+        let err = card_changed("c1", "the JMAP server");
+        assert_eq!(code_of(&err), Some(ErrorCode::PreconditionFailed));
+        assert_eq!(
+            err.to_string(),
+            "Card `c1` changed on the JMAP server since it was read"
+        );
     }
 }

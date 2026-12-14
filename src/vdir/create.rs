@@ -71,7 +71,7 @@ mod tests {
     use pimalaya_cli::printer::CapturePrinter;
     use serde_json::json;
 
-    use super::VdirCollectionCreateCommand;
+    use crate::vdir::create::VdirCollectionCreateCommand;
     use crate::{config::VdirConfig, vdir::client::VdirClient};
 
     /// `-n` writes the display name apart from the id, as calendula's

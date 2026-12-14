@@ -98,32 +98,33 @@ impl CarddavCommand {
 #[cfg(test)]
 mod tests {
     use clap::{CommandFactory, Parser};
+    use io_http::coroutine::HttpSendError;
+    use io_net::NetError;
+    use io_webdav::{client::error::WebdavClientError, rfc4918::send::WebdavSendError};
     use pimalaya_cli::{error::partial_outcome_of, printer::CapturePrinter};
     use serde_json::{Value, json};
-    use url::Url;
 
-    use super::CarddavCommand;
     use crate::{
-        carddav::client::CarddavClient,
+        carddav::{
+            cli::CarddavCommand,
+            client::{card_refusal, refusal as dav_refusal},
+        },
         cli::{Cli, Command},
-        http_script::{self, Script},
+        shared::refusal,
     };
 
-    /// Runs `cardamum carddav <args>` over a CardDAV server answering
-    /// `responses`, returning its result and what it printed.
-    fn run(args: &[&str], responses: Vec<Vec<u8>>) -> (anyhow::Result<()>, Option<Value>) {
-        let (script, _) = Script::new(responses);
-        let base = Url::parse("https://dav.example.org/").unwrap();
-        let home = base.join("/dav/").unwrap();
-        let inner = CarddavClient::from_parts(script, base, Some(home));
-        let line = ["cardamum", "carddav"]
-            .into_iter()
-            .chain(args.iter().copied());
-        let Some(Command::Carddav(cmd)) = Cli::try_parse_from(line).unwrap().cmd else {
-            panic!("not a carddav command: {args:?}");
-        };
+    /// A refusal of `status` carrying `body`, as io-webdav builds it.
+    fn refused(status: u16, body: &str) -> WebdavClientError {
+        let body = body.to_owned();
+        WebdavClientError::Send(WebdavSendError::HttpStatus { status, body })
+    }
+
+    /// Ends a `carddav` command failing with `err` as
+    /// [`CarddavCommand::execute`] does, returning its result and what it
+    /// printed.
+    fn end(err: anyhow::Error) -> (anyhow::Result<()>, Option<Value>) {
         let mut printer = CapturePrinter::default();
-        let result = cmd.execute(&mut printer, inner);
+        let result = refusal::print(&mut printer, &[dav_refusal], Err(err));
         (result, printer.into_single().ok())
     }
 
@@ -131,8 +132,7 @@ mod tests {
     /// `refusal`, coded `card-not-found` as the failure was, and exits 3.
     #[test]
     fn a_missing_card_is_the_result() {
-        let response = http_script::response(404, "text/plain", "Not Found");
-        let (result, printed) = run(&["get", "book", "c1.vcf"], vec![response]);
+        let (result, printed) = end(card_refusal(refused(404, "Not Found")));
 
         let err = result.unwrap_err();
         assert!(partial_outcome_of(&err).is_some(), "{err:#}");
@@ -150,8 +150,7 @@ mod tests {
     /// `permission-denied`.
     #[test]
     fn a_forbidden_delete_is_the_result() {
-        let response = http_script::response(403, "text/plain", "Forbidden");
-        let (result, printed) = run(&["delete", "book", "c1.vcf"], vec![response]);
+        let (result, printed) = end(card_refusal(refused(403, "Forbidden")));
 
         let err = result.unwrap_err();
         assert!(partial_outcome_of(&err).is_some(), "{err:#}");
@@ -164,7 +163,8 @@ mod tests {
     /// printed.
     #[test]
     fn no_answer_is_a_failure() {
-        let (result, printed) = run(&["get", "book", "c1.vcf"], Vec::new());
+        let lost = WebdavSendError::Send(HttpSendError::Net(NetError::Eof));
+        let (result, printed) = end(card_refusal(WebdavClientError::Send(lost)));
 
         let err = result.unwrap_err();
         assert!(partial_outcome_of(&err).is_none(), "{err:#}");

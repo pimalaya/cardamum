@@ -88,16 +88,6 @@ mod config;
 mod error;
 #[cfg(feature = "gpeople")]
 mod gpeople;
-#[cfg(all(
-    test,
-    any(
-        feature = "carddav",
-        feature = "gpeople",
-        feature = "jmap",
-        feature = "msgraph"
-    )
-))]
-mod http_script;
 #[cfg(feature = "jmap")]
 mod jmap;
 mod json_schema;

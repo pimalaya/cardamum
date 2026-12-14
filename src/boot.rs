@@ -7,14 +7,21 @@
 use std::path::PathBuf;
 
 use anyhow::Result;
-use io_free::run::Run;
+use io_free::{app, run::Run};
 use io_fs::path::FsPath;
 use io_fs_std::fs_path_from_std;
+#[cfg(any(
+    feature = "carddav",
+    feature = "jmap",
+    feature = "msgraph",
+    feature = "gpeople"
+))]
+use pimalaya_config::secret::{Secret, SecretResolver};
 use pimalaya_config::toml::{self, LoadError};
 
 use crate::config::Config;
 
-io_free::app! {
+app! {
     fs: io_fs_std;
     env: io_env_std;
     process: io_process_std;
@@ -54,10 +61,7 @@ pub fn load(paths: &[PathBuf]) -> Result<Config> {
     feature = "msgraph",
     feature = "gpeople"
 ))]
-pub fn secret(
-    resolver: &mut pimalaya_config::secret::SecretResolver,
-    secret: &pimalaya_config::secret::Secret,
-) -> Result<secrecy::SecretString> {
+pub fn secret(resolver: &mut SecretResolver, secret: &Secret) -> Result<secrecy::SecretString> {
     let mut app = App::boot();
     Ok(app.run(|io| resolver.resolve(io, secret))?)
 }

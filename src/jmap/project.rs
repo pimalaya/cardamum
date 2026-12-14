@@ -112,7 +112,7 @@ fn etag(card: &JmapContactCard) -> Option<String> {
 mod tests {
     use serde_json::json;
 
-    use super::*;
+    use crate::jmap::project::*;
 
     const VCARD: &str = "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:abc\r\nFN:Jane Doe\r\nEMAIL:jane@example.com\r\nTEL:+33612345678\r\nEND:VCARD\r\n";
 

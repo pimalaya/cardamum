@@ -63,7 +63,7 @@ impl AddressbookDeleteCommand {
 mod tests {
     use clap::{CommandFactory, Parser, error::ErrorKind};
 
-    use super::AddressbookDeleteCommand;
+    use crate::shared::addressbook::delete::AddressbookDeleteCommand;
 
     fn parse(args: &[&str]) -> Result<Option<String>, ErrorKind> {
         AddressbookDeleteCommand::try_parse_from([&["delete"], args].concat())

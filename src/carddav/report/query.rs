@@ -21,9 +21,7 @@ use pimalaya_cli::printer::Printer;
 
 use crate::{
     carddav::{
-        backend::unreadable_row,
-        client::CarddavClient,
-        report::entries::{CarddavCardEntriesOutput, EntryRow},
+        backend::unreadable_row, client::CarddavClient, report::entries::CarddavCardEntriesOutput,
     },
     error::partial_when,
 };
@@ -82,11 +80,8 @@ impl CarddavReportQueryCommand {
             .app
             .carddav_card_list(&mut client.session, &self.addressbook_id, &opts)?;
 
-        let output = CarddavCardEntriesOutput {
-            rows: ok.cards.into_iter().map(EntryRow::from).collect(),
-            truncated: ok.truncated,
-            errors: ok.unreadable.into_iter().map(unreadable_row).collect(),
-        };
+        let output =
+            CarddavCardEntriesOutput::of(ok.cards, ok.truncated, ok.unreadable, unreadable_row);
 
         printer.out(&output)?;
         partial_when(&output.errors)
@@ -199,7 +194,7 @@ mod tests {
         CarddavFilterTest, CarddavMatchType, CarddavPropCond, CarddavTextMatch,
     };
 
-    use super::CarddavReportQueryCommand;
+    use crate::carddav::report::query::CarddavReportQueryCommand;
 
     fn parse(args: &[&str]) -> CarddavReportQueryCommand {
         let argv = ["query", "contacts"].iter().chain(args);

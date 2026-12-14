@@ -180,7 +180,9 @@ impl fmt::Display for PimdirQueueListOutput {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use serde_json::json;
+
+    use crate::pimdir::queue::list::*;
 
     const STORE: &str = "e2646df031cd876334410c4df14ebd86";
 
@@ -226,7 +228,7 @@ mod tests {
         let json = serde_json::to_value(&output).unwrap();
         assert_eq!(
             json,
-            serde_json::json!({
+            json!({
                 "actions": [{
                     "row": 3, "handle": format!("{STORE}.1.3"), "kind": "add", "collection": "book",
                     "linkId": "urn:uuid:1", "itemId": null,

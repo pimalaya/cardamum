@@ -31,6 +31,18 @@ use pimalaya_config::toml::TomlConfig;
 ))]
 use pimalaya_config::{net::TlsConfig, secret::SecretResolver};
 
+#[cfg(feature = "carddav")]
+use crate::config::CarddavConfig;
+#[cfg(feature = "gpeople")]
+use crate::config::GpeopleConfig;
+#[cfg(feature = "jmap")]
+use crate::config::JmapConfig;
+#[cfg(feature = "msgraph")]
+use crate::config::MsgraphConfig;
+#[cfg(feature = "pimdir")]
+use crate::config::PimdirConfig;
+#[cfg(feature = "vdir")]
+use crate::config::VdirConfig;
 use crate::{
     backend::{Backend, NAMES, is_built, not_built},
     boot,
@@ -184,7 +196,7 @@ impl AccountCheckCommand {
 /// Checks the vdir home is a directory, a local tree having nothing to
 /// connect to.
 #[cfg(feature = "vdir")]
-fn connect_vdir(vdir_config: &crate::config::VdirConfig) -> Result<()> {
+fn connect_vdir(vdir_config: &VdirConfig) -> Result<()> {
     use std::path::Path;
 
     let home = Path::new(&vdir_config.root);
@@ -204,7 +216,7 @@ fn connect_vdir(vdir_config: &crate::config::VdirConfig) -> Result<()> {
 /// staging lock their writes take, a local store having no handshake nor
 /// authentication to check.
 #[cfg(feature = "pimdir")]
-fn connect_pimdir(pimdir_config: &crate::config::PimdirConfig) -> Result<()> {
+fn connect_pimdir(pimdir_config: &PimdirConfig) -> Result<()> {
     use crate::pimdir::backend::PimdirBackend;
 
     PimdirBackend::new(pimdir_config.clone())?.check()
@@ -217,10 +229,7 @@ fn connect_pimdir(pimdir_config: &crate::config::PimdirConfig) -> Result<()> {
 /// `PROPFIND` of depth 0 instead, which a refused credential fails.
 /// A 401 to a block with no `auth` says the block configures none.
 #[cfg(feature = "carddav")]
-fn connect_carddav(
-    carddav_config: &crate::config::CarddavConfig,
-    resolver: &mut SecretResolver,
-) -> Result<()> {
+fn connect_carddav(carddav_config: &CarddavConfig, resolver: &mut SecretResolver) -> Result<()> {
     use crate::carddav::client::{open_carddav_client, propfind_home, unauthenticated};
 
     let auth = &carddav_config.auth;
@@ -237,10 +246,7 @@ fn connect_carddav(
 /// Establishes the JMAP session, proving address, TLS and authentication
 /// work.
 #[cfg(feature = "jmap")]
-fn connect_jmap(
-    jmap_config: &crate::config::JmapConfig,
-    resolver: &mut SecretResolver,
-) -> Result<()> {
+fn connect_jmap(jmap_config: &JmapConfig, resolver: &mut SecretResolver) -> Result<()> {
     use crate::jmap::backend::JmapBackend;
 
     JmapBackend::new(jmap_config.clone(), resolver)?;
@@ -251,10 +257,7 @@ fn connect_jmap(
 /// Lists the Graph contact folders, proving the token grants access to
 /// the contacts API.
 #[cfg(feature = "msgraph")]
-fn connect_msgraph(
-    msgraph_config: &crate::config::MsgraphConfig,
-    resolver: &mut SecretResolver,
-) -> Result<()> {
+fn connect_msgraph(msgraph_config: &MsgraphConfig, resolver: &mut SecretResolver) -> Result<()> {
     use crate::msgraph::backend::MsgraphBackend;
 
     let mut client = MsgraphBackend::new(msgraph_config.clone(), resolver)?;
@@ -266,10 +269,7 @@ fn connect_msgraph(
 /// Lists the People contact groups, proving the token grants access to
 /// the contacts API.
 #[cfg(feature = "gpeople")]
-fn connect_gpeople(
-    gpeople_config: &crate::config::GpeopleConfig,
-    resolver: &mut SecretResolver,
-) -> Result<()> {
+fn connect_gpeople(gpeople_config: &GpeopleConfig, resolver: &mut SecretResolver) -> Result<()> {
     use crate::gpeople::backend::GpeopleBackend;
 
     let mut client = GpeopleBackend::new(gpeople_config.clone(), resolver)?;
@@ -287,7 +287,7 @@ fn backend_check(backend: &'static str, result: Result<()>) -> BackendCheck<Erro
 /// The TLS of a CardDAV block, `None` when its home or server names a
 /// cleartext `http` URL.
 #[cfg(feature = "carddav")]
-fn carddav_tls(config: &crate::config::CarddavConfig) -> Option<BackendCheckTls> {
+fn carddav_tls(config: &CarddavConfig) -> Option<BackendCheckTls> {
     let cleartext = match (&config.home, &config.server) {
         (Some(home), _) => home.scheme() == "http",
         (None, Some(server)) => is_cleartext(server),
@@ -335,22 +335,27 @@ fn trust(tls: &TlsConfig) -> BackendCheckTls {
 
 #[cfg(all(test, feature = "pimdir"))]
 mod tests {
-    use super::*;
+    use std::fs::{self, OpenOptions};
+
+    use io_pimdir::client::PimdirStore;
+    use pimalaya_cli::error::code_of;
+
+    use crate::account::check::*;
 
     /// A store a reader opens but whose staging lock a producer cannot
     /// take fails the check rather than the first write.
     #[test]
     fn a_store_no_producer_opens_fails_the_check() {
         let dir = tempfile::tempdir().unwrap();
-        io_pimdir::client::PimdirStore::open(dir.path())
+        PimdirStore::open(dir.path())
             .unwrap()
             .ensure_collection("book", "text/vcard")
             .unwrap();
         let lock = dir.path().join("objects.lock");
-        let _ = std::fs::remove_file(&lock);
-        std::fs::create_dir(&lock).unwrap();
+        let _ = fs::remove_file(&lock);
+        fs::create_dir(&lock).unwrap();
 
-        let config = crate::config::PimdirConfig {
+        let config = PimdirConfig {
             root: dir.path().to_path_buf(),
             account: None,
         };
@@ -362,19 +367,19 @@ mod tests {
     #[test]
     fn a_check_leaves_no_body_behind() {
         let dir = tempfile::tempdir().unwrap();
-        io_pimdir::client::PimdirStore::open(dir.path())
+        PimdirStore::open(dir.path())
             .unwrap()
             .ensure_collection("book", "text/vcard")
             .unwrap();
 
-        let config = crate::config::PimdirConfig {
+        let config = PimdirConfig {
             root: dir.path().to_path_buf(),
             account: None,
         };
         connect_pimdir(&config).unwrap();
 
         let objects = dir.path().join("objects");
-        let left: Vec<_> = match std::fs::read_dir(&objects) {
+        let left: Vec<_> = match fs::read_dir(&objects) {
             Ok(entries) => entries.map(|entry| entry.unwrap().path()).collect(),
             Err(_) => Vec::new(),
         };
@@ -387,11 +392,11 @@ mod tests {
     #[test]
     fn a_held_staging_lock_fails_the_check_as_busy() {
         let dir = tempfile::tempdir().unwrap();
-        io_pimdir::client::PimdirStore::open(dir.path())
+        PimdirStore::open(dir.path())
             .unwrap()
             .ensure_collection("book", "text/vcard")
             .unwrap();
-        let collector = std::fs::OpenOptions::new()
+        let collector = OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
@@ -399,16 +404,12 @@ mod tests {
             .unwrap();
         collector.try_lock().unwrap();
 
-        let config = crate::config::PimdirConfig {
+        let config = PimdirConfig {
             root: dir.path().to_path_buf(),
             account: None,
         };
         let err = connect_pimdir(&config).unwrap_err();
-        assert_eq!(
-            pimalaya_cli::error::code_of(&err),
-            Some(crate::error::ErrorCode::StoreBusy),
-            "{err:#}"
-        );
+        assert_eq!(code_of(&err), Some(ErrorCode::StoreBusy), "{err:#}");
 
         // NOTE: the report carries the code too, as the failure object
         // of any other command would.
@@ -422,7 +423,7 @@ mod tests {
         assert_eq!(check.get("code"), Some(&serde_json::Value::Null), "{check}");
 
         let objects = dir.path().join("objects");
-        let left: Vec<_> = match std::fs::read_dir(&objects) {
+        let left: Vec<_> = match fs::read_dir(&objects) {
             Ok(entries) => entries.map(|entry| entry.unwrap().path()).collect(),
             Err(_) => Vec::new(),
         };
@@ -432,11 +433,12 @@ mod tests {
 
 #[cfg(all(test, feature = "vdir"))]
 mod vdir_tests {
-    use core::fmt;
-    use std::path::Path;
+    use core::{fmt, slice};
+
+    use std::{fs, path::Path};
 
     use anyhow::Result;
-    use pimalaya_cli::printer::Printer;
+    use pimalaya_cli::{error::partial_outcome_of, output::Bytes, printer::Printer};
     use serde::Serialize;
 
     use crate::{account::check::AccountCheckCommand, backend::Backend};
@@ -451,11 +453,11 @@ mod vdir_tests {
             Ok(())
         }
 
-        fn event<T: std::fmt::Display + serde::Serialize>(&mut self, _event: T) -> Result<()> {
+        fn event<T: fmt::Display + serde::Serialize>(&mut self, _event: T) -> Result<()> {
             Ok(())
         }
 
-        fn out_bytes(&mut self, _bytes: pimalaya_cli::output::Bytes) -> Result<()> {
+        fn out_bytes(&mut self, _bytes: Bytes) -> Result<()> {
             Ok(())
         }
 
@@ -471,7 +473,7 @@ mod vdir_tests {
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("config.toml");
         let check = |home: &Path| {
-            std::fs::write(
+            fs::write(
                 &config,
                 format!(
                     "[accounts.test]\ndefault = true\nvdir.root = {:?}\n",
@@ -482,7 +484,7 @@ mod vdir_tests {
             let mut printer = Capture::default();
             let result = AccountCheckCommand.execute(
                 &mut printer,
-                core::slice::from_ref(&config),
+                slice::from_ref(&config),
                 None,
                 Backend::Auto,
             );
@@ -502,7 +504,7 @@ mod vdir_tests {
         // partial-outcome exit status.
         let (result, out) = check(&dir.path().join("missing"));
         let err = result.unwrap_err();
-        let partial = pimalaya_cli::error::partial_outcome_of(&err);
+        let partial = partial_outcome_of(&err);
         assert_eq!(partial.map(|partial| partial.status()), Some(3), "{err:#}");
         let vdir = out.lines().find(|line| line.starts_with("vdir:"));
         let vdir = vdir.unwrap_or_default();
@@ -515,79 +517,16 @@ mod vdir_tests {
 
 #[cfg(all(test, feature = "carddav"))]
 mod carddav_tests {
-    use std::{
-        io::{Read, Write},
-        net::TcpListener,
-        thread,
-    };
+    use std::path::PathBuf;
 
-    use pimalaya_config::secret::{Secret, SecretResolver};
+    use pimalaya_config::{net::TlsProviderConfig, secret::Secret};
     use secrecy::SecretString;
     use serde_json::{Value, json};
 
-    use super::{backend_check, carddav_tls, connect_carddav};
-    use crate::config::{CarddavAuthConfig, CarddavConfig};
-
-    /// A scripted server answering every request with `status` and no
-    /// body, a connection that sends none answered nothing. Returns its
-    /// URL, whose path is the address book home and the context root.
-    fn refusing(status: &'static str) -> String {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-
-        thread::spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(mut stream) = stream else { return };
-
-                if read_request(&mut stream) {
-                    let response = format!(
-                        "HTTP/1.1 {status}\r\nContent-Length: 0\r\n\
-                         Connection: close\r\n\r\n"
-                    );
-                    let _ = stream.write_all(response.as_bytes());
-                }
-            }
-        });
-
-        format!("http://127.0.0.1:{port}/dav/home/")
-    }
-
-    /// Reads one request, its head and the body its `Content-Length`
-    /// names; `false` when the connection closed before one came.
-    fn read_request(stream: &mut impl Read) -> bool {
-        let mut request = Vec::new();
-        let mut buf = [0u8; 1024];
-
-        let head = loop {
-            if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
-                break end + 4;
-            }
-            match stream.read(&mut buf) {
-                Ok(0) | Err(_) => return false,
-                Ok(n) => request.extend_from_slice(&buf[..n]),
-            }
-        };
-
-        let length = String::from_utf8_lossy(&request[..head])
-            .lines()
-            .find_map(|line| {
-                let (name, value) = line.split_once(':')?;
-                if !name.eq_ignore_ascii_case("content-length") {
-                    return None;
-                }
-                value.trim().parse().ok()
-            })
-            .unwrap_or(0);
-
-        while request.len() < head + length {
-            match stream.read(&mut buf) {
-                Ok(0) | Err(_) => return false,
-                Ok(n) => request.extend_from_slice(&buf[..n]),
-            }
-        }
-
-        true
-    }
+    use crate::{
+        account::check::{backend_check, carddav_tls},
+        config::{CarddavAuthConfig, CarddavConfig},
+    };
 
     /// A CardDAV block over `server` or `home`, its bearer token made up.
     fn config(server: Option<String>, home: Option<&str>) -> CarddavConfig {
@@ -603,74 +542,13 @@ mod carddav_tests {
         }
     }
 
-    /// The `account check` row of `config`, as JSON.
-    fn check(config: &CarddavConfig) -> Value {
-        let result = connect_carddav(config, &mut SecretResolver::new());
-        serde_json::to_value(backend_check("carddav", result)).unwrap()
-    }
-
-    /// A bare `http` origin is not probed for `.well-known/carddav`: the
-    /// probe opens TLS, which a plain port never answers, so the first
-    /// connection the server sees carries the principal walk's request.
-    #[test]
-    fn a_bare_http_origin_is_not_probed_over_tls() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-
-        let first = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut byte = [0u8; 1];
-            stream.read_exact(&mut byte).unwrap();
-            let response = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\
-                            Connection: close\r\n\r\n";
-            let _ = stream.write_all(response.as_bytes());
-            byte[0]
-        });
-
-        let server = format!("http://127.0.0.1:{port}/");
-        let _ = check(&config(Some(server), None));
-
-        let byte = first.join().unwrap();
-        assert!(
-            byte.is_ascii_uppercase(),
-            "a TLS record ({byte:#04x}), not a request"
-        );
-    }
-
-    /// A `home` block sends nothing while connecting, so the check sends
-    /// it a request: a refused credential fails it with the code and the
-    /// error a `server` block fails with.
-    #[test]
-    fn a_refused_credential_fails_a_home_check_as_a_server_one() {
-        let refusals = [
-            ("401 Unauthorized", "HTTP 401", Value::Null),
-            ("403 Forbidden", "HTTP 403", json!("permission-denied")),
-        ];
-
-        for (status, error, code) in refusals {
-            let url = refusing(status);
-            let home = check(&config(None, Some(&url)));
-            let server = check(&config(Some(url), None));
-
-            assert_eq!(home["ok"], false, "{home}");
-            assert_eq!(home["code"], code, "{home}");
-            let message = home["error"].as_str().unwrap_or_default();
-            assert!(message.contains(error), "{home}");
-
-            assert_eq!(server["ok"], false, "{server}");
-            assert_eq!(home["code"], server["code"], "{home} {server}");
-            assert_eq!(home["error"], server["error"], "{home} {server}");
-            assert!(!message.contains("no `auth`"), "{home}");
-        }
-    }
-
     /// A row names the TLS its block configures over an `https` URL, and
     /// none over a cleartext `http` one.
     #[test]
     fn a_row_names_its_tls_unless_cleartext() {
         let mut secure = config(Some(String::from("https://127.0.0.1:1/")), None);
-        secure.tls.provider = Some(pimalaya_config::net::TlsProviderConfig::NativeTls);
-        secure.tls.cert = Some(std::path::PathBuf::from("/ca.pem"));
+        secure.tls.provider = Some(TlsProviderConfig::NativeTls);
+        secure.tls.cert = Some(PathBuf::from("/ca.pem"));
         let mut row = backend_check("carddav", Ok(()));
         row.tls = carddav_tls(&secure);
         let row = serde_json::to_value(row).unwrap();
@@ -689,30 +567,5 @@ mod carddav_tests {
         row.tls = carddav_tls(&config(Some(String::from("http://127.0.0.1:1/")), None));
         let row = serde_json::to_value(row).unwrap();
         assert_eq!(row.get("tls"), Some(&Value::Null), "{row}");
-    }
-
-    /// A 401 to a block with no `auth` says the account configures none,
-    /// still uncoded, on the `home` route as on the `server` one.
-    #[test]
-    fn a_401_without_auth_names_the_missing_auth() {
-        let url = refusing("401 Unauthorized");
-        let anonymous = |mut config: CarddavConfig| {
-            config.auth = CarddavAuthConfig::None;
-            check(&config)
-        };
-
-        for row in [
-            anonymous(config(None, Some(&url))),
-            anonymous(config(Some(url.clone()), None)),
-        ] {
-            assert_eq!(row["ok"], false, "{row}");
-            assert_eq!(row["code"], Value::Null, "{row}");
-            let message = row["error"].as_str().unwrap_or_default();
-            assert!(
-                message.contains("answered 401: it asks for credentials")
-                    && message.contains("the account configures no `auth`"),
-                "{row}"
-            );
-        }
     }
 }

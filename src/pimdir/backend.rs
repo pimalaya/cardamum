@@ -57,17 +57,15 @@ use crate::{
 /// The media type a pimdir collection carries to be an addressbook.
 pub(crate) const CARD_KIND: &str = "text/vcard";
 
-/// How many items to pull per keyset page when scanning a whole collection.
-#[cfg(not(test))]
+/// How many items a scan pulls per keyset page, by default.
 const SCAN_BATCH: usize = 500;
-
-/// A batch small enough for a test store to span several.
-#[cfg(test)]
-const SCAN_BATCH: usize = 7;
 
 /// Pimdir backend of the unified-API client, over an opened local store.
 pub struct PimdirBackend {
     pub(crate) inner: PimdirClient,
+    /// How many items a scan pulls per keyset page ([`SCAN_BATCH`] once
+    /// opened).
+    pub(crate) scan_batch: usize,
 }
 
 impl PimdirBackend {
@@ -75,6 +73,7 @@ impl PimdirBackend {
     pub fn new(config: PimdirConfig) -> Result<Self> {
         Ok(Self {
             inner: PimdirClient::new(config)?,
+            scan_batch: SCAN_BATCH,
         })
     }
 
@@ -807,7 +806,7 @@ impl PimdirBackend {
         let reader = &self.inner.reader;
 
         while skip > 0 {
-            let size = SCAN_BATCH.min(skip);
+            let size = self.scan_batch.min(skip);
             let after = cursor.as_ref().map(|(key, seq)| (key.as_str(), *seq));
             let batch = reader.list_items_page_asc(addressbook_id, after, size)?;
             let Some(last) = batch.last() else {
@@ -824,8 +823,8 @@ impl PimdirBackend {
 
         loop {
             let size = match want {
-                Some(want) => SCAN_BATCH.min(want.saturating_sub(read)).max(1),
-                None => SCAN_BATCH,
+                Some(want) => self.scan_batch.min(want.saturating_sub(read)).max(1),
+                None => self.scan_batch,
             };
             let after = cursor.as_ref().map(|(key, seq)| (key.as_str(), *seq));
             let batch = match summaries {
@@ -1164,12 +1163,28 @@ fn preview_vcard(item: &PimdirItem) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use io_pimdir::{
-        placement::{PimdirLevel, PimdirLinkId},
-        sql::FORMAT_VERSION,
+    use core::{fmt::Display, slice};
+
+    use std::{
+        fs::{self, OpenOptions, Permissions},
+        io::{Seek, SeekFrom, Write},
+        path::{Path, PathBuf},
     };
 
-    use super::*;
+    use io_pimdir::{
+        placement::{PimdirLevel, PimdirLinkId},
+        property::LABEL,
+        sql::FORMAT_VERSION,
+    };
+    use pimalaya_cli::{error::code_of, output::Bytes, printer::Printer};
+    use serde_json::json;
+
+    use crate::{
+        backend::Backend,
+        config::Config,
+        pimdir::{backend::*, queue::show::PimdirQueueShowOutput},
+        shared::client::{AddressbookClient, window},
+    };
 
     /// The address book the server names the default carries the mark, read
     /// from the role the sync engine recorded (pimdir STORAGE §14).
@@ -1177,9 +1192,7 @@ mod tests {
     fn the_default_address_book_is_the_one_its_store_marks() {
         let dir = tempfile::tempdir().unwrap();
         {
-            let store = io_pimdir::client::PimdirStore::open(dir.path())
-                .unwrap()
-                .for_account("work");
+            let store = PimdirStore::open(dir.path()).unwrap().for_account("work");
             for id in ["carddav/default", "carddav/team"] {
                 store.ensure_collection(id, CARD_KIND).unwrap();
             }
@@ -1188,7 +1201,7 @@ mod tests {
                 .unwrap();
         }
 
-        let mut backend = PimdirBackend::new(crate::config::PimdirConfig {
+        let mut backend = PimdirBackend::new(PimdirConfig {
             root: dir.path().to_path_buf(),
             account: None,
         })
@@ -1277,13 +1290,13 @@ mod tests {
     /// Declares `collection` an address book the source `carddav` syncs,
     /// as the first round of a sync leaves it: a checkpoint, no member yet,
     /// grouped under `account` when one is named.
-    fn synced(root: &std::path::Path, account: Option<&str>, collection: &str) {
+    fn synced(root: &Path, account: Option<&str>, collection: &str) {
         use io_pimdir::{
             change::PimdirWriteOp,
             collection::{PimdirCheckpoint, PimdirCollectionId},
         };
 
-        let mut store = io_pimdir::client::PimdirStore::open(root)
+        let mut store = PimdirStore::open(root)
             .unwrap()
             .for_source("carddav")
             .unwrap();
@@ -1305,18 +1318,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         synced(dir.path(), None, "book");
 
-        let backend = PimdirBackend::new(PimdirConfig {
+        let mut backend = PimdirBackend::new(PimdirConfig {
             root: dir.path().to_path_buf(),
             account: None,
         })
         .unwrap();
+        backend.scan_batch = 7;
 
         (dir, backend)
     }
 
     /// Applies the queue as the store's owner, a sync, would.
     fn drain(dir: &tempfile::TempDir) {
-        io_pimdir::client::PimdirStore::open(dir.path())
+        PimdirStore::open(dir.path())
             .unwrap()
             .for_source("carddav")
             .unwrap()
@@ -1541,7 +1555,7 @@ mod tests {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        Ok(crate::shared::client::window(cards, skip, take))
+        Ok(window(cards, skip, take))
     }
 
     /// Every page comes out as it did when the whole address book was
@@ -1584,7 +1598,7 @@ mod tests {
         backend
             .update_card("book", &ids[3], card(3, "Renamed"), None)
             .unwrap();
-        assert!(ids.len() > 4 * SCAN_BATCH);
+        assert!(ids.len() > 4 * backend.scan_batch);
         backend.delete_card("book", &ids[11], None).unwrap();
         assert_streams_as_it_listed(&mut backend);
         assert_eq!(backend.list_cards("book", 0, None).unwrap().cards.len(), 39);
@@ -1607,7 +1621,7 @@ mod tests {
                 .blobs()
                 .path(item.object.as_ref().unwrap())
                 .unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+            fs::set_permissions(&path, Permissions::from_mode(0o000)).unwrap();
         }
     }
 
@@ -1657,7 +1671,7 @@ mod tests {
         let id = backend.list_cards("book", 0, None).unwrap().cards[0]
             .id
             .clone();
-        poison(&backend, std::slice::from_ref(&id));
+        poison(&backend, slice::from_ref(&id));
 
         let listed = backend.list_cards("book", 0, None).unwrap();
         assert_eq!(listed.cards.len(), 1);
@@ -1697,7 +1711,7 @@ mod tests {
             .id
             .clone();
         let etag = backend.get_card("book", &id).unwrap().etag.unwrap();
-        poison(&backend, std::slice::from_ref(&id));
+        poison(&backend, slice::from_ref(&id));
         let message = format!("Cannot read card `{id}` in address book `book`");
 
         let err = backend.get_card("book", &id).unwrap_err();
@@ -1740,7 +1754,7 @@ mod tests {
             .reader
             .blobs()
             .path(item.object.as_ref().unwrap());
-        std::fs::remove_file(blob.unwrap()).unwrap();
+        fs::remove_file(blob.unwrap()).unwrap();
 
         let listed = backend.list_cards("book", 0, None).unwrap();
         assert!(listed.errors.is_empty(), "{:?}", listed.errors);
@@ -1768,7 +1782,7 @@ mod tests {
     /// A card in the address book `local`, which the device keeps and no
     /// source syncs (pimdir STORAGE §14.3), answering its public id.
     fn kept(dir: &tempfile::TempDir) -> String {
-        let mut store = io_pimdir::client::PimdirStore::open(dir.path()).unwrap();
+        let mut store = PimdirStore::open(dir.path()).unwrap();
         store.ensure_collection("local", CARD_KIND).unwrap();
         let (_, seq) = store.put_item("local", JANE).unwrap();
         seq.to_string()
@@ -1821,7 +1835,7 @@ mod tests {
             .id
             .clone();
         let hash = backend.item("book", &id).unwrap().object.unwrap();
-        std::fs::remove_file(backend.inner.reader.blobs().path(&hash).unwrap()).unwrap();
+        fs::remove_file(backend.inner.reader.blobs().path(&hash).unwrap()).unwrap();
 
         let listed = backend.list_cards("book", 0, None).unwrap();
         assert_eq!(listed.cards[0].etag, None);
@@ -1838,7 +1852,7 @@ mod tests {
     fn an_address_book_is_told_by_its_media_type() {
         let dir = tempfile::tempdir().unwrap();
         {
-            let store = io_pimdir::client::PimdirStore::open(dir.path()).unwrap();
+            let store = PimdirStore::open(dir.path()).unwrap();
             store.ensure_collection("versioned", CARD_KIND).unwrap();
             store
                 .ensure_collection("calendar", "text/calendar")
@@ -1867,7 +1881,7 @@ mod tests {
     fn an_unset_account_is_refused_on_a_store_grouping_several() {
         let dir = tempfile::tempdir().unwrap();
         for (account, id) in [("work", "work/book"), ("home", "home/book")] {
-            io_pimdir::client::PimdirStore::open(dir.path())
+            PimdirStore::open(dir.path())
                 .unwrap()
                 .for_account(account)
                 .ensure_collection(id, CARD_KIND)
@@ -1903,7 +1917,7 @@ mod tests {
     fn an_undeclared_collection_is_no_address_book() {
         let dir = tempfile::tempdir().unwrap();
         for (account, id, kind) in [("work", "work/book", CARD_KIND), ("old", "old/any", "")] {
-            io_pimdir::client::PimdirStore::open(dir.path())
+            PimdirStore::open(dir.path())
                 .unwrap()
                 .for_account(account)
                 .ensure_collection(id, kind)
@@ -1932,7 +1946,7 @@ mod tests {
     #[test]
     fn a_configured_account_opens_a_store_holding_nothing() {
         let dir = tempfile::tempdir().unwrap();
-        drop(io_pimdir::client::PimdirStore::open(dir.path()).unwrap());
+        drop(PimdirStore::open(dir.path()).unwrap());
 
         let mut backend = PimdirBackend::new(PimdirConfig {
             root: dir.path().to_path_buf(),
@@ -1949,35 +1963,35 @@ mod tests {
         json: serde_json::Value,
     }
 
-    impl pimalaya_cli::printer::Printer for Captured {
-        fn out<T: std::fmt::Display + serde::Serialize>(&mut self, data: T) -> Result<()> {
+    impl Printer for Captured {
+        fn out<T: Display + serde::Serialize>(&mut self, data: T) -> Result<()> {
             self.text = data.to_string();
             self.json = serde_json::to_value(&data)?;
             Ok(())
         }
 
-        fn event<T: std::fmt::Display + serde::Serialize>(&mut self, _event: T) -> Result<()> {
+        fn event<T: Display + serde::Serialize>(&mut self, _event: T) -> Result<()> {
             Ok(())
         }
 
-        fn out_bytes(&mut self, _bytes: pimalaya_cli::output::Bytes) -> Result<()> {
+        fn out_bytes(&mut self, _bytes: Bytes) -> Result<()> {
             Ok(())
         }
     }
 
     /// A shared client over the store at `dir`, as a command gets one.
-    fn client(dir: &tempfile::TempDir) -> crate::shared::client::AddressbookClient {
-        crate::shared::client::AddressbookClient::new(
-            crate::config::Config::default(),
+    fn client(dir: &tempfile::TempDir) -> AddressbookClient {
+        AddressbookClient::new(
+            Config::default(),
             String::from("work"),
-            crate::config::AccountConfig {
+            AccountConfig {
                 pimdir: Some(PimdirConfig {
                     root: dir.path().to_path_buf(),
                     account: None,
                 }),
                 ..Default::default()
             },
-            crate::backend::Backend::Auto,
+            Backend::Auto,
         )
         .unwrap()
     }
@@ -2010,10 +2024,7 @@ mod tests {
             .unwrap();
         assert!(out.text.contains("queued"), "{}", out.text);
         assert!(!out.text.contains("successfully"), "{}", out.text);
-        assert_eq!(
-            out.json,
-            serde_json::json!({ "id": "urn:uuid:card-1", "queued": true })
-        );
+        assert_eq!(out.json, json!({ "id": "urn:uuid:card-1", "queued": true }));
 
         CardUpdateCommand::parse_from(["update", "-k", "book", &id, &roe])
             .execute(&mut out, &mut client(&dir))
@@ -2022,7 +2033,7 @@ mod tests {
         assert!(!out.text.contains("successfully"), "{}", out.text);
         assert_eq!(
             out.json,
-            serde_json::json!({ "id": id, "keptProperties": [], "queued": true })
+            json!({ "id": id, "keptProperties": [], "queued": true })
         );
 
         CardDeleteCommand::parse_from(["delete", "-k", "book", &id])
@@ -2030,7 +2041,7 @@ mod tests {
             .unwrap();
         assert!(out.text.contains("queued"), "{}", out.text);
         assert!(!out.text.contains("successfully"), "{}", out.text);
-        assert_eq!(out.json, serde_json::json!({ "id": id, "queued": true }));
+        assert_eq!(out.json, json!({ "id": id, "queued": true }));
     }
 
     /// A create naming a `UID` the address book already holds, queued or
@@ -2061,9 +2072,9 @@ mod tests {
     }
 
     /// Every file of the store's blob tree, sorted.
-    fn objects(dir: &tempfile::TempDir) -> Vec<std::path::PathBuf> {
-        fn walk(path: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
-            for entry in std::fs::read_dir(path).unwrap() {
+    fn objects(dir: &tempfile::TempDir) -> Vec<PathBuf> {
+        fn walk(path: &Path, out: &mut Vec<PathBuf>) {
+            for entry in fs::read_dir(path).unwrap() {
                 let path = entry.unwrap().path();
                 if path.is_dir() {
                     walk(&path, out);
@@ -2089,7 +2100,7 @@ mod tests {
             placement::{PimdirBase, PimdirHandle, PimdirPlacement, PimdirStatus},
         };
 
-        let mut store = io_pimdir::client::PimdirStore::open(dir.path())
+        let mut store = PimdirStore::open(dir.path())
             .unwrap()
             .for_source("carddav")
             .unwrap();
@@ -2151,7 +2162,7 @@ mod tests {
             .unwrap();
         pulled(&dir, "book", &rename("Jane Poe"));
 
-        let mut owner = io_pimdir::client::PimdirStore::open(dir.path())
+        let mut owner = PimdirStore::open(dir.path())
             .unwrap()
             .for_source("carddav")
             .unwrap();
@@ -2184,7 +2195,7 @@ mod tests {
             .unwrap();
         pulled(&dir, "book", &renamed);
 
-        let mut owner = io_pimdir::client::PimdirStore::open(dir.path())
+        let mut owner = PimdirStore::open(dir.path())
             .unwrap()
             .for_source("carddav")
             .unwrap();
@@ -2219,7 +2230,7 @@ mod tests {
         // The card as `source` holds it under `handle`, in sync with its
         // own server at `revision`.
         let pull = |source: &str, handle: &str, body: &[u8], revision: &str| {
-            let mut store = io_pimdir::client::PimdirStore::open(dir.path())
+            let mut store = PimdirStore::open(dir.path())
                 .unwrap()
                 .for_source(source)
                 .unwrap();
@@ -2279,7 +2290,7 @@ mod tests {
             .delete_card("book", &id, read.etag.as_deref())
             .unwrap();
 
-        let mut owner = io_pimdir::client::PimdirStore::open(dir.path())
+        let mut owner = PimdirStore::open(dir.path())
             .unwrap()
             .for_source("carddav")
             .unwrap();
@@ -2329,7 +2340,7 @@ mod tests {
                 .unwrap();
             pulled(&dir, book, &rename("Jane Poe"));
         }
-        let mut owner = io_pimdir::client::PimdirStore::open(dir.path())
+        let mut owner = PimdirStore::open(dir.path())
             .unwrap()
             .for_source("carddav")
             .unwrap();
@@ -2394,7 +2405,7 @@ mod tests {
             .into_bytes();
         backend.update_card("book", &id, renamed, None).unwrap();
         drain(&dir);
-        io_pimdir::client::PimdirStore::open(dir.path())
+        PimdirStore::open(dir.path())
             .unwrap()
             .for_source("carddav")
             .unwrap()
@@ -2417,9 +2428,8 @@ mod tests {
         else {
             panic!("row 1 is not applied");
         };
-        let show = crate::pimdir::queue::show::PimdirQueueShowOutput::applied(
-            &row, applied_at, collection, seq, refusals, None,
-        );
+        let show =
+            PimdirQueueShowOutput::applied(&row, applied_at, collection, seq, refusals, None);
         let json = serde_json::to_value(&show).unwrap();
         assert_eq!(json["state"], "applied", "{json}");
         assert_eq!(json["itemId"], id.as_str(), "{json}");
@@ -2482,9 +2492,9 @@ mod tests {
             .split('"')
             .nth(1)
             .unwrap_or_else(|| panic!("no composer file named in: {message}"));
-        let kept = std::fs::read_to_string(path).unwrap();
-        std::fs::remove_file(path).unwrap();
-        std::fs::remove_file(format!("{path}.bak")).unwrap();
+        let kept = fs::read_to_string(path).unwrap();
+        fs::remove_file(path).unwrap();
+        fs::remove_file(format!("{path}.bak")).unwrap();
         assert!(kept.contains("FN:Jane Roe"), "{kept}");
         assert_eq!(pending(&backend), 1);
     }
@@ -2512,12 +2522,12 @@ mod tests {
         // NOTE: SQLite keeps `PRAGMA user_version` big-endian at offset 60
         // of the database header.
         let (foreign, _) = store();
-        let mut db = std::fs::OpenOptions::new()
+        let mut db = OpenOptions::new()
             .write(true)
             .open(foreign.path().join("pimdir.db"))
             .unwrap();
-        std::io::Seek::seek(&mut db, std::io::SeekFrom::Start(60)).unwrap();
-        std::io::Write::write_all(&mut db, &0u32.to_be_bytes()).unwrap();
+        Seek::seek(&mut db, SeekFrom::Start(60)).unwrap();
+        Write::write_all(&mut db, &0u32.to_be_bytes()).unwrap();
         drop(db);
         let err = match PimdirBackend::new(PimdirConfig {
             root: foreign.path().to_path_buf(),
@@ -2542,7 +2552,7 @@ mod tests {
                 detail: None,
             })
             .collect();
-        io_pimdir::client::PimdirStore::open(dir.path())
+        PimdirStore::open(dir.path())
             .unwrap()
             .declare("carddav", &declaration)
             .unwrap();
@@ -2557,13 +2567,13 @@ mod tests {
     /// into `to`, a string of the same length, so each record keeps its
     /// size. The store is opened and closed as its owner first, so its
     /// write-ahead log is checkpointed into pimdir.db and gone.
-    fn rewrite(root: &std::path::Path, from: &str, to: &str) {
+    fn rewrite(root: &Path, from: &str, to: &str) {
         assert_eq!(from.len(), to.len());
-        drop(io_pimdir::client::PimdirStore::open(root).unwrap());
+        drop(PimdirStore::open(root).unwrap());
         assert!(!root.join("pimdir.db-wal").exists());
 
         let path = root.join("pimdir.db");
-        let mut db = std::fs::read(&path).unwrap();
+        let mut db = fs::read(&path).unwrap();
         let (from, to) = (from.as_bytes(), to.as_bytes());
         let mut found = false;
         for at in 0..=db.len() - from.len() {
@@ -2573,12 +2583,12 @@ mod tests {
             }
         }
         assert!(found, "no {from:?} in the store");
-        std::fs::write(&path, db).unwrap();
+        fs::write(&path, db).unwrap();
     }
 
     /// Marks the closed store at `root` with the format version `marker`,
     /// as the sync engine that wrote it would have.
-    fn remark(root: &std::path::Path, marker: &str) {
+    fn remark(root: &Path, marker: &str) {
         let db = rusqlite::Connection::open(root.join("pimdir.db")).unwrap();
         db.execute("UPDATE store_meta SET format_version = ?1", [marker])
             .unwrap();
@@ -2646,7 +2656,7 @@ mod tests {
 
         let (dir, backend) = store();
         drop(backend);
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(dir.path(), Permissions::from_mode(0o755)).unwrap();
 
         let err = match PimdirBackend::new(PimdirConfig {
             root: dir.path().to_path_buf(),
@@ -2810,7 +2820,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             out.json,
-            serde_json::json!({
+            json!({
                 "row": row,
                 "handle": named,
                 "kind": "add",
@@ -2880,7 +2890,7 @@ mod tests {
 
         let err = backend.parked_rows(Some("nope")).unwrap_err();
         assert_eq!(
-            pimalaya_cli::error::code_of::<ErrorCode>(&err),
+            code_of::<ErrorCode>(&err),
             Some(ErrorCode::AddressbookNotFound),
         );
 
@@ -3060,7 +3070,7 @@ mod tests {
             .clone();
         let action = PimdirAction::SetProperty {
             seq: id.parse().unwrap(),
-            key: String::from(io_pimdir::property::LABEL),
+            key: String::from(LABEL),
             add: vec![String::from("vip")],
             remove: Vec::new(),
         };

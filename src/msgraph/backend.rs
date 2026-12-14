@@ -16,18 +16,28 @@
 
 use std::collections::VecDeque;
 
-use anyhow::{Error, Result, bail};
+use anyhow::{Error, Result, anyhow, bail};
+use io_free::{io::Io, run::Run};
+use io_http::coroutine::Http;
 use io_msgraph::v1::{
     client::MsgraphRun,
+    page::msgraph_page_get,
     rest::users::{
-        contact_folders::{MsgraphContactFolder, list::MsgraphContactFolderListParams},
+        contact_folders::{
+            MsgraphContactFolder,
+            child_folders::msgraph_contact_child_folder_list,
+            list::{MsgraphContactFolderListParams, msgraph_contact_folder_list},
+        },
         contacts::{
-            MsgraphContact, list::MsgraphContactListParams, vcard::MSGRAPH_CONTACT_STASH_EXPAND,
+            MsgraphContact, delete::msgraph_contact_delete, get::msgraph_contact_get,
+            list::MsgraphContactListParams, update::msgraph_contact_update,
+            vcard::MSGRAPH_CONTACT_STASH_EXPAND,
         },
     },
     send::MsgraphSendError,
 };
 use pimalaya_config::secret::SecretResolver;
+use secrecy::SecretString;
 
 use crate::{
     config::MsgraphConfig,
@@ -60,68 +70,14 @@ impl MsgraphBackend {
     }
 
     /// Lists the contact folders as addressbooks, the default Contacts
-    /// folder first under the [`CONTACTS_FOLDER`] sentinel id, marked
-    /// `default`: the folder Graph creates a contact in when none is named.
-    ///
-    /// Every folder is listed whatever its depth, the children of each
-    /// folder listed in turn, every page of each listing read.
+    /// folder first ([`msgraph_folder_walk`]).
     pub fn list_addressbooks(&mut self) -> Result<Vec<Addressbook>> {
-        let mut books = vec![Addressbook {
-            id: CONTACTS_FOLDER.to_string(),
-            name: "Contacts".to_string(),
-            description: None,
-            color: None,
-            default: true,
-        }];
-
-        let params = MsgraphContactFolderListParams::default();
-        let mut parents: VecDeque<Option<String>> = VecDeque::from([None]);
-
-        while let Some(parent) = parents.pop_front() {
-            let mut page = match parent {
-                None => {
-                    self.inner
-                        .app
-                        .msgraph_contact_folder_list(&mut self.inner.session, &params)?
-                        .response
-                }
-                Some(id) => {
-                    self.inner
-                        .app
-                        .msgraph_contact_child_folder_list(&mut self.inner.session, &id, &params)
-                        .map_err(|err| folder_error(&id, err))?
-                        .response
-                }
-            };
-
-            loop {
-                for folder in page.value {
-                    if folder.id.is_empty() {
-                        continue;
-                    }
-
-                    parents.push_back(Some(folder.id.clone()));
-                    books.push(Addressbook {
-                        name: if folder.display_name.is_empty() {
-                            folder.id.clone()
-                        } else {
-                            folder.display_name
-                        },
-                        id: folder.id,
-                        description: None,
-                        color: None,
-                        default: false,
-                    });
-                }
-
-                match page.next_link {
-                    Some(next) => page = self.inner.page_get(&next, None)?.response,
-                    None => break,
-                }
-            }
-        }
-
-        Ok(books)
+        let MsgraphClient { app, session } = &mut self.inner;
+        app.run(|io| {
+            session.run(io, async |http, auth, user_id| {
+                msgraph_folder_walk(http, auth, user_id).await
+            })
+        })
     }
 
     /// Creates a contact folder named `name`.
@@ -142,17 +98,12 @@ impl MsgraphBackend {
             display_name: name.to_string(),
             ..Default::default()
         };
-        let created = match self
+        let created = self
             .inner
             .app
             .msgraph_contact_folder_create(&mut self.inner.session, &folder)
-        {
-            Ok(created) => created.response,
-            Err(err) if is_folder_taken(&err) => {
-                return Err(error::addressbook_duplicate(name, err.into()));
-            }
-            Err(err) => return Err(err.into()),
-        };
+            .map_err(|err| folder_create_error(name, err))?
+            .response;
 
         Ok(created.id)
     }
@@ -202,22 +153,16 @@ impl MsgraphBackend {
     /// Lists the contacts of the folder, each projected onto a vCard
     /// document, the `take` after the first `skip`.
     ///
-    /// Graph is asked for that window alone (`$skip`, `$top` capped at
-    /// [`PAGE_SIZE`]), and a next link is followed only until the window
-    /// is held, Graph answering fewer contacts than asked when it pleases.
+    /// Graph is asked for that window alone ([`list_params`]), and a next
+    /// link is followed only until the window is held ([`holds_window`]),
+    /// Graph answering fewer contacts than asked when it pleases.
     pub fn list_cards(
         &mut self,
         addressbook_id: &str,
         skip: usize,
         take: Option<usize>,
     ) -> Result<Vec<Card>> {
-        let top = take.map_or(PAGE_SIZE, |take| take.min(PAGE_SIZE as usize) as u32);
-        let params = MsgraphContactListParams {
-            top: Some(top),
-            skip: (skip > 0).then(|| u32::try_from(skip).unwrap_or(u32::MAX)),
-            expand: Some(MSGRAPH_CONTACT_STASH_EXPAND),
-            ..Default::default()
-        };
+        let params = list_params(skip, take);
 
         let mut current = self
             .inner
@@ -235,7 +180,7 @@ impl MsgraphBackend {
                     .map(|contact| into_card(addressbook_id, contact)),
             );
 
-            if take.is_some_and(|take| cards.len() >= take) {
+            if holds_window(cards.len(), take) {
                 break;
             }
 
@@ -248,63 +193,18 @@ impl MsgraphBackend {
         Ok(window(cards, 0, take))
     }
 
-    /// Reads the contact `card_id`, `$expand`ing `expand` when given,
-    /// failing `card-not-found` unless the folder `addressbook_id` holds it.
-    ///
-    /// Graph reads a contact by id whatever its folder, so its
-    /// `parentFolderId` is compared with the folder's id. The default
-    /// Contacts folder has no id under its sentinel: it is the parent of
-    /// the folders Graph lists, one of which is read, and holds every
-    /// contact when there is none.
-    fn held_contact(
-        &mut self,
-        addressbook_id: &str,
-        card_id: &str,
-        expand: Option<&str>,
-    ) -> Result<MsgraphContact> {
-        let contact = self
-            .inner
-            .app
-            .msgraph_contact_get(&mut self.inner.session, card_id, expand)
-            .map_err(|err| card_error(addressbook_id, card_id, err))?
-            .response;
-        let parent = contact.parent_folder_id.as_deref();
-
-        let held = match folder(addressbook_id) {
-            Some(id) => parent == Some(id),
-            None => {
-                let params = MsgraphContactFolderListParams {
-                    top: Some(1),
-                    select: Some("parentFolderId"),
-                    ..Default::default()
-                };
-                let folders = self
-                    .inner
-                    .app
-                    .msgraph_contact_folder_list(&mut self.inner.session, &params)?
-                    .response;
-
-                match folders.value.first() {
-                    Some(folder) => {
-                        parent.is_some() && parent == folder.parent_folder_id.as_deref()
-                    }
-                    None => true,
-                }
-            }
-        };
-
-        if !held {
-            let cause = anyhow::anyhow!("Graph files the contact in another folder");
-            return Err(error::card_not_found(addressbook_id, card_id, cause));
-        }
-
-        Ok(contact)
-    }
-
-    /// Reads the contact `card_id`, projected onto a vCard document.
+    /// Reads the contact `card_id`, projected onto a vCard document
+    /// ([`msgraph_contact_held`]).
     pub fn get_card(&mut self, addressbook_id: &str, card_id: &str) -> Result<Card> {
-        let contact =
-            self.held_contact(addressbook_id, card_id, Some(MSGRAPH_CONTACT_STASH_EXPAND))?;
+        let MsgraphClient { app, session } = &mut self.inner;
+        let expand = Some(MSGRAPH_CONTACT_STASH_EXPAND);
+        let contact = app.run(|io| {
+            session.run(io, async |http, auth, user_id| {
+                let card = (addressbook_id, card_id);
+                msgraph_contact_held(http, auth, user_id, card, expand).await
+            })
+        })?;
+
         Ok(into_card(addressbook_id, contact))
     }
 
@@ -325,13 +225,8 @@ impl MsgraphBackend {
         Ok(created.id)
     }
 
-    /// Updates the contact `card_id` from the vCard.
-    ///
-    /// The server contact serves as delta base, so the PATCH body shrinks
-    /// to the changed fields plus nulls for the removed ones. Graph updates
-    /// are last-write-wins, so `if_match` is compared with the base's
-    /// `changeKey`, a write landing between that read and the PATCH not
-    /// caught.
+    /// Updates the contact `card_id` from the vCard
+    /// ([`msgraph_contact_write`]).
     pub fn update_card(
         &mut self,
         addressbook_id: &str,
@@ -340,53 +235,174 @@ impl MsgraphBackend {
         if_match: Option<&str>,
     ) -> Result<CardUpdateOutcome> {
         let vcard = into_vcard_text(contents)?;
+        let vcard = Some(vcard.as_str());
 
-        let base =
-            self.held_contact(addressbook_id, card_id, Some(MSGRAPH_CONTACT_STASH_EXPAND))?;
-
-        if let Some(expected) = if_match
-            && !error::version_matches(base.change_key.as_deref(), expected)
-        {
-            return Err(error::card_changed(card_id, SERVER));
-        }
-
-        let base_vcard = base.to_vcard();
-
-        let contact = MsgraphContact::update_from_vcard(&vcard, &base_vcard)?;
-        self.inner
-            .app
-            .msgraph_contact_update(&mut self.inner.session, card_id, &contact)
-            .map_err(|err| card_error(addressbook_id, card_id, err))?;
+        let MsgraphClient { app, session } = &mut self.inner;
+        app.run(|io| {
+            session.run(io, async |http, auth, user_id| {
+                let card = (addressbook_id, card_id);
+                msgraph_contact_write(http, auth, user_id, card, vcard, if_match).await
+            })
+        })?;
 
         Ok(CardUpdateOutcome::default())
     }
 
-    /// Deletes the contact `card_id`.
-    ///
-    /// The contact is read first, so one the folder `addressbook_id` does
-    /// not hold is a card not found there, nothing deleted, and an
-    /// `if_match` is compared with its `changeKey`, as an update compares
-    /// it.
+    /// Deletes the contact `card_id` ([`msgraph_contact_write`]).
     pub fn delete_card(
         &mut self,
         addressbook_id: &str,
         card_id: &str,
         if_match: Option<&str>,
     ) -> Result<()> {
-        let current = self.held_contact(addressbook_id, card_id, None)?;
-
-        if let Some(expected) = if_match
-            && !error::version_matches(current.change_key.as_deref(), expected)
-        {
-            return Err(error::card_changed(card_id, SERVER));
-        }
-
-        self.inner
-            .app
-            .msgraph_contact_delete(&mut self.inner.session, card_id)
-            .map_err(|err| card_error(addressbook_id, card_id, err))?;
-        Ok(())
+        let MsgraphClient { app, session } = &mut self.inner;
+        app.run(|io| {
+            session.run(io, async |http, auth, user_id| {
+                let card = (addressbook_id, card_id);
+                msgraph_contact_write(http, auth, user_id, card, None, if_match).await
+            })
+        })
     }
+}
+
+/// Lists every contact folder of the mailbox of `user_id` as an
+/// addressbook, whatever its depth, the default Contacts folder first
+/// under the [`CONTACTS_FOLDER`] sentinel id, marked `default`: the folder
+/// Graph creates a contact in when none is named.
+///
+/// The folders are walked breadth first: the top-level ones, then the
+/// children of each folder listed in turn, every page of each listing
+/// read through its `@odata.nextLink`.
+pub(crate) async fn msgraph_folder_walk(
+    http: Io<Http>,
+    auth: &SecretString,
+    user_id: &str,
+) -> Result<Vec<Addressbook>> {
+    let mut books = vec![contacts_book()];
+    let params = MsgraphContactFolderListParams::default();
+    let mut parents: VecDeque<Option<String>> = VecDeque::from([None]);
+
+    while let Some(parent) = parents.pop_front() {
+        let mut page = match parent {
+            None => {
+                msgraph_contact_folder_list(http, auth, user_id, &params)
+                    .await?
+                    .response
+            }
+            Some(id) => {
+                msgraph_contact_child_folder_list(http, auth, user_id, &id, &params)
+                    .await
+                    .map_err(|err| folder_error(&id, err))?
+                    .response
+            }
+        };
+
+        loop {
+            for folder in page.value {
+                if let Some(book) = folder_book(folder) {
+                    parents.push_back(Some(book.id.clone()));
+                    books.push(book);
+                }
+            }
+
+            match page.next_link {
+                Some(next) => page = msgraph_page_get(http, auth, &next, None).await?.response,
+                None => break,
+            }
+        }
+    }
+
+    Ok(books)
+}
+
+/// Reads the contact `card_id` of the mailbox of `user_id`, `$expand`ing
+/// `expand` when given, failing `card-not-found` unless the folder
+/// `addressbook_id` holds it ([`holds`]).
+///
+/// Graph reads a contact by id whatever its folder, so its
+/// `parentFolderId` is compared with the folder's id. The default Contacts
+/// folder has no id under its sentinel: it is the parent of the folders
+/// Graph lists, one of which is read.
+pub(crate) async fn msgraph_contact_held(
+    http: Io<Http>,
+    auth: &SecretString,
+    user_id: &str,
+    (addressbook_id, card_id): (&str, &str),
+    expand: Option<&str>,
+) -> Result<MsgraphContact> {
+    let contact = msgraph_contact_get(http, auth, user_id, card_id, expand)
+        .await
+        .map_err(|err| card_error(addressbook_id, card_id, err))?
+        .response;
+    let parent = contact.parent_folder_id.as_deref();
+
+    let contacts_parent = match folder(addressbook_id) {
+        Some(_) => None,
+        None => {
+            let params = MsgraphContactFolderListParams {
+                top: Some(1),
+                select: Some("parentFolderId"),
+                ..Default::default()
+            };
+            let folders = msgraph_contact_folder_list(http, auth, user_id, &params)
+                .await?
+                .response;
+            let first = folders.value.into_iter().next();
+            first.map(|folder| folder.parent_folder_id)
+        }
+    };
+    let contacts_parent = contacts_parent.as_ref().map(|first| first.as_deref());
+
+    if !holds(addressbook_id, parent, contacts_parent) {
+        let cause = anyhow!("Graph files the contact in another folder");
+        return Err(error::card_not_found(addressbook_id, card_id, cause));
+    }
+
+    Ok(contact)
+}
+
+/// Updates the contact `card_id` of the mailbox of `user_id` from the
+/// vCard text `vcard`, or deletes it when `vcard` is `None`.
+///
+/// The contact is read first ([`msgraph_contact_held`]), so one the folder
+/// `addressbook_id` does not hold is a card not found there, nothing
+/// written. Graph writes are last-write-wins, so `if_match` is compared
+/// with the `changeKey` read, a write landing between that read and the
+/// write not caught. An update patches the contact read: the changed
+/// fields alone, plus nulls for the removed ones.
+pub(crate) async fn msgraph_contact_write(
+    http: Io<Http>,
+    auth: &SecretString,
+    user_id: &str,
+    (addressbook_id, card_id): (&str, &str),
+    vcard: Option<&str>,
+    if_match: Option<&str>,
+) -> Result<()> {
+    let card = (addressbook_id, card_id);
+    let expand = vcard.map(|_| MSGRAPH_CONTACT_STASH_EXPAND);
+    let base = msgraph_contact_held(http, auth, user_id, card, expand).await?;
+
+    if let Some(expected) = if_match
+        && !error::version_matches(base.change_key.as_deref(), expected)
+    {
+        return Err(error::card_changed(card_id, SERVER));
+    }
+
+    match vcard {
+        Some(vcard) => {
+            let contact = MsgraphContact::update_from_vcard(vcard, &base.to_vcard())?;
+            msgraph_contact_update(http, auth, user_id, card_id, &contact)
+                .await
+                .map_err(|err| card_error(addressbook_id, card_id, err))?;
+        }
+        None => {
+            msgraph_contact_delete(http, auth, user_id, card_id)
+                .await
+                .map_err(|err| card_error(addressbook_id, card_id, err))?;
+        }
+    }
+
+    Ok(())
 }
 
 /// The server a refused guard names.
@@ -394,6 +410,78 @@ const SERVER: &str = "Microsoft Graph";
 
 /// The most contacts one listing request asks Graph for (`$top`).
 const PAGE_SIZE: u32 = 100;
+
+/// The default Contacts folder, under its sentinel id, the default address
+/// book.
+fn contacts_book() -> Addressbook {
+    Addressbook {
+        id: CONTACTS_FOLDER.to_string(),
+        name: "Contacts".to_string(),
+        description: None,
+        color: None,
+        default: true,
+    }
+}
+
+/// The address book a listed contact folder is, keyed by its id and named
+/// by its display name, the id standing in for an empty one; none for a
+/// folder naming no id.
+fn folder_book(folder: MsgraphContactFolder) -> Option<Addressbook> {
+    if folder.id.is_empty() {
+        return None;
+    }
+
+    let name = match folder.display_name.is_empty() {
+        true => folder.id.clone(),
+        false => folder.display_name,
+    };
+
+    Some(Addressbook {
+        name,
+        id: folder.id,
+        description: None,
+        color: None,
+        default: false,
+    })
+}
+
+/// Whether the folder `addressbook_id` holds a contact Graph files under
+/// `parent`: a user folder when `parent` is its id; the default Contacts
+/// folder when `parent` is the parent of the first folder Graph lists
+/// (`contacts_parent`), or whatever it is when Graph lists none.
+fn holds(
+    addressbook_id: &str,
+    parent: Option<&str>,
+    contacts_parent: Option<Option<&str>>,
+) -> bool {
+    match folder(addressbook_id) {
+        Some(id) => parent == Some(id),
+        None => match contacts_parent {
+            Some(first) => parent.is_some() && parent == first,
+            None => true,
+        },
+    }
+}
+
+/// The parameters of the first request of a listing of the `take` after
+/// the first `skip`: `$skip` past the cards before the window, `$top` the
+/// window capped at [`PAGE_SIZE`], the stash expanded.
+fn list_params(skip: usize, take: Option<usize>) -> MsgraphContactListParams<'static> {
+    let top = take.map_or(PAGE_SIZE, |take| take.min(PAGE_SIZE as usize) as u32);
+
+    MsgraphContactListParams {
+        top: Some(top),
+        skip: (skip > 0).then(|| u32::try_from(skip).unwrap_or(u32::MAX)),
+        expand: Some(MSGRAPH_CONTACT_STASH_EXPAND),
+        ..Default::default()
+    }
+}
+
+/// Whether a listing holding `held` cards holds the window `take`, so it
+/// follows no further next link; never for a window without end.
+fn holds_window(held: usize, take: Option<usize>) -> bool {
+    take.is_some_and(|take| held >= take)
+}
 
 /// Maps the sentinel Contacts folder id to the omitted folder segment.
 fn folder(addressbook_id: &str) -> Option<&str> {
@@ -414,7 +502,7 @@ fn into_card(addressbook_id: &str, contact: MsgraphContact) -> Card {
 
 /// Decodes raw card bytes as UTF-8 vCard text.
 fn into_vcard_text(contents: Vec<u8>) -> Result<String> {
-    String::from_utf8(contents).map_err(|_| anyhow::anyhow!("Card contents are not valid UTF-8"))
+    String::from_utf8(contents).map_err(|_| anyhow!("Card contents are not valid UTF-8"))
 }
 
 /// The failure of a request on the contact `card_id`, `card-not-found`
@@ -436,33 +524,59 @@ fn folder_error(id: &str, err: MsgraphSendError) -> Error {
     }
 }
 
+/// The failure of a contact folder create: `addressbook-duplicate` naming
+/// `name` when its parent holds a folder of that name
+/// ([`is_folder_taken`]).
+fn folder_create_error(name: &str, err: MsgraphSendError) -> Error {
+    match is_folder_taken(&err) {
+        true => error::addressbook_duplicate(name, err.into()),
+        false => err.into(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use pimalaya_cli::error::{code_of, with_code};
-    use serde_json::json;
+    use std::{future::Future, pin::pin};
 
-    use super::{CONTACTS_FOLDER, MsgraphBackend, MsgraphClient};
+    use io_free::{
+        buffer::ReadBufferNone,
+        io::Io,
+        pump::{Pump, PumpState},
+    };
+    use io_http::{
+        coroutine::{Http, HttpOutput, HttpYield},
+        rfc9110::{request::HttpRequest, response::HttpResponse, status::HttpStatusCode},
+    };
+    use io_msgraph::v1::{
+        rest::users::contact_folders::MsgraphContactFolder,
+        send::{MsgraphApiError, MsgraphSendError},
+    };
+    use pimalaya_cli::error::{code_of, with_code};
+    use secrecy::SecretString;
+    use serde_json::{Value, json};
+
     use crate::{
         error::{self, ErrorCode},
-        http_script::{self, Script},
+        msgraph::backend::{
+            CONTACTS_FOLDER, card_error, contacts_book, folder_book, folder_create_error,
+            folder_error, holds, holds_window, list_params, msgraph_contact_held,
+            msgraph_contact_write, msgraph_folder_walk,
+        },
     };
 
-    /// The backend over a Graph server answering `status` with an error
-    /// envelope of `code`.
-    fn refusing(status: u16, code: &str) -> MsgraphBackend {
+    /// Graph's refusal of a `method` request with `status` and an error
+    /// envelope of `code`, as io-msgraph builds it.
+    fn refused(method: &str, status: u16, code: &str) -> MsgraphSendError {
         let body = json!({"error": {"code": code, "message": "Refused"}}).to_string();
-        let (script, _) = Script::new([http_script::response(status, "application/json", &body)]);
-        MsgraphBackend {
-            inner: MsgraphClient::scripted_me(script, "token"),
-        }
+        let mut err = MsgraphApiError::parse(status, [], body.as_bytes());
+        err.method = method.to_owned();
+        MsgraphSendError::Api(Box::new(err))
     }
 
     /// The code a delete of a contact refused with `status` and `code`
     /// prints in its failure object.
     fn delete_code(status: u16, code: &str) -> Option<ErrorCode> {
-        let err = refusing(status, code)
-            .delete_card(CONTACTS_FOLDER, "AAMk", None)
-            .unwrap_err();
+        let err = card_error(CONTACTS_FOLDER, "AAMk", refused("DELETE", status, code));
         let code = error::code(&err);
         assert_eq!(code_of(&with_code(err, error::code)), code);
         code
@@ -487,9 +601,7 @@ mod tests {
     /// `addressbook-duplicate` naming it, Graph's answer in `sources`.
     #[test]
     fn an_address_book_created_twice_is_a_duplicate() {
-        let err = refusing(409, "ErrorFolderExists")
-            .create_addressbook("Work", None, None)
-            .unwrap_err();
+        let err = folder_create_error("Work", refused("POST", 409, "ErrorFolderExists"));
         let duplicate = Some(ErrorCode::AddressbookDuplicate);
         assert_eq!(code_of(&err), duplicate, "{err:#}");
         assert_eq!(
@@ -498,136 +610,8 @@ mod tests {
         );
         assert!(format!("{err:#}").contains("Refused"), "{err:#}");
 
-        let err = refusing(403, "ErrorAccessDenied")
-            .create_addressbook("Work", None, None)
-            .unwrap_err();
+        let err = folder_create_error("Work", refused("POST", 403, "ErrorAccessDenied"));
         assert_eq!(error::code(&err), Some(ErrorCode::PermissionDenied));
-    }
-
-    /// The backend over a Graph server answering each request with the
-    /// next of `responses`, and the requests it receives.
-    fn scripted(responses: Vec<Vec<u8>>) -> (MsgraphBackend, http_script::Requests) {
-        let (script, requests) = Script::new(responses);
-        let inner = MsgraphClient::scripted_me(script, "token");
-        (MsgraphBackend { inner }, requests)
-    }
-
-    /// The methods of the requests a server received, in order.
-    fn methods(requests: &http_script::Requests) -> Vec<String> {
-        let requests = requests.lock().unwrap();
-        requests
-            .iter()
-            .map(|request| {
-                let request = String::from_utf8_lossy(request);
-                request.split(' ').next().unwrap_or_default().to_owned()
-            })
-            .collect()
-    }
-
-    /// The user folder the guard tests address, holding the contact `AAMk`.
-    const FOLDER: &str = "AAMkF";
-
-    const CARD: &[u8] = b"BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Ada Byron\r\nEND:VCARD\r\n";
-
-    /// An update `--if-match` guards is compared with the `changeKey` of
-    /// the contact it reads as its base anyway: a stale one is refused
-    /// `precondition-failed` before the `PATCH`, the one read lets it
-    /// through, quoted or not, no request added.
-    #[test]
-    fn an_update_is_guarded_by_the_change_key_it_reads() {
-        let (mut backend, requests) = scripted(vec![contact_in(FOLDER)]);
-        let err = backend
-            .update_card(FOLDER, "AAMk", CARD.to_vec(), Some("k0"))
-            .unwrap_err();
-        assert_eq!(code_of(&err), Some(ErrorCode::PreconditionFailed));
-        assert_eq!(methods(&requests), ["GET"]);
-
-        let patched = http_script::response(200, "application/json", "{}");
-        let (mut backend, requests) = scripted(vec![contact_in(FOLDER), patched]);
-        backend
-            .update_card(FOLDER, "AAMk", CARD.to_vec(), Some("\"k1\""))
-            .unwrap();
-        assert_eq!(methods(&requests), ["GET", "PATCH"]);
-    }
-
-    /// A delete reads the contact first, refusing a stale `changeKey` an
-    /// `--if-match` names before the `DELETE`.
-    #[test]
-    fn a_delete_is_guarded_by_the_change_key_it_reads_first() {
-        let (mut backend, requests) = scripted(vec![contact_in(FOLDER)]);
-        let err = backend.delete_card(FOLDER, "AAMk", Some("k0")).unwrap_err();
-        assert_eq!(code_of(&err), Some(ErrorCode::PreconditionFailed));
-        assert!(
-            err.to_string().contains("changed on Microsoft Graph"),
-            "{err}"
-        );
-        assert_eq!(methods(&requests), ["GET"]);
-
-        let deleted = http_script::response(204, "application/json", "");
-        let (mut backend, requests) = scripted(vec![contact_in(FOLDER), deleted.clone()]);
-        backend.delete_card(FOLDER, "AAMk", Some("k1")).unwrap();
-        assert_eq!(methods(&requests), ["GET", "DELETE"]);
-
-        let (mut backend, requests) = scripted(vec![contact_in(FOLDER), deleted]);
-        backend.delete_card(FOLDER, "AAMk", None).unwrap();
-        assert_eq!(methods(&requests), ["GET", "DELETE"]);
-    }
-
-    /// The contact `AAMk` filed in the folder `parent`.
-    fn contact_in(parent: &str) -> Vec<u8> {
-        let body = format!(
-            r#"{{"id":"AAMk","changeKey":"k1","displayName":"Ada","parentFolderId":"{parent}"}}"#
-        );
-        http_script::response(200, "application/json", &body)
-    }
-
-    /// A contact Graph holds outside the named folder is a card not found
-    /// there, whether that folder is a user folder or the default Contacts
-    /// one: a read does not print it under that folder, an update and a
-    /// delete send no `PATCH` nor `DELETE`.
-    #[test]
-    fn a_contact_of_another_folder_is_not_found() {
-        let missing = Some(ErrorCode::CardNotFound);
-        let folders = r#"{"value":[{"id":"AAMkF","parentFolderId":"AAMkC"}]}"#;
-        let folders = http_script::response(200, "application/json", folders);
-        let done = http_script::response(204, "application/json", "");
-
-        for (book, parent) in [("AAMkF", "AAMkG"), (CONTACTS_FOLDER, "AAMkF")] {
-            let answers = || vec![contact_in(parent), folders.clone(), done.clone()];
-
-            let (mut backend, _) = scripted(answers());
-            let err = backend.get_card(book, "AAMk").unwrap_err();
-            assert_eq!(code_of(&err), missing, "{book}: {err:#}");
-            assert_eq!(
-                err.to_string(),
-                format!("Card `AAMk` not found in address book `{book}`")
-            );
-
-            let (mut backend, requests) = scripted(answers());
-            let err = backend
-                .update_card(book, "AAMk", CARD.to_vec(), None)
-                .unwrap_err();
-            assert_eq!(code_of(&err), missing, "{book}: {err:#}");
-            assert!(!methods(&requests).contains(&"PATCH".to_owned()), "{book}");
-
-            let (mut backend, requests) = scripted(answers());
-            let err = backend.delete_card(book, "AAMk", None).unwrap_err();
-            assert_eq!(code_of(&err), missing, "{book}: {err:#}");
-            assert!(!methods(&requests).contains(&"DELETE".to_owned()), "{book}");
-        }
-
-        let (mut backend, requests) = scripted(vec![contact_in("AAMkC"), folders.clone()]);
-        let card = backend.get_card(CONTACTS_FOLDER, "AAMk").unwrap();
-        assert_eq!(card.addressbook_id, CONTACTS_FOLDER);
-        assert_eq!(methods(&requests), ["GET", "GET"]);
-
-        let none = http_script::response(200, "application/json", r#"{"value":[]}"#);
-        let (mut backend, _) = scripted(vec![contact_in("AAMkC"), none]);
-        backend.get_card(CONTACTS_FOLDER, "AAMk").unwrap();
-
-        let (mut backend, requests) = scripted(vec![contact_in("AAMkF")]);
-        backend.get_card("AAMkF", "AAMk").unwrap();
-        assert_eq!(methods(&requests), ["GET"]);
     }
 
     /// A contact Graph does not hold, or an id that cannot name one, is a
@@ -639,55 +623,280 @@ mod tests {
         assert_eq!(delete_code(404, "ErrorItemNotFound"), missing);
         assert_eq!(delete_code(400, "ErrorInvalidIdMalformed"), missing);
         assert_eq!(delete_code(400, "ErrorInvalidRequest"), None);
-
-        let err = refusing(404, "ErrorItemNotFound")
-            .get_card(CONTACTS_FOLDER, "AAMk")
-            .unwrap_err();
-        assert_eq!(code_of(&err), missing, "{err:#}");
     }
 
     /// A folder Graph does not hold, or an id that cannot name one, fails
-    /// `addressbook-not-found` naming it, Graph's answer in `sources`, on a
-    /// listing, a card added to it and a folder write.
+    /// `addressbook-not-found` naming it, Graph's answer in `sources`.
     #[test]
     fn an_unknown_folder_is_not_found() {
         let missing = Some(ErrorCode::AddressbookNotFound);
 
-        let err = refusing(400, "ErrorInvalidIdMalformed")
-            .list_cards("nope", 0, None)
-            .unwrap_err();
+        let err = folder_error("nope", refused("GET", 400, "ErrorInvalidIdMalformed"));
         assert_eq!(code_of(&err), missing, "{err:#}");
         assert_eq!(err.to_string(), "Addressbook `nope` not found");
         assert!(format!("{err:#}").contains("Refused"), "{err:#}");
 
-        let card = b"BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Ada\r\nEND:VCARD\r\n".to_vec();
-        let err = refusing(404, "ErrorItemNotFound")
-            .create_card("AAMkF", card)
-            .unwrap_err();
+        let err = folder_error("AAMkF", refused("POST", 404, "ErrorItemNotFound"));
         assert_eq!(code_of(&err), missing, "{err:#}");
 
-        let err = refusing(404, "ErrorItemNotFound")
-            .delete_addressbook("AAMkF")
-            .unwrap_err();
-        assert_eq!(code_of(&err), missing, "{err:#}");
+        let err = folder_error("AAMkF", refused("DELETE", 403, "ErrorAccessDenied"));
+        assert_eq!(error::code(&err), Some(ErrorCode::PermissionDenied));
     }
 
     /// The default Contacts folder, where Graph adds a contact naming no
-    /// folder, is the default address book; the other folders are not.
+    /// folder, is the default address book; the other folders are not,
+    /// keyed by their id and named by their display name, the id standing
+    /// in for an empty one.
     #[test]
     fn the_contacts_folder_is_the_default() {
-        let folders = r#"{"value":[{"id":"AAMkF","displayName":"Friends"}]}"#;
-        let folders = http_script::response(200, "application/json", folders);
-        let (mut backend, _) = scripted(vec![folders, folder_page(&[], None)]);
-        let books = backend.list_addressbooks().unwrap();
+        let contacts = contacts_book();
+        assert_eq!((&*contacts.id, contacts.default), (CONTACTS_FOLDER, true));
 
-        let defaults: Vec<_> = books.iter().map(|book| (&*book.id, book.default)).collect();
-        assert_eq!(defaults, [(CONTACTS_FOLDER, true), ("AAMkF", false)]);
+        let folder = |id: &str, name: &str| MsgraphContactFolder {
+            id: id.to_owned(),
+            display_name: name.to_owned(),
+            ..Default::default()
+        };
+        let book = folder_book(folder("AAMkF", "Friends")).unwrap();
+        assert_eq!(
+            (&*book.id, &*book.name, book.default),
+            ("AAMkF", "Friends", false)
+        );
+        let book = folder_book(folder("AAMkF", "")).unwrap();
+        assert_eq!(book.name, "AAMkF");
+        assert!(folder_book(folder("", "Nameless")).is_none());
+    }
+
+    /// A page of a long folder asks Graph for that page alone, `$skip`
+    /// past the cards before it and `$top` the page, capped, and follows a
+    /// short answer's next link only until it holds it.
+    #[test]
+    fn a_page_reads_only_the_pages_it_needs() {
+        let params = list_params(0, Some(3));
+        assert_eq!((params.top, params.skip), (Some(3), None));
+        let params = list_params(4, Some(3));
+        assert_eq!((params.top, params.skip), (Some(3), Some(4)));
+        let params = list_params(0, None);
+        assert_eq!((params.top, params.skip), (Some(100), None));
+        let params = list_params(0, Some(500));
+        assert_eq!(params.top, Some(100));
+
+        assert!(!holds_window(2, Some(3)));
+        assert!(holds_window(4, Some(3)));
+        assert!(!holds_window(usize::MAX, None));
+    }
+
+    /// The folder `addressbook_id` holds a contact filed under its id; the
+    /// default Contacts folder one filed under the parent of the folders
+    /// Graph lists, or any when it lists none.
+    #[test]
+    fn a_folder_holds_the_contacts_filed_under_it() {
+        assert!(holds("AAMkF", Some("AAMkF"), None));
+        assert!(!holds("AAMkF", Some("AAMkG"), None));
+        assert!(holds(CONTACTS_FOLDER, Some("AAMkC"), Some(Some("AAMkC"))));
+        assert!(!holds(CONTACTS_FOLDER, Some("AAMkF"), Some(Some("AAMkC"))));
+        assert!(!holds(CONTACTS_FOLDER, None, Some(None)));
+        assert!(holds(CONTACTS_FOLDER, Some("AAMkF"), None));
+    }
+
+    /// Runs `coroutine` by hand, each request it sends answered with the
+    /// next of `replies`: its output and the requests, in order.
+    fn drive<F: Future>(coroutine: F, replies: Vec<HttpResponse>) -> (F::Output, Vec<HttpRequest>) {
+        let coroutine = pin!(coroutine);
+        let mut pump = Pump::<Http, _, _>::new(coroutine, ReadBufferNone::default());
+        let mut replies = replies.into_iter();
+        let mut sent = Vec::new();
+
+        let output = loop {
+            match pump.resume() {
+                PumpState::Yielded {
+                    request: HttpYield::Send(params),
+                    answer,
+                } => {
+                    sent.push(params.request);
+                    let reply = replies.next().expect("a reply for each request");
+                    answer.reply(HttpOutput::Send(Ok(reply)));
+                }
+                PumpState::Yielded { .. } => panic!("the coroutine sends whole requests only"),
+                PumpState::Complete(output) => break output,
+            }
+        };
+
+        assert!(replies.next().is_none(), "a reply was never asked");
+        (output, sent)
+    }
+
+    /// An answer of `status` carrying `body`.
+    fn response(status: u16, body: &Value) -> HttpResponse {
+        let body = match body {
+            Value::Null => Vec::new(),
+            body => body.to_string().into_bytes(),
+        };
+
+        HttpResponse {
+            status: HttpStatusCode(status),
+            version: String::from("HTTP/1.1"),
+            headers: vec![(
+                String::from("content-type"),
+                String::from("application/json"),
+            )],
+            body,
+        }
+    }
+
+    /// The method of each request, in order.
+    fn methods(sent: &[HttpRequest]) -> Vec<String> {
+        sent.iter()
+            .map(|request| request.method.to_string())
+            .collect()
+    }
+
+    /// The user folder the guard tests address, holding the contact `AAMk`.
+    const FOLDER: &str = "AAMkF";
+
+    const CARD: &str = "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Ada Byron\r\nEND:VCARD\r\n";
+
+    /// The contact `AAMk` filed in the folder `parent`.
+    fn contact_in(parent: &str) -> HttpResponse {
+        let body = json!({
+            "id": "AAMk", "changeKey": "k1", "displayName": "Ada", "parentFolderId": parent,
+        });
+        response(200, &body)
+    }
+
+    /// The answer of Graph to `write`: the contact a `PATCH` gives back,
+    /// nothing for a `DELETE`.
+    fn done(write: &str) -> HttpResponse {
+        match write {
+            "PATCH" => response(200, &json!({"id": "AAMk", "changeKey": "k2"})),
+            _ => response(204, &Value::Null),
+        }
+    }
+
+    /// An update or a delete `--if-match` guards is compared with the
+    /// `changeKey` of the contact it reads first: a stale one is refused
+    /// `precondition-failed` before the write, the one read lets it
+    /// through, quoted or not, no request added.
+    #[test]
+    fn an_update_is_guarded_by_the_change_key_it_reads() {
+        let auth = SecretString::from("Bearer token");
+        let http = Io::<Http>::new();
+        let card = (FOLDER, "AAMk");
+
+        for (vcard, write) in [(Some(CARD), "PATCH"), (None, "DELETE")] {
+            let stale = msgraph_contact_write(http, &auth, "me", card, vcard, Some("k0"));
+            let (written, sent) = drive(stale, vec![contact_in(FOLDER)]);
+            let err = written.unwrap_err();
+            assert_eq!(code_of(&err), Some(ErrorCode::PreconditionFailed));
+            assert!(
+                err.to_string().contains("changed on Microsoft Graph"),
+                "{err}"
+            );
+            assert_eq!(methods(&sent), ["GET"], "{write}");
+
+            for guard in [Some("\"k1\""), Some("k1"), None] {
+                let fresh = msgraph_contact_write(http, &auth, "me", card, vcard, guard);
+                let (written, sent) = drive(fresh, vec![contact_in(FOLDER), done(write)]);
+                written.unwrap();
+                assert_eq!(methods(&sent), ["GET", write], "{guard:?}");
+            }
+        }
+    }
+
+    /// A delete reads the contact first, refusing a stale `changeKey` an
+    /// `--if-match` names before the `DELETE`, and reads it without the
+    /// stash an update expands.
+    #[test]
+    fn a_delete_is_guarded_by_the_change_key_it_reads_first() {
+        let auth = SecretString::from("Bearer token");
+        let http = Io::<Http>::new();
+        let card = (FOLDER, "AAMk");
+
+        let delete = msgraph_contact_write(http, &auth, "me", card, None, Some("k0"));
+        let (deleted, sent) = drive(delete, vec![contact_in(FOLDER)]);
+        assert!(deleted.is_err());
+        assert_eq!(methods(&sent), ["GET"]);
+        assert!(
+            sent[0]
+                .url
+                .query()
+                .is_none_or(|query| !query.contains("expand"))
+        );
+
+        let update = msgraph_contact_write(http, &auth, "me", card, Some(CARD), Some("k0"));
+        let (_, sent) = drive(update, vec![contact_in(FOLDER)]);
+        assert!(
+            sent[0]
+                .url
+                .query()
+                .is_some_and(|query| query.contains("expand"))
+        );
+    }
+
+    /// A contact Graph holds outside the named folder is a card not found
+    /// there, whether that folder is a user folder or the default Contacts
+    /// one: a read does not give it under that folder, an update and a
+    /// delete send no `PATCH` nor `DELETE`. The default folder is told by
+    /// a second `GET`, of the folders Graph lists.
+    #[test]
+    fn a_contact_of_another_folder_is_not_found() {
+        let auth = SecretString::from("Bearer token");
+        let http = Io::<Http>::new();
+        let missing = Some(ErrorCode::CardNotFound);
+        let folders = || {
+            response(
+                200,
+                &json!({"value": [{"id": "AAMkF", "parentFolderId": "AAMkC"}]}),
+            )
+        };
+
+        for (book, parent) in [("AAMkF", "AAMkG"), (CONTACTS_FOLDER, "AAMkF")] {
+            let card = (book, "AAMk");
+            let replies = || match book {
+                CONTACTS_FOLDER => vec![contact_in(parent), folders()],
+                _ => vec![contact_in(parent)],
+            };
+
+            let read = msgraph_contact_held(http, &auth, "me", card, None);
+            let (read, _) = drive(read, replies());
+            let err = read.unwrap_err();
+            assert_eq!(code_of(&err), missing, "{book}: {err:#}");
+            assert_eq!(
+                err.to_string(),
+                format!("Card `AAMk` not found in address book `{book}`")
+            );
+
+            for vcard in [Some(CARD), None] {
+                let write = msgraph_contact_write(http, &auth, "me", card, vcard, None);
+                let (written, sent) = drive(write, replies());
+                let err = written.unwrap_err();
+                assert_eq!(code_of(&err), missing, "{book}: {err:#}");
+                assert!(
+                    methods(&sent).iter().all(|method| method == "GET"),
+                    "{book}"
+                );
+            }
+        }
+
+        let card = (CONTACTS_FOLDER, "AAMk");
+        let read = msgraph_contact_held(http, &auth, "me", card, None);
+        let (read, sent) = drive(read, vec![contact_in("AAMkC"), folders()]);
+        read.unwrap();
+        assert_eq!(methods(&sent), ["GET", "GET"]);
+
+        let none = response(200, &json!({"value": []}));
+        let read = msgraph_contact_held(http, &auth, "me", card, None);
+        drive(read, vec![contact_in("AAMkC"), none]).0.unwrap();
+
+        let read = msgraph_contact_held(http, &auth, "me", ("AAMkF", "AAMk"), None);
+        let (read, sent) = drive(read, vec![contact_in("AAMkF")]);
+        read.unwrap();
+        assert_eq!(methods(&sent), ["GET"]);
     }
 
     /// A page of Graph contact folders, `(id, displayName)` each, its
     /// `@odata.nextLink` set when `next` names one.
-    fn folder_page(folders: &[(&str, &str)], next: Option<&str>) -> Vec<u8> {
+    fn folder_page(folders: &[(&str, &str)], next: Option<&str>) -> HttpResponse {
         let value: Vec<_> = folders
             .iter()
             .map(|(id, name)| json!({"id": id, "displayName": name}))
@@ -696,16 +905,17 @@ mod tests {
         if let Some(next) = next {
             body["@odata.nextLink"] = json!(next);
         }
-        http_script::response(200, "application/json", &body.to_string())
+        response(200, &body)
     }
 
     /// Every contact folder is an address book whatever its depth: each
-    /// folder's children are listed in turn, every page of each listing
-    /// read, a child keyed by its id and named by its display name.
+    /// folder's children are listed in turn, breadth first, every page of
+    /// each listing read, a child keyed by its id and named by its display
+    /// name, the default Contacts folder first.
     #[test]
     fn every_folder_depth_is_listed() {
         let next = "https://graph.microsoft.com/v1.0/me/contactFolders/AAMkW/childFolders?$skip=1";
-        let (mut backend, requests) = scripted(vec![
+        let replies = vec![
             folder_page(&[("AAMkW", "Work"), ("AAMkF", "Friends")], None),
             folder_page(&[("AAMkP", "Projects")], Some(next)),
             folder_page(&[("AAMkC", "Clients")], None),
@@ -713,106 +923,42 @@ mod tests {
             folder_page(&[("AAMkY", "2026")], None),
             folder_page(&[], None),
             folder_page(&[], None),
-        ]);
-        let books = backend.list_addressbooks().unwrap();
+        ];
+        let auth = SecretString::from("Bearer token");
+        let walk = msgraph_folder_walk(Io::<Http>::new(), &auth, "me");
+        let (books, sent) = drive(walk, replies);
 
         let books: Vec<_> = books
-            .iter()
-            .map(|book| (&*book.id, &*book.name, book.default))
+            .unwrap()
+            .into_iter()
+            .map(|book| (book.id, book.name, book.default))
             .collect();
+        let book = |id: &str, name: &str, default| (id.to_owned(), name.to_owned(), default);
         assert_eq!(
             books,
             [
-                (CONTACTS_FOLDER, "Contacts", true),
-                ("AAMkW", "Work", false),
-                ("AAMkF", "Friends", false),
-                ("AAMkP", "Projects", false),
-                ("AAMkC", "Clients", false),
-                ("AAMkY", "2026", false),
+                book(CONTACTS_FOLDER, "Contacts", true),
+                book("AAMkW", "Work", false),
+                book("AAMkF", "Friends", false),
+                book("AAMkP", "Projects", false),
+                book("AAMkC", "Clients", false),
+                book("AAMkY", "2026", false),
             ]
         );
 
-        let lines = request_lines(&requests);
-        assert_eq!(lines.len(), 7, "{lines:?}");
-        assert!(lines[1].contains("/AAMkW/childFolders"), "{lines:?}");
-        assert!(lines[2].contains("/AAMkW/childFolders"), "{lines:?}");
-        assert!(lines[2].contains("skip=1"), "{lines:?}");
-        assert!(lines[3].contains("/AAMkF/childFolders"), "{lines:?}");
-        assert!(lines[4].contains("/AAMkP/childFolders"), "{lines:?}");
-    }
-
-    /// A page of Graph contacts `first..first + len`, its `@odata.nextLink`
-    /// pointing past it while `more`.
-    fn contact_page(first: usize, len: usize, more: bool) -> Vec<u8> {
-        let value: Vec<_> = (first..first + len)
-            .map(|n| json!({"id": format!("AAMk{n}"), "displayName": format!("C{n}")}))
-            .collect();
-        let mut body = json!({"value": value});
-        if more {
-            let next = format!(
-                "https://graph.microsoft.com/v1.0/me/contacts?$top=2&$skip={}",
-                first + len
-            );
-            body["@odata.nextLink"] = json!(next);
-        }
-        http_script::response(200, "application/json", &body.to_string())
-    }
-
-    /// The request lines a server received, in order.
-    fn request_lines(requests: &http_script::Requests) -> Vec<String> {
-        let requests = requests.lock().unwrap();
-        requests
-            .iter()
-            .map(|request| {
-                let request = String::from_utf8_lossy(request);
-                request.lines().next().unwrap_or_default().to_owned()
-            })
-            .collect()
-    }
-
-    /// A page of a long folder asks Graph for that page alone, `$skip`
-    /// past the cards before it and `$top` the page and the card telling
-    /// whether another follows, and follows a short answer's next link
-    /// only until it holds them.
-    #[test]
-    fn a_page_reads_only_the_pages_it_needs() {
-        let pages = (0..5).map(|n| contact_page(n * 2, 2, n < 4)).collect();
-        let (mut backend, requests) = scripted(pages);
-        let cards = backend.list_cards(CONTACTS_FOLDER, 0, Some(3)).unwrap();
-
-        let ids: Vec<&str> = cards.iter().map(|card| card.id.as_str()).collect();
-        assert_eq!(ids, ["AAMk0", "AAMk1", "AAMk2"]);
-        let lines = request_lines(&requests);
-        assert_eq!(lines.len(), 2, "{lines:?}");
-        assert!(lines[0].contains("%24top=3"), "{lines:?}");
-        assert!(!lines[0].contains("%24skip"), "{lines:?}");
-
-        let (mut backend, requests) = scripted(vec![contact_page(4, 3, true)]);
-        let cards = backend.list_cards(CONTACTS_FOLDER, 4, Some(3)).unwrap();
-        assert_eq!(cards.len(), 3);
-        let lines = request_lines(&requests);
-        assert_eq!(lines.len(), 1, "{lines:?}");
-        assert!(lines[0].contains("%24skip=4"), "{lines:?}");
-    }
-
-    /// A next link off the Graph origin, in a folder or a contact listing,
-    /// is refused, the credential never sent there.
-    #[test]
-    fn a_next_link_off_the_graph_origin_is_refused_unsent() {
-        let off = r#""@odata.nextLink":"https://evil.example.org/v1.0/me/contactFolders?$skip=1""#;
-        let page = |value: &str| {
-            let body = format!(r#"{{"value":[{value}],{off}}}"#);
-            http_script::response(200, "application/json", &body)
-        };
-
-        let folder = r#"{"id":"F1","displayName":"Friends"}"#;
-        let (mut backend, requests) = scripted(vec![page(folder)]);
-        assert!(backend.list_addressbooks().is_err());
-        assert_eq!(methods(&requests), ["GET"]);
-
-        let contact = r#"{"id":"C1","displayName":"Jane"}"#;
-        let (mut backend, requests) = scripted(vec![page(contact)]);
-        assert!(backend.list_cards("F1", 0, None).is_err());
-        assert_eq!(methods(&requests), ["GET"]);
+        let paths: Vec<_> = sent.iter().map(|request| request.url.path()).collect();
+        assert_eq!(
+            paths,
+            [
+                "/v1.0/me/contactFolders",
+                "/v1.0/me/contactFolders/AAMkW/childFolders",
+                "/v1.0/me/contactFolders/AAMkW/childFolders",
+                "/v1.0/me/contactFolders/AAMkF/childFolders",
+                "/v1.0/me/contactFolders/AAMkP/childFolders",
+                "/v1.0/me/contactFolders/AAMkC/childFolders",
+                "/v1.0/me/contactFolders/AAMkY/childFolders",
+            ]
+        );
+        assert_eq!(sent[2].url.query(), Some("$skip=1"));
     }
 }

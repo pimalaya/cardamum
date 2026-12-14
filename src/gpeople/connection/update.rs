@@ -43,7 +43,7 @@ impl GpeopleConnectionUpdateCommand {
 
         let resource_name = format!("people/{}", self.person_id);
 
-        if person.etag.is_empty() {
+        if reads_etag(&person) {
             person.etag = client
                 .app
                 .gpeople_person_get(
@@ -70,5 +70,35 @@ impl GpeopleConnectionUpdateCommand {
             .map_err(person_refusal)?;
 
         printer.out(GpeoplePersonOutput(updated))
+    }
+}
+
+/// Whether an update reads the person's current etag first: when the JSON
+/// names none, the etag it names otherwise guarding the write as given.
+fn reads_etag(person: &GpeoplePerson) -> bool {
+    person.etag.is_empty()
+}
+
+#[cfg(test)]
+mod tests {
+    use io_gpeople::v1::rest::people::{GpeoplePerson, GpeoplePersonField};
+    use serde_json::{Value, json};
+
+    use crate::gpeople::{connection::update::reads_etag, input::update_fields_from_json};
+
+    /// An update whose JSON names an etag sends that etag as its guard,
+    /// reading nothing first, so a person changed since the caller read it
+    /// is refused rather than overwritten; without one, the current etag
+    /// is read.
+    #[test]
+    fn an_update_sends_the_etag_the_caller_gave() {
+        let given: Value = json!({"etag": "%Mine", "names": [{"givenName": "Jane"}]});
+        assert_eq!(update_fields_from_json(&given), [GpeoplePersonField::Names]);
+        let person: GpeoplePerson = serde_json::from_value(given).unwrap();
+        assert!(!reads_etag(&person));
+        assert_eq!(person.etag, "%Mine");
+
+        let bare: GpeoplePerson = serde_json::from_value(json!({"names": []})).unwrap();
+        assert!(reads_etag(&bare));
     }
 }

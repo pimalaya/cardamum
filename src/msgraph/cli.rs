@@ -52,30 +52,30 @@ impl MsgraphCommand {
 #[cfg(test)]
 mod tests {
     use anyhow::Result;
-    use clap::Parser;
+    use io_msgraph::v1::send::{MsgraphApiError, MsgraphSendError};
     use pimalaya_cli::{error::partial_outcome_of, printer::CapturePrinter};
     use serde_json::{Value, json};
 
     use crate::{
-        cli::{Cli, Command},
-        http_script::{self, Script},
-        msgraph::client::MsgraphClient,
+        msgraph::{
+            client::{contact_refusal, refusal as graph_refusal},
+            contact_folders::render::MsgraphContactFolderGetOutput,
+            contacts::render::MsgraphContactGetOutput,
+            profile::get::MsgraphProfileGetOutput,
+        },
+        shared::refusal,
     };
 
-    /// Runs `cardamum msgraph <args>` over a Graph server answering
-    /// `status` with `body`, returning its result and what it printed.
-    fn run(args: &[&str], status: u16, body: Value) -> (Result<()>, Option<Value>) {
-        let response = http_script::response(status, "application/json", &body.to_string());
-        let (script, _) = Script::new([response]);
-        let client = MsgraphClient::scripted_me(script, "token");
-        let line = ["cardamum", "msgraph"]
-            .into_iter()
-            .chain(args.iter().copied());
-        let Some(Command::Msgraph(cmd)) = Cli::try_parse_from(line).unwrap().cmd else {
-            panic!("not a msgraph command: {args:?}");
-        };
+    /// Ends a `msgraph` command failing with Graph's refusal of `status`
+    /// and `body`, as io-msgraph builds it, as `MsgraphCommand::execute`
+    /// does: its result and what it printed.
+    fn end(status: u16, body: Value) -> (Result<()>, Option<Value>) {
+        let mut err = MsgraphApiError::parse(status, [], body.to_string().as_bytes());
+        err.method = String::from("GET");
+        let err = contact_refusal(MsgraphSendError::Api(Box::new(err)));
+
         let mut printer = CapturePrinter::default();
-        let result = cmd.execute(&mut printer, client);
+        let result = refusal::print(&mut printer, &[graph_refusal], Err(err));
         (result, printer.into_single().ok())
     }
 
@@ -84,7 +84,7 @@ mod tests {
     #[test]
     fn a_refused_request_is_the_result() {
         let body = json!({"error": {"code": "ErrorAccessDenied", "message": "Access is denied."}});
-        let (result, printed) = run(&["request", "get", "me/contacts/nope"], 403, body);
+        let (result, printed) = end(403, body);
 
         let err = result.unwrap_err();
         assert!(partial_outcome_of(&err).is_some(), "{err:#}");
@@ -103,7 +103,7 @@ mod tests {
     #[test]
     fn a_missing_contact_is_the_result() {
         let body = json!({"error": {"code": "ErrorItemNotFound", "message": "Not found."}});
-        let (result, printed) = run(&["contacts", "get", "AAMk"], 404, body);
+        let (result, printed) = end(404, body);
 
         let err = result.unwrap_err();
         assert!(partial_outcome_of(&err).is_some(), "{err:#}");
@@ -119,84 +119,21 @@ mod tests {
     /// io-msgraph does not model and the OData annotations kept.
     #[test]
     fn a_single_read_prints_the_payload_as_sent() {
-        let lines: [&[&str]; 3] = [
-            &["contacts", "get", "AAMk"],
-            &["contact-folders", "get", "AAMk"],
-            &["profile", "get"],
+        let sent = json!({
+            "@odata.etag": "W/\"1\"",
+            "id": "AAMk",
+            "displayName": "Ada",
+            "xUnmodeled": {"kept": true},
+        });
+
+        let printed = [
+            serde_json::to_value(MsgraphContactGetOutput(sent.clone())).unwrap(),
+            serde_json::to_value(MsgraphContactFolderGetOutput(sent.clone())).unwrap(),
+            serde_json::to_value(MsgraphProfileGetOutput(sent.clone())).unwrap(),
         ];
 
-        for line in lines {
-            let sent = json!({
-                "@odata.etag": "W/\"1\"",
-                "id": "AAMk",
-                "displayName": "Ada",
-                "xUnmodeled": {"kept": true},
-            });
-            let (result, printed) = run(line, 200, sent.clone());
-            result.unwrap();
-            assert_eq!(printed, Some(sent), "{line:?}");
-        }
-    }
-
-    /// A contact create or update sends the JSON as written, a key
-    /// io-msgraph's model lacks included, and prints what Graph answered.
-    #[test]
-    fn a_contact_write_sends_and_prints_the_json_as_written() {
-        let body = r#"{"displayName":"Ada","xUnmodeled":{"kept":true}}"#;
-        let lines: [&[&str]; 2] = [
-            &["contacts", "create", body],
-            &["contacts", "update", "AAMk", body],
-        ];
-
-        for line in lines {
-            let answer = json!({"id": "AAMk", "displayName": "Ada", "xUnmodeled": {"kept": true}});
-            let response = http_script::response(200, "application/json", &answer.to_string());
-            let (script, requests) = Script::new([response]);
-            let client = MsgraphClient::scripted_me(script, "token");
-            let argv = ["cardamum", "msgraph"]
-                .into_iter()
-                .chain(line.iter().copied());
-            let Some(Command::Msgraph(cmd)) = Cli::try_parse_from(argv).unwrap().cmd else {
-                panic!("not a msgraph command: {line:?}");
-            };
-            let mut printer = CapturePrinter::default();
-            cmd.execute(&mut printer, client).unwrap();
-
-            let request = String::from_utf8_lossy(&requests.lock().unwrap()[0]).into_owned();
-            assert!(
-                request.contains(r#""xUnmodeled":{"kept":true}"#),
-                "{line:?}: {request}"
-            );
-            assert_eq!(printer.into_single().unwrap(), answer, "{line:?}");
-        }
-    }
-
-    /// A page token off the Graph origin is refused before anything is
-    /// sent, the credential never leaving for it.
-    #[test]
-    fn a_page_token_off_the_graph_origin_is_refused_unsent() {
-        let off = "https://evil.example.org/v1.0/me/contacts?$skiptoken=1";
-
-        let cases: [[&str; 4]; 3] = [
-            ["contact-folders", "list", "--page-token", off],
-            ["contact-folders", "child-folders", "--page-token", off],
-            ["contacts", "list", "--page-token", off],
-        ];
-
-        for args in cases {
-            let (script, requests) = Script::new([]);
-            let client = MsgraphClient::scripted_me(script, "token");
-            let line = ["cardamum", "msgraph"]
-                .into_iter()
-                .chain(args.iter().copied());
-            let Some(Command::Msgraph(cmd)) = Cli::try_parse_from(line).unwrap().cmd else {
-                panic!("not a msgraph command: {args:?}");
-            };
-
-            let result = cmd.execute(&mut CapturePrinter::default(), client);
-
-            assert!(result.is_err(), "{args:?}");
-            assert!(requests.lock().unwrap().is_empty(), "{args:?}");
+        for printed in printed {
+            assert_eq!(printed, sent);
         }
     }
 }

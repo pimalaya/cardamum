@@ -194,7 +194,9 @@ impl fmt::Display for CardListOutput {
 
 #[cfg(all(test, feature = "vdir"))]
 mod tests {
-    use super::*;
+    use serde_json::json;
+
+    use crate::shared::card::list::*;
 
     fn card(id: &str, vcard: &str) -> CardRow {
         CardRow::from(Card {
@@ -360,8 +362,8 @@ Error:  bad  card-unreadable  Cannot parse the card body as a vCard
         ];
         assert_eq!(keys, expected);
         assert_eq!(json["fullName"], "Ada Lovelace");
-        assert_eq!(json["emails"], serde_json::json!(["ada@example.org"]));
-        assert_eq!(json["phones"], serde_json::json!(["+33 6"]));
+        assert_eq!(json["emails"], json!(["ada@example.org"]));
+        assert_eq!(json["phones"], json!(["+33 6"]));
     }
 
     /// The text-only context stays out of the JSON, the cursor and the
@@ -372,6 +374,6 @@ Error:  bad  card-unreadable  Cannot parse the card body as a vCard
         let keys: Vec<_> = json.as_object().unwrap().keys().cloned().collect();
         assert_eq!(keys, ["cards", "errors", "nextPage"]);
         assert_eq!(json["nextPage"], "2");
-        assert_eq!(json["errors"], serde_json::json!([]));
+        assert_eq!(json["errors"], json!([]));
     }
 }

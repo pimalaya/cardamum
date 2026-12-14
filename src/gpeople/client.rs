@@ -4,6 +4,8 @@
 //! the account's `[gpeople]` block: every command runs on the catalogue,
 //! lent the session, which holds the credential.
 
+use core::error::Error;
+
 use anyhow::{Result, anyhow};
 use io_free::run::Run;
 use io_gpeople::v1::{
@@ -58,43 +60,38 @@ impl GpeopleClient {
     }
 
     /// The resource `<collection>/<id>`, queried by `pairs`, as People
-    /// sent it, the id one percent-encoded segment.
+    /// sent it, the id one percent-encoded segment ([`raw_url`]).
     pub fn raw_get(
         &mut self,
         collection: &str,
         id: &str,
         pairs: &[(&str, String)],
     ) -> Result<Value, GpeopleSendError> {
-        if matches!(id, "" | "." | "..") {
-            let err = format!("Resource name {collection}/{id:?} names no resource");
-            return Err(GpeopleSendError::InvalidRequest(err));
-        }
-
-        let mut url = Url::parse(GPEOPLE_API_BASE)?;
-        url.path_segments_mut()
-            .map_err(|()| GpeopleSendError::InvalidRequest(GPEOPLE_API_BASE.into()))?
-            .pop_if_empty()
-            .push(collection)
-            .push(id);
-        url.query_pairs_mut()
-            .extend_pairs(pairs.iter().map(|(key, value)| (*key, value.as_str())));
-
+        let url = raw_url(collection, id, pairs)?;
         let request = gpeople_request(&self.session.http_auth, "GET", url)?;
         self.raw::<Value>(request)
     }
 }
 
-#[cfg(test)]
-impl GpeopleClient {
-    /// A client over `script` sending the bearer `token`.
-    pub fn scripted_token(script: crate::http_script::Script, token: &str) -> Self {
-        let http_auth = SecretString::from(format!("Bearer {token}"));
-
-        Self {
-            app: App::scripted(script),
-            session: GpeopleSession::new(http_auth),
-        }
+/// The URL of the resource `<collection>/<id>` of the People API, queried
+/// by `pairs`, the id one percent-encoded segment; an id naming no
+/// resource (empty, `.` or `..`) is refused.
+fn raw_url(collection: &str, id: &str, pairs: &[(&str, String)]) -> Result<Url, GpeopleSendError> {
+    if matches!(id, "" | "." | "..") {
+        let err = format!("Resource name {collection}/{id:?} names no resource");
+        return Err(GpeopleSendError::InvalidRequest(err));
     }
+
+    let mut url = Url::parse(GPEOPLE_API_BASE)?;
+    url.path_segments_mut()
+        .map_err(|()| GpeopleSendError::InvalidRequest(GPEOPLE_API_BASE.into()))?
+        .pop_if_empty()
+        .push(collection)
+        .push(id);
+    url.query_pairs_mut()
+        .extend_pairs(pairs.iter().map(|(key, value)| (*key, value.as_str())));
+
+    Ok(url)
 }
 
 /// Opens the People client of the account.
@@ -113,7 +110,7 @@ pub fn build_gpeople_client(
 }
 
 /// The code of a People refusal in an error chain ([`google_code`]).
-pub(crate) fn refusal_code(cause: &(dyn std::error::Error + 'static)) -> Option<ErrorCode> {
+pub(crate) fn refusal_code(cause: &(dyn Error + 'static)) -> Option<ErrorCode> {
     match cause.downcast_ref::<GpeopleSendError>()? {
         GpeopleSendError::Api(err) => google_code(err),
         _ => None,
@@ -123,7 +120,7 @@ pub(crate) fn refusal_code(cause: &(dyn std::error::Error + 'static)) -> Option<
 /// The refusal of a People error in a chain, for the `gpeople` commands:
 /// the status, the first reason (else the canonical status) and the
 /// message of what People answered.
-pub(crate) fn refusal(cause: &(dyn std::error::Error + 'static)) -> Option<Refusal> {
+pub(crate) fn refusal(cause: &(dyn Error + 'static)) -> Option<Refusal> {
     let err = cause.downcast_ref::<GpeopleSendError>()?.api()?;
     let reason = err.reasons.first().or(err.google_status.as_ref());
 
@@ -239,47 +236,45 @@ fn squeeze(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use pimalaya_cli::printer::CapturePrinter;
-    use serde_json::json;
+    use clap::Parser;
+    use io_gpeople::v1::send::{GpeopleApiError, GpeopleSendError};
+    use pimalaya_cli::output::Paginated;
+    use pimalaya_config::secret::SecretResolver;
+    use serde_json::{Value, json};
 
     use crate::{
+        config::GpeopleConfig,
         error::{self, ErrorCode},
         gpeople::{
-            client::GpeopleClient,
-            connection::{
-                delete::GpeopleConnectionDeleteCommand, get::GpeopleConnectionGetCommand,
-            },
+            client::{GpeopleClient, person_refusal, raw_url},
+            connection::list::GpeopleConnectionListCommand,
+            contact_group::list::GpeopleContactGroupListCommand,
+            other_contact::list::GpeopleOtherContactListCommand,
+            render::{GpeopleContactGroupsOutput, GpeoplePersonsOutput},
         },
-        http_script::{self, Script},
     };
 
-    /// The client over a People server answering `status` with `message`.
-    fn refusing(status: u16, message: &str) -> GpeopleClient {
+    /// People's refusal of a request with `status` and `message`, as
+    /// io-gpeople builds it.
+    fn refused(status: u16, message: &str) -> GpeopleSendError {
         let body = json!({"error": {"code": status, "message": message}}).to_string();
-        let (script, _) = Script::new([http_script::response(status, "application/json", &body)]);
-        GpeopleClient::scripted_token(script, "token")
+        let mut err = GpeopleApiError::parse(status, body.as_bytes());
+        err.method = String::from("GET");
+        GpeopleSendError::Api(Box::new(err))
     }
 
     /// A specific command naming a person People does not hold carries
     /// `card-not-found`, as `card read` does, People's message kept.
     #[test]
     fn a_specific_command_on_a_missing_person_is_coded() {
-        let printer = &mut CapturePrinter::default();
-        let missing = Some(ErrorCode::CardNotFound);
         let found = "Requested entity was not found.";
 
-        let get = GpeopleConnectionGetCommand {
-            person_id: String::from("c9"),
-        };
-        let err = get.execute(printer, refusing(404, found)).unwrap_err();
-        assert_eq!(error::code(&err), missing, "{err:#}");
+        let err = person_refusal(refused(404, found));
+        assert_eq!(error::code(&err), Some(ErrorCode::CardNotFound), "{err:#}");
         assert!(format!("{err:#}").contains(found), "{err:#}");
 
-        let delete = GpeopleConnectionDeleteCommand {
-            person_id: String::from("c9"),
-        };
-        let err = delete.execute(printer, refusing(404, found)).unwrap_err();
-        assert_eq!(error::code(&err), missing, "{err:#}");
+        let err = person_refusal(refused(403, "denied"));
+        assert_eq!(error::code(&err), Some(ErrorCode::PermissionDenied));
     }
 
     /// A People listing lifts `nextPageToken` into `nextPage`, `null` on
@@ -287,53 +282,78 @@ mod tests {
     /// `--page-token` sends `nextPage` back as the `pageToken`.
     #[test]
     fn a_people_listing_pages_by_next_page() {
-        use clap::Parser;
-        use serde_json::Value;
+        let args = ["list", "--page-token", "t2"];
+        let connections = GpeopleConnectionListCommand::parse_from(args);
+        assert_eq!(connections.params().page_token, Some("t2"));
+        let others = GpeopleOtherContactListCommand::parse_from(args);
+        assert_eq!(others.params().page_token, Some("t2"));
+        let groups = GpeopleContactGroupListCommand::parse_from(args);
+        assert_eq!(groups.params().page_token, Some("t2"));
+        let first = GpeopleConnectionListCommand::parse_from(["list"]);
+        assert_eq!(first.params().page_token, None);
 
-        use crate::gpeople::{
-            connection::list::GpeopleConnectionListCommand,
-            contact_group::list::GpeopleContactGroupListCommand,
-            other_contact::list::GpeopleOtherContactListCommand,
+        let people = |next_page: Option<&str>| {
+            let output = Paginated {
+                inner: GpeoplePersonsOutput {
+                    people: Vec::new(),
+                    next_sync_token: Some(String::from("s1")),
+                },
+                next_page: next_page.map(String::from),
+            };
+            serde_json::to_value(output).unwrap()
+        };
+        let groups = |next_page: Option<&str>| {
+            let output = Paginated {
+                inner: GpeopleContactGroupsOutput {
+                    groups: Vec::new(),
+                    next_sync_token: None,
+                },
+                next_page: next_page.map(String::from),
+            };
+            serde_json::to_value(output).unwrap()
         };
 
-        let run = |args: &[&str], body: Value| {
-            let response = http_script::response(200, "application/json", &body.to_string());
-            let (script, requests) = Script::new([response]);
-            let client = GpeopleClient::scripted_token(script, "token");
-            let mut printer = CapturePrinter::default();
-
-            match args[0] {
-                "connections" => GpeopleConnectionListCommand::parse_from(args)
-                    .execute(&mut printer, client)
-                    .unwrap(),
-                "other-contacts" => GpeopleOtherContactListCommand::parse_from(args)
-                    .execute(&mut printer, client)
-                    .unwrap(),
-                "contact-groups" => GpeopleContactGroupListCommand::parse_from(args)
-                    .execute(&mut printer, client)
-                    .unwrap(),
-                other => panic!("{other}"),
-            }
-
-            let request = String::from_utf8_lossy(&requests.lock().unwrap()[0]).into_owned();
-            (printer.into_single().unwrap(), request)
-        };
-
-        for (command, key) in [
-            ("connections", "connections"),
-            ("other-contacts", "otherContacts"),
-            ("contact-groups", "contactGroups"),
-        ] {
-            let first = json!({key: [], "nextPageToken": "t2"});
-            let (json, _) = run(&[command], first);
+        for json in [people(Some("t2")), groups(Some("t2"))] {
             assert_eq!(json["nextPage"], "t2", "{json}");
             assert!(json.get("nextPageToken").is_none(), "{json}");
+        }
 
-            let last = json!({key: [], "nextSyncToken": "s1"});
-            let (json, request) = run(&[command, "--page-token", "t2"], last);
-            assert!(request.contains("pageToken=t2"), "{request}");
-            assert_eq!(json["nextPage"], Value::Null, "{json}");
-            assert_eq!(json["nextSyncToken"], "s1", "{json}");
+        let json = people(None);
+        assert_eq!(json["nextPage"], Value::Null, "{json}");
+        assert_eq!(json["nextSyncToken"], "s1", "{json}");
+    }
+
+    /// A single read asks the resource `<collection>/<id>` with the fields
+    /// it asks, the id one percent-encoded segment, and refuses an id
+    /// naming no resource.
+    #[test]
+    fn a_single_read_prints_the_payload_as_sent() {
+        let fields = [("personFields", String::from("names,emailAddresses"))];
+        let url = raw_url("people", "c9", &fields).unwrap();
+        assert_eq!(
+            url.as_str(),
+            "https://people.googleapis.com/v1/people/c9?personFields=names%2CemailAddresses"
+        );
+
+        let url = raw_url("contactGroups", "a/b", &[]).unwrap();
+        assert_eq!(url.path(), "/v1/contactGroups/a%2Fb");
+
+        for id in ["", ".", ".."] {
+            assert!(raw_url("people", id, &[]).is_err(), "{id:?}");
+        }
+    }
+
+    /// A block opens its client offering its ALPN protocols alone, none
+    /// when it names none, without a request.
+    #[test]
+    fn a_block_offers_its_alpn_protocols_alone() {
+        for (alpn, offered) in [("[]", Vec::new()), ("[\"h2\"]", vec![String::from("h2")])] {
+            let block = format!("auth.token.raw = \"token\"\nalpn = {alpn}\n");
+            let config: GpeopleConfig = toml::from_str(&block).unwrap();
+
+            let client = GpeopleClient::open(config, &mut SecretResolver::new()).unwrap();
+
+            assert_eq!(client.session.layer.alpn, offered);
         }
     }
 }

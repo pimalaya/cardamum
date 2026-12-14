@@ -288,14 +288,14 @@ fn protocol_exit(cmd: ClapCommand) -> ClapCommand {
 
 #[cfg(all(test, feature = "pimdir"))]
 mod tests {
-    use clap::Parser;
+    use clap::{Parser, error::Result};
 
     use crate::{
         cli::{Cli, Command},
         pimdir::cli::PimdirCommand::{Count, Search},
     };
 
-    fn parse(args: &[&str]) -> clap::error::Result<Cli> {
+    fn parse(args: &[&str]) -> Result<Cli> {
         Cli::try_parse_from([&["cardamum"][..], args].concat())
     }
 

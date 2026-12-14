@@ -11,7 +11,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use clap::ValueEnum;
-use pimalaya_cli::error::CodedError;
+use pimalaya_cli::{error::CodedError, session::check_stdin};
 use vcard::{
     builder::VcardBuilder,
     prop::uid::UID,
@@ -20,7 +20,7 @@ use vcard::{
     version::VcardVersion,
 };
 
-use crate::{error::ErrorCode, shared::uuid::uuid_v4};
+use crate::{error::ErrorCode, mcp::paths_closed, shared::uuid::uuid_v4};
 
 /// Resolves a vCard source into raw bytes.
 ///
@@ -33,7 +33,7 @@ use crate::{error::ErrorCode, shared::uuid::uuid_v4};
 /// here.
 pub fn read_source(source: &str) -> Result<Vec<u8>> {
     if source == "-" {
-        pimalaya_cli::session::check_stdin(crate::error::ErrorCode::StdinTaken)?;
+        check_stdin(ErrorCode::StdinTaken)?;
         let mut buf = Vec::new();
         stdin()
             .read_to_end(&mut buf)
@@ -46,7 +46,7 @@ pub fn read_source(source: &str) -> Result<Vec<u8>> {
 
     // NOTE: an MCP server takes its input from the agent, never a local
     // file the agent names.
-    if path.is_file() && !crate::mcp::paths_closed() {
+    if path.is_file() && !paths_closed() {
         let contents = fs::read(&path)
             .with_context(|| format!("Read vCard from `{}` error", path.display()))?;
 

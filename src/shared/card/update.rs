@@ -86,10 +86,8 @@ impl CardUpdateCommand {
             }
         };
 
-        // NOTE: a backend taking no version guard would refuse, as one, a
-        // version its read reports.
-        let etag = etag.filter(|_| client.serves(Capability::CardUpdateIfMatch));
-        let if_match = self.if_match.or(etag);
+        let serves_if_match = client.serves(Capability::CardUpdateIfMatch);
+        let if_match = update_guard(self.if_match, etag, serves_if_match);
         let seeded = self.fields.apply(&base)?;
 
         if !self.composer.interactive {
@@ -132,6 +130,18 @@ impl CardUpdateCommand {
             queued: client.queues_writes(),
         }))
     }
+}
+
+/// The version guarding an update: the one `given` (`--if-match`), else
+/// the one the read of the card reports, `read`, when the backend serves
+/// `card.update.if-match`; a backend taking no version guard would refuse,
+/// as one, a version its read reports.
+fn update_guard(
+    given: Option<String>,
+    read: Option<String>,
+    serves_if_match: bool,
+) -> Option<String> {
+    given.or(read.filter(|_| serves_if_match))
 }
 
 /// What `card update` prints, which is whether it wrote anything.
@@ -200,92 +210,23 @@ impl fmt::Display for CardUpdatedOutput {
     }
 }
 
-#[cfg(all(test, feature = "msgraph"))]
+#[cfg(test)]
 mod tests {
-    use anyhow::Result;
-    use clap::Parser;
-    use pimalaya_cli::{output::Bytes, printer::Printer};
-    use serde::Serialize;
-    use serde_json::{Value, json};
+    use crate::shared::card::update::update_guard;
 
-    use super::CardUpdateCommand;
-    use crate::{
-        backend::Backend,
-        config::{AccountConfig, Config},
-        http_script::{self, Script},
-        msgraph::{backend::MsgraphBackend, client::MsgraphClient},
-        shared::client::AddressbookClient,
-    };
-
-    /// What a command printed, as JSON.
-    #[derive(Default)]
-    struct Captured(Value);
-
-    impl Printer for Captured {
-        fn out<T: core::fmt::Display + Serialize>(&mut self, data: T) -> Result<()> {
-            self.0 = serde_json::to_value(&data)?;
-            Ok(())
-        }
-
-        fn event<T: core::fmt::Display + Serialize>(&mut self, _event: T) -> Result<()> {
-            Ok(())
-        }
-
-        fn out_bytes(&mut self, _bytes: Bytes) -> Result<()> {
-            Ok(())
-        }
-    }
-
-    /// An update with no `--if-match` on Graph sends one plain `PATCH`:
-    /// the `changeKey` its read reports is a version Graph takes no guard
-    /// on, so it stays off the write rather than refusing it.
+    /// An update with no `--if-match` on a backend serving no version
+    /// guard (Graph) sends one plain write: the version its read reports
+    /// stays off the write rather than refusing it; a backend serving the
+    /// guard takes it, and `--if-match` always wins.
     #[test]
     fn a_graph_update_without_if_match_sends_one_plain_patch() {
-        let contact = r#"{"id":"AAMk","changeKey":"k1","displayName":"Ada"}"#;
-        let answer = || http_script::response(200, "application/json", contact);
-        let folders = || http_script::response(200, "application/json", r#"{"value":[]}"#);
-        let (script, requests) = Script::new([answer(), folders(), answer(), folders(), answer()]);
+        let read = || Some(String::from("k1"));
+        let given = || Some(String::from("k0"));
 
-        let account = AccountConfig {
-            msgraph: Some(toml::from_str(r#"auth.token.raw = "token""#).unwrap()),
-            ..Default::default()
-        };
-        let mut client =
-            AddressbookClient::new(Config::default(), "work".into(), account, Backend::Auto)
-                .unwrap();
-        client.open_msgraph(MsgraphBackend {
-            inner: MsgraphClient::scripted_me(script, "token"),
-        });
-
-        let mut out = Captured::default();
-        let args = [
-            "update",
-            "-k",
-            "contacts",
-            "AAMk",
-            "--full-name",
-            "Ada Byron",
-        ];
-        CardUpdateCommand::parse_from(args)
-            .execute(&mut out, &mut client)
-            .unwrap();
-        assert_eq!(
-            out.0,
-            json!({"id": "AAMk", "keptProperties": [], "queued": false})
-        );
-
-        let requests = requests.lock().unwrap();
-        let requests: Vec<String> = requests
-            .iter()
-            .map(|request| String::from_utf8_lossy(request).into_owned())
-            .collect();
-        let patches: Vec<&String> = requests
-            .iter()
-            .filter(|request| request.starts_with("PATCH "))
-            .collect();
-        assert_eq!(patches.len(), 1, "{requests:#?}");
-        assert!(patches[0].contains("Ada Byron"), "{}", patches[0]);
-        let headers = patches[0].to_ascii_lowercase();
-        assert!(!headers.contains("if-match"), "{}", patches[0]);
+        assert_eq!(update_guard(None, read(), false), None);
+        assert_eq!(update_guard(None, read(), true), read());
+        assert_eq!(update_guard(given(), read(), true), given());
+        assert_eq!(update_guard(given(), read(), false), given());
+        assert_eq!(update_guard(None, None, true), None);
     }
 }

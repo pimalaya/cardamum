@@ -3,6 +3,8 @@
 //! The vdir catalogue beside the root of the store, resolving collection
 //! names to their paths under it.
 
+use core::error::Error;
+
 use std::{
     fs,
     path::{Component, Path},
@@ -140,7 +142,7 @@ pub fn build_vdir_client(name: String, mut account_config: AccountConfig) -> Res
 /// find in its collection is `card-not-found`, cardamum's items being
 /// cards, and so is an id no item of a collection can have (`a/b`), as
 /// CardDAV and calendula code it.
-pub(crate) fn missing_code(cause: &(dyn std::error::Error + 'static)) -> Option<ErrorCode> {
+pub(crate) fn missing_code(cause: &(dyn Error + 'static)) -> Option<ErrorCode> {
     let locate = match cause.downcast_ref::<VdirClientError>()? {
         VdirClientError::ItemLocate(err)
         | VdirClientError::ItemGet(VdirItemGetError::Locate(err))

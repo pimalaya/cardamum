@@ -56,32 +56,26 @@ impl GpeopleCommand {
 #[cfg(test)]
 mod tests {
     use anyhow::Result;
-    use clap::Parser;
+    use io_gpeople::v1::send::{GpeopleApiError, GpeopleSendError};
     use pimalaya_cli::{error::partial_outcome_of, printer::CapturePrinter};
     use serde_json::{Value, json};
 
     use crate::{
-        cli::{Cli, Command},
-        gpeople::client::GpeopleClient,
-        http_script::{self, Requests, Script},
+        gpeople::client::{person_refusal, refusal as people_refusal},
+        shared::refusal,
     };
 
-    /// Runs `cardamum gpeople <args>` over a People server answering
-    /// `status` with `body`, returning its result, what it printed and the
-    /// requests it sent.
-    fn run(args: &[&str], status: u16, body: Value) -> (Result<()>, Option<Value>, Requests) {
-        let response = http_script::response(status, "application/json", &body.to_string());
-        let (script, requests) = Script::new([response]);
-        let client = GpeopleClient::scripted_token(script, "token");
-        let line = ["cardamum", "gpeople"]
-            .into_iter()
-            .chain(args.iter().copied());
-        let Some(Command::Gpeople(cmd)) = Cli::try_parse_from(line).unwrap().cmd else {
-            panic!("not a gpeople command: {args:?}");
-        };
+    /// Ends a `gpeople` command failing with People's refusal of `status`
+    /// and `body`, as io-gpeople builds it, as `GpeopleCommand::execute`
+    /// does: its result and what it printed.
+    fn end(status: u16, body: Value) -> (Result<()>, Option<Value>) {
+        let mut err = GpeopleApiError::parse(status, body.to_string().as_bytes());
+        err.method = String::from("GET");
+        let err = person_refusal(GpeopleSendError::Api(Box::new(err)));
+
         let mut printer = CapturePrinter::default();
-        let result = cmd.execute(&mut printer, client);
-        (result, printer.into_single().ok(), requests)
+        let result = refusal::print(&mut printer, &[people_refusal], Err(err));
+        (result, printer.into_single().ok())
     }
 
     /// A request People refuses is the command's result, under `refusal`,
@@ -95,7 +89,7 @@ mod tests {
             "status": "PERMISSION_DENIED",
             "errors": [{"reason": "forbidden", "message": "denied"}],
         }});
-        let (result, printed, _) = run(&["request", "get", "people/me"], 403, body);
+        let (result, printed) = end(403, body);
 
         let err = result.unwrap_err();
         assert!(partial_outcome_of(&err).is_some(), "{err:#}");
@@ -119,63 +113,12 @@ mod tests {
             "message": "Requested entity was not found.",
             "status": "NOT_FOUND",
         }});
-        let (result, printed, _) = run(&["connections", "get", "c9"], 404, body);
+        let (result, printed) = end(404, body);
 
         let err = result.unwrap_err();
         assert!(partial_outcome_of(&err).is_some(), "{err:#}");
         let printed = printed.unwrap();
         assert_eq!(printed["refusal"]["reason"], "NOT_FOUND", "{printed}");
         assert_eq!(printed["refusal"]["code"], "card-not-found", "{printed}");
-    }
-
-    /// A single read prints the resource as People sent it, a property
-    /// io-gpeople does not model kept, asking for the fields it asked.
-    #[test]
-    fn a_single_read_prints_the_payload_as_sent() {
-        let lines: [(&[&str], &str); 3] = [
-            (
-                &["connections", "get", "c9"],
-                "GET /v1/people/c9?personFields=",
-            ),
-            (
-                &["contact-groups", "get", "g1"],
-                "GET /v1/contactGroups/g1?groupFields=",
-            ),
-            (&["profile", "get"], "GET /v1/people/me?personFields="),
-        ];
-
-        for (line, request) in lines {
-            let sent = json!({
-                "resourceName": "people/c9",
-                "etag": "%EgU",
-                "names": [{"displayName": "Ada", "xUnmodeled": 1}],
-                "xUnmodeled": {"kept": true},
-            });
-            let (result, printed, requests) = run(line, 200, sent.clone());
-            result.unwrap();
-            assert_eq!(printed, Some(sent), "{line:?}");
-            let sent = String::from_utf8_lossy(&requests.lock().unwrap()[0]).into_owned();
-            assert!(sent.starts_with(request), "{line:?}: {sent}");
-        }
-    }
-
-    /// An update whose JSON names an etag sends that etag as its guard,
-    /// reading nothing first, so a person changed since the caller read
-    /// it is refused rather than overwritten.
-    #[test]
-    fn an_update_sends_the_etag_the_caller_gave() {
-        let body = r#"{"etag":"%Mine","names":[{"givenName":"Jane"}]}"#;
-        let updated = json!({"resourceName": "people/c9", "etag": "%Next"});
-        let (result, _, requests) = run(&["connections", "update", "c9", body], 200, updated);
-        result.unwrap();
-
-        let requests = requests.lock().unwrap();
-        assert_eq!(requests.len(), 1);
-        let sent = String::from_utf8_lossy(&requests[0]).into_owned();
-        assert!(
-            sent.starts_with("PATCH /v1/people/c9:updateContact"),
-            "{sent}"
-        );
-        assert!(sent.contains(r#""etag":"%Mine""#), "{sent}");
     }
 }

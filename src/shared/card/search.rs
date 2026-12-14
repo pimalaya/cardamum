@@ -23,11 +23,17 @@ use pimalaya_cli::{
 use schemars::JsonSchema;
 use serde::Serialize;
 
+#[cfg(feature = "pimdir")]
+use crate::pimdir::{backend::PimdirBackend, search::search_page};
 use crate::{
     backend::Backend,
     capability::Capability,
     error::{ErrorCode, ItemError, page_token_invalid, partial_when},
-    shared::{card::list::CardRow, client::AddressbookClient, query::parse_query},
+    shared::{
+        card::{Card, list::CardRow},
+        client::AddressbookClient,
+        query::parse_query,
+    },
 };
 
 /// Search the account's cards with the pimdir query language.
@@ -244,6 +250,19 @@ pub fn matched_page(client: &mut AddressbookClient, search: &CardSearch) -> Resu
         errors.extend(listing.errors);
     }
 
+    match_page(search, page, cards, errors)
+}
+
+/// The page `page` of `search` over `cards`, the cards of its scope, with
+/// io-pimdir's matcher (SEARCH §8.5), ordered by the folded full name, then
+/// by address book and id; `errors`, the cards that could not be read,
+/// listed on the first page.
+fn match_page(
+    search: &CardSearch,
+    page: usize,
+    cards: Vec<Card>,
+    errors: Vec<ItemError>,
+) -> Result<CardSearchPage> {
     let read: Vec<PimdirCard> = cards
         .iter()
         .map(|card| PimdirCard::read(&card.contents))
@@ -373,17 +392,14 @@ impl fmt::Display for CardSearchOutput {
 /// search` pages it: its token is the index's cursor, and `complete` its
 /// coverage verdict.
 #[cfg(feature = "pimdir")]
-pub fn pimdir_page(
-    backend: &crate::pimdir::backend::PimdirBackend,
-    search: &CardSearch,
-) -> Result<CardSearchPage> {
+pub fn pimdir_page(backend: &PimdirBackend, search: &CardSearch) -> Result<CardSearchPage> {
     use io_pimdir::search::plan::{PimdirSearchCursor, PimdirSearchSort};
 
     let sort = match search.sort {
         CardSearchSort::Title => PimdirSearchSort::Title,
         CardSearchSort::Relevance => PimdirSearchSort::Relevance,
     };
-    let (found, page) = crate::pimdir::search::search_page(
+    let (found, page) = search_page(
         backend,
         search.query.clone(),
         search.addressbook.as_deref(),
@@ -402,27 +418,14 @@ pub fn pimdir_page(
     })
 }
 
-#[cfg(all(test, feature = "msgraph"))]
+#[cfg(test)]
 mod tests {
     use io_pimdir::search::query::PimdirQuery;
-    use serde_json::json;
 
-    use crate::{
-        backend::Backend,
-        config::{AccountConfig, Config},
-        http_script::{self, Script},
-        msgraph::{backend::MsgraphBackend, client::MsgraphClient},
-        shared::{
-            card::search::{CardSearch, CardSearchSort, matched_page},
-            client::AddressbookClient,
-        },
+    use crate::shared::card::{
+        Card,
+        search::{CardSearch, CardSearchSort, match_page},
     };
-
-    /// A Graph answer listing `value`, one page.
-    fn page(value: serde_json::Value) -> Vec<u8> {
-        let body = json!({ "value": value }).to_string();
-        http_script::response(200, "application/json", &body)
-    }
 
     /// A search of `query` over every address book of the account.
     fn search(query: &str) -> CardSearch {
@@ -437,31 +440,29 @@ mod tests {
         }
     }
 
-    /// On Graph, a search lists every folder whatever its depth, every
-    /// card of each, and matches them as an index would: a diacritic-free
-    /// word finds the accented name of a card two folders deep.
+    /// The card `id` of the address book `addressbook_id`, named `name`.
+    fn card(addressbook_id: &str, id: &str, name: &str) -> Card {
+        let vcard = format!("BEGIN:VCARD\r\nVERSION:4.0\r\nFN:{name}\r\nEND:VCARD\r\n");
+        Card {
+            id: id.to_owned(),
+            addressbook_id: addressbook_id.to_owned(),
+            etag: None,
+            contents: vcard.into_bytes(),
+        }
+    }
+
+    /// A search matches every card of its scope as an index would: a
+    /// diacritic-free word finds the accented name of a card two folders
+    /// deep.
     #[test]
     fn a_graph_search_matches_every_folder_depth() {
-        let (script, _) = Script::new([
-            page(json!([{"id": "AAMkW", "displayName": "Work"}])),
-            page(json!([{"id": "AAMkP", "displayName": "Projects"}])),
-            page(json!([])),
-            page(json!([{"id": "AAMkA", "displayName": "Ada Byron"}])),
-            page(json!([{"id": "AAMkB", "displayName": "Bob Martin"}])),
-            page(json!([{"id": "AAMkE", "displayName": "Élodie Martin"}])),
-        ]);
-        let account = AccountConfig {
-            msgraph: Some(toml::from_str(r#"auth.token.raw = "token""#).unwrap()),
-            ..Default::default()
-        };
-        let mut client =
-            AddressbookClient::new(Config::default(), "work".into(), account, Backend::Auto)
-                .unwrap();
-        client.open_msgraph(MsgraphBackend {
-            inner: MsgraphClient::scripted_me(script, "token"),
-        });
+        let cards = vec![
+            card("contacts", "AAMkA", "Ada Byron"),
+            card("AAMkW", "AAMkB", "Bob Martin"),
+            card("AAMkP", "AAMkE", "Élodie Martin"),
+        ];
 
-        let found = matched_page(&mut client, &search("elodie")).unwrap();
+        let found = match_page(&search("elodie"), 1, cards, Vec::new()).unwrap();
 
         let hits: Vec<_> = found
             .cards

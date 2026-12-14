@@ -6,7 +6,9 @@
 //! io-random-std's random module, drawing the bytes each write names its
 //! files after.
 
-io_free::app! {
+use io_free::app;
+
+app! {
     fs: io_fs_std;
     random: io_random_std;
 }

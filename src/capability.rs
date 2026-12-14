@@ -487,7 +487,9 @@ const PIMDIR: &[Row] = &[
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use pimalaya_cli::error::code_of;
+
+    use crate::capability::*;
 
     /// Every backend declares every capability, so `account capability`
     /// and the help never fall back to "not declared".
@@ -504,7 +506,7 @@ mod tests {
     #[test]
     fn an_unserved_verb_is_refused_with_its_code_and_reason() {
         let err = require("vdir", &[C::CardUpdate, C::CardUpdateIfMatch]).unwrap_err();
-        let code = pimalaya_cli::error::code_of::<ErrorCode>(&err);
+        let code = code_of::<ErrorCode>(&err);
         assert_eq!(code, Some(ErrorCode::CapabilityMissing));
         let message = err.to_string();
         assert!(message.contains("`card.update.if-match`"), "{message}");

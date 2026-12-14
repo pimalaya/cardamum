@@ -127,7 +127,7 @@ impl fmt::Display for AddressbookListOutput {
 mod tests {
     use anyhow::anyhow;
 
-    use super::*;
+    use crate::shared::addressbook::list::*;
 
     fn output() -> AddressbookListOutput {
         AddressbookListOutput {

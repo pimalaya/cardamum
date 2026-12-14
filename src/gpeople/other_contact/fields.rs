@@ -29,7 +29,7 @@ pub const OTHER_CONTACT_COPY_FIELDS: &[GpeoplePersonField] = &[
 mod tests {
     use io_gpeople::v1::rest::people::GpeoplePersonField;
 
-    use super::OTHER_CONTACT_COPY_FIELDS;
+    use crate::gpeople::other_contact::fields::OTHER_CONTACT_COPY_FIELDS;
 
     /// The copy mask holds only the three fields People copies: Google
     /// answered 400 to a mask holding `metadata` (live, 2026-11-24).

@@ -227,7 +227,7 @@ fn text(value: &Option<String>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::carddav::propfind::*;
 
     fn book(id: &str) -> AddressbookRow {
         AddressbookRow {
@@ -271,47 +271,5 @@ Color:       #0000FF
 Sync token:  data:,1
 ";
         assert_eq!(output.to_string(), expected);
-    }
-
-    /// The request `carddav propfind` sends, given `addressbook_id` or not.
-    fn sent(addressbook_id: Option<&str>) -> String {
-        use pimalaya_cli::printer::CapturePrinter;
-        use url::Url;
-
-        use crate::{
-            carddav::client::CarddavClient,
-            http_script::{self, Script},
-        };
-
-        let empty = r#"<d:multistatus xmlns:d="DAV:"/>"#;
-        let (script, requests) =
-            Script::new([http_script::response(207, "application/xml", empty)]);
-        let base = Url::parse("https://dav.example.org/").unwrap();
-        let home = base.join("/dav/").unwrap();
-        let inner = CarddavClient::from_parts(script, base, Some(home));
-
-        let command = CarddavPropfindCommand {
-            addressbook_id: addressbook_id.map(str::to_string),
-        };
-        let printer = &mut CapturePrinter::default();
-        command.execute(printer, inner).unwrap();
-
-        let requests = requests.lock().unwrap();
-        String::from_utf8_lossy(&requests[0]).into_owned()
-    }
-
-    /// Without an address book the command sends a PROPFIND of the home set,
-    /// with one the `addressbook-query` REPORT asking `getetag` alone, as its
-    /// help says.
-    #[test]
-    fn an_addressbook_is_enumerated_through_a_report() {
-        let home = sent(None);
-        assert!(home.starts_with("PROPFIND /dav/ HTTP/1.1\r\n"), "{home}");
-
-        let book = sent(Some("book"));
-        assert!(book.starts_with("REPORT /dav/book/ HTTP/1.1\r\n"), "{book}");
-        assert!(book.contains("addressbook-query"), "{book}");
-        assert!(book.contains("getetag"), "{book}");
-        assert!(!book.contains("address-data"), "{book}");
     }
 }

@@ -181,18 +181,16 @@ fn account_check_reports_a_backend_left_out_as_failed() {
 #[cfg(all(feature = "vdir", not(feature = "gpeople")))]
 #[test]
 fn account_list_names_a_backend_left_out_apart() {
+    use serde_json::json;
+
     let home = TempDir::new().unwrap();
     let toml = format!("{GPEOPLE}vdir.root = \"/nonexistent\"\n");
 
     let output = run(home.path(), &toml, &["account", "list"]);
     let json = printed(&output, 0);
     let account = &json["accounts"][0];
-    assert_eq!(account["backends"], serde_json::json!(["vdir"]), "{json}");
-    assert_eq!(
-        account["notBuilt"],
-        serde_json::json!(["gpeople"]),
-        "{json}"
-    );
+    assert_eq!(account["backends"], json!(["vdir"]), "{json}");
+    assert_eq!(account["notBuilt"], json!(["gpeople"]), "{json}");
 
     let config = home.path().join("config.toml");
     let output = Command::new(env!("CARGO_BIN_EXE_cardamum"))

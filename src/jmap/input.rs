@@ -9,9 +9,12 @@ use std::{
     path::PathBuf,
 };
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::Parser;
+use pimalaya_cli::session::check_stdin;
 use serde_json::{Map, Value};
+
+use crate::error::ErrorCode;
 
 /// Positional raw JSON source of a command taking a JSON body.
 #[derive(Debug, Parser)]
@@ -28,7 +31,7 @@ impl JsonArg {
     /// the JSON itself.
     pub fn read(self) -> Result<Map<String, Value>> {
         let raw = if self.body == "-" {
-            pimalaya_cli::session::check_stdin(crate::error::ErrorCode::StdinTaken)?;
+            check_stdin(ErrorCode::StdinTaken)?;
             let mut buf = String::new();
             stdin()
                 .read_to_string(&mut buf)
@@ -46,7 +49,7 @@ impl JsonArg {
 
         match serde_json::from_str(&raw).context("Parse JSON error")? {
             Value::Object(map) => Ok(map),
-            _ => anyhow::bail!("The JSON body must be an object"),
+            _ => bail!("The JSON body must be an object"),
         }
     }
 }

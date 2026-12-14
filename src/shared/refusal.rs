@@ -8,7 +8,7 @@
 //! body that does not parse, a local error) still fails with the failure
 //! object. Himalaya's shape, so the family prints one refusal.
 
-use std::fmt;
+use core::{error, fmt};
 
 use anyhow::{Error, Result};
 use pimalaya_cli::{
@@ -19,7 +19,7 @@ use pimalaya_cli::{
 use schemars::JsonSchema;
 use serde::Serialize;
 
-use crate::error::{self, CodedCause, ErrorCode};
+use crate::error::{CodedCause, ErrorCode, code};
 
 /// The result of a protocol command the server refused.
 #[derive(Debug, Serialize, JsonSchema)]
@@ -84,7 +84,7 @@ pub enum Refusable<T> {
 
 /// A reader of one protocol's typed errors, turning the refusal it knows
 /// into a [`Refusal`].
-pub type Reader = fn(&(dyn std::error::Error + 'static)) -> Option<Refusal>;
+pub type Reader = fn(&(dyn error::Error + 'static)) -> Option<Refusal>;
 
 /// Ends a protocol command: its error unchanged, unless a reader finds a
 /// refusal in its chain, which then prints as the result and ends the
@@ -120,15 +120,17 @@ pub fn refusal_of(readers: &[Reader], err: &Error) -> Option<Refusal> {
     })?;
 
     Some(Refusal {
-        code: error::code(err),
+        code: code(err),
         ..refusal
     })
 }
 
 #[cfg(test)]
 mod tests {
+    use core::{error, fmt};
+
     use anyhow::anyhow;
-    use pimalaya_cli::printer::CapturePrinter;
+    use pimalaya_cli::{error::partial_outcome_of, printer::CapturePrinter};
     use serde_json::json;
 
     use crate::{
@@ -139,15 +141,15 @@ mod tests {
     #[derive(Debug)]
     struct Refused;
 
-    impl std::fmt::Display for Refused {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    impl fmt::Display for Refused {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             f.write_str("refused")
         }
     }
 
-    impl std::error::Error for Refused {}
+    impl error::Error for Refused {}
 
-    fn reader(cause: &(dyn std::error::Error + 'static)) -> Option<Refusal> {
+    fn reader(cause: &(dyn error::Error + 'static)) -> Option<Refusal> {
         cause.downcast_ref::<Refused>().map(|_| Refusal {
             status: Some(404),
             reason: Some("notFound".into()),
@@ -165,7 +167,7 @@ mod tests {
 
         let err = anyhow::Error::from(Refused).context("Cannot get card");
         let err = print(&mut printer, readers, Err(err)).unwrap_err();
-        assert!(pimalaya_cli::error::partial_outcome_of(&err).is_some());
+        assert!(partial_outcome_of(&err).is_some());
 
         let refusal = json!({
             "refusal": {

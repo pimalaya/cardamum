@@ -79,7 +79,7 @@ fn resolve_url(path: &str) -> Result<Url> {
 mod tests {
     use pimalaya_cli::error::{CommonCode, code_of};
 
-    use super::resolve_url;
+    use crate::msgraph::request::resolve_url;
 
     /// A path and a full URL on the Graph origin resolve, the `beta`
     /// endpoint and a next link included.

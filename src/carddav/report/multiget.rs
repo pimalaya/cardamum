@@ -10,9 +10,7 @@ use pimalaya_cli::printer::Printer;
 
 use crate::{
     carddav::{
-        backend::unreadable_row,
-        client::CarddavClient,
-        report::entries::{CarddavCardEntriesOutput, EntryRow},
+        backend::unreadable_row, client::CarddavClient, report::entries::CarddavCardEntriesOutput,
     },
     error::{ErrorCode, ItemError, partial_when},
 };
@@ -46,11 +44,7 @@ impl CarddavReportMultigetCommand {
                 .app
                 .carddav_card_multiget(&mut client.session, &self.addressbook_id, &ids)?;
 
-        let output = CarddavCardEntriesOutput {
-            rows: ok.cards.into_iter().map(EntryRow::from).collect(),
-            truncated: false,
-            errors: ok.unreadable.into_iter().map(multiget_row).collect(),
-        };
+        let output = CarddavCardEntriesOutput::of(ok.cards, false, ok.unreadable, multiget_row);
 
         printer.out(&output)?;
         partial_when(&output.errors)
@@ -60,7 +54,7 @@ impl CarddavReportMultigetCommand {
 /// The entry of a card the multiget named and the server answered
 /// without its data: a row answered 404 or 410 is `card-not-found`, as a
 /// card request is, any other reads as a listing row.
-fn multiget_row(row: WebdavUnreadableEntry) -> ItemError {
+pub(crate) fn multiget_row(row: WebdavUnreadableEntry) -> ItemError {
     match row.status {
         Some(status @ (404 | 410)) => ItemError {
             id: Some(row.id),

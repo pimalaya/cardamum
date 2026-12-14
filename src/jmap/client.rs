@@ -4,16 +4,9 @@
 //! the account's `[jmap]` block, the session already discovered: every
 //! command runs on the catalogue, lent the state.
 
-#[cfg(test)]
-use std::sync::Arc;
-
 use anyhow::{Result, anyhow, bail};
 use io_jmap::client::{JmapClientState, JmapRun};
-#[cfg(test)]
-use io_jmap::rfc8620::session::JmapSession;
 use pimalaya_config::secret::SecretResolver;
-#[cfg(test)]
-use secrecy::SecretString;
 use url::Url;
 
 use crate::{
@@ -46,24 +39,6 @@ impl JmapClient {
         app.jmap_session_get(&mut state, &url)?;
 
         Ok(Self { app, state })
-    }
-}
-
-#[cfg(test)]
-impl JmapClient {
-    /// A client over `script` addressing `session` with `http_auth`.
-    pub fn from_parts(
-        script: crate::http_script::Script,
-        http_auth: SecretString,
-        session: JmapSession,
-    ) -> Self {
-        let mut state = JmapClientState::new(http_auth);
-        state.session = Some(Arc::new(session));
-
-        Self {
-            app: App::scripted(script),
-            state,
-        }
     }
 }
 

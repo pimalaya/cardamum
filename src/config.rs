@@ -46,6 +46,8 @@ use serde::{Deserializer, de::Error as _};
 #[cfg(any(feature = "carddav", feature = "jmap"))]
 use url::{ParseError, Url};
 
+use crate::backend::NAMES;
+
 /// The whole configuration file: the options shared by every account,
 /// then the accounts themselves, refusing a key it does not know.
 #[derive(Debug, Default, Deserialize)]
@@ -109,7 +111,7 @@ impl AccountConfig {
             self.gpeople.is_some(),
         ];
 
-        let names = crate::backend::NAMES.into_iter().zip(declared);
+        let names = NAMES.into_iter().zip(declared);
         names
             .filter(|(_, declared)| *declared)
             .map(|(name, _)| name)
@@ -586,14 +588,14 @@ mod tests {
 
     use tempfile::NamedTempFile;
 
-    use crate::config::Config;
+    use crate::{boot, config::Config};
 
     /// Loads `text` through the loader `-c` uses, which expands the paths
     /// and the variables a marked field holds.
     fn load(text: &str) -> anyhow::Result<Config> {
         let mut file = NamedTempFile::new().unwrap();
         file.write_all(text.as_bytes()).unwrap();
-        crate::boot::load(&[file.path().to_path_buf()])
+        boot::load(&[file.path().to_path_buf()])
     }
 
     /// A `-c` path that is not UTF-8 reaches the filesystem as spelled,
@@ -607,7 +609,7 @@ mod tests {
         let path = dir.path().join(OsStr::from_bytes(b"config-\xff.toml"));
         fs::write(&path, "[accounts.a]\n").unwrap();
 
-        let config = crate::boot::load(&[path]).unwrap();
+        let config = boot::load(&[path]).unwrap();
         assert!(config.accounts.contains_key("a"));
     }
 
@@ -687,7 +689,7 @@ mod tests {
     #[cfg(feature = "carddav")]
     #[test]
     fn carddav_auth_parses_every_scheme() {
-        use super::{CarddavAuthConfig, CarddavConfig};
+        use crate::config::{CarddavAuthConfig, CarddavConfig};
 
         let credential_less: CarddavConfig =
             toml::from_str("server = \"dav.example.org\"\nauth = \"none\"").unwrap();
@@ -712,12 +714,12 @@ mod tests {
     #[cfg(feature = "carddav")]
     #[test]
     fn a_carddav_block_without_auth_loads() {
-        use super::{CarddavAuthConfig, CarddavConfig};
+        use crate::config::{CarddavAuthConfig, CarddavConfig};
 
         let config: CarddavConfig = toml::from_str("server = \"dav.example.org\"").unwrap();
         assert!(matches!(config.auth, CarddavAuthConfig::None));
 
-        let config: super::Config =
+        let config: Config =
             toml::from_str("[accounts.a]\ncarddav.home = \"http://localhost:5232/a/\"").unwrap();
         let carddav = config.accounts["a"].carddav.as_ref().unwrap();
         assert!(matches!(carddav.auth, CarddavAuthConfig::None));
@@ -728,7 +730,7 @@ mod tests {
     #[cfg(feature = "carddav")]
     #[test]
     fn a_non_ascii_dav_host_names_its_punycode_form() {
-        use crate::carddav::client::parse_carddav_server;
+        use crate::{carddav::client::parse_carddav_server, config::CarddavConfig};
 
         let hint = "Host `b\u{fc}cher.example` is not ASCII: write it in its Punycode form";
 
@@ -742,7 +744,7 @@ mod tests {
         }
 
         let home = "home = \"https://alice@b\u{fc}cher.example:8443/dav/\"";
-        let err = toml::from_str::<super::CarddavConfig>(home).unwrap_err();
+        let err = toml::from_str::<CarddavConfig>(home).unwrap_err();
         assert!(err.to_string().contains(hint), "{err}");
 
         let url = parse_carddav_server("https://xn--bcher-kva.example/dav/").unwrap();
@@ -983,7 +985,7 @@ mod tests {
     #[cfg(feature = "jmap")]
     #[test]
     fn a_non_ascii_host_is_refused() {
-        use super::parse_server;
+        use crate::config::parse_server;
 
         let schemes = ["http", "https", "jmap", "jmaps"];
         assert!(parse_server("https://b\u{fc}cher.example/jmap", "https", &schemes).is_err());
@@ -999,7 +1001,7 @@ mod tests {
 
     /// Parses `toml` as a whole configuration, into its error message.
     fn refusal(toml: &str) -> String {
-        let err = toml::from_str::<crate::config::Config>(toml).unwrap_err();
+        let err = toml::from_str::<Config>(toml).unwrap_err();
         err.to_string()
     }
 
@@ -1037,7 +1039,7 @@ mod tests {
     #[cfg(feature = "vdir")]
     #[test]
     fn a_vdir_root_expands_its_tilde_and_variables() {
-        let home = std::env::var("HOME").expect("HOME must be set");
+        let home = var("HOME").expect("HOME must be set");
 
         for root in ["~/Contacts", "$HOME/Contacts"] {
             let config = load(&format!("[accounts.a]\nvdir.root = {root:?}")).unwrap();
@@ -1098,6 +1100,6 @@ mod tests {
     fn a_backend_left_out_of_the_build_still_loads() {
         let toml = "[accounts.example]\ngpeople.auth.token.raw = \"token\"\n\
                     proxy.url = \"socks5h://localhost:1080\"\n";
-        toml::from_str::<crate::config::Config>(toml).unwrap();
+        toml::from_str::<Config>(toml).unwrap();
     }
 }

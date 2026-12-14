@@ -89,7 +89,7 @@ impl AddressbookUpdateCommand {
 mod tests {
     use clap::{CommandFactory, Parser, error::ErrorKind};
 
-    use super::AddressbookUpdateCommand;
+    use crate::shared::addressbook::update::AddressbookUpdateCommand;
 
     fn parse(args: &[&str]) -> Result<Option<String>, ErrorKind> {
         AddressbookUpdateCommand::try_parse_from([&["update"], args].concat())

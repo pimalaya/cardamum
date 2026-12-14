@@ -75,7 +75,7 @@ impl fmt::Display for CarddavDiscoverOutput {
 
 #[cfg(test)]
 mod tests {
-    use super::CarddavDiscoverOutput;
+    use crate::carddav::discover::CarddavDiscoverOutput;
 
     /// The endpoints print as the family's fields, an unresolved one as
     /// such, the JSON keeping its keys.

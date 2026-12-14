@@ -85,7 +85,7 @@ mod tests {
     use serde_json::json;
     use tempfile::TempDir;
 
-    use super::VdirItemGetCommand;
+    use crate::vdir::item::get::VdirItemGetCommand;
     use crate::{config::VdirConfig, vdir::client::VdirClient};
 
     /// An item prints as stored beside its `encoding`, its bytes as text

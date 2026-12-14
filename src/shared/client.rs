@@ -21,6 +21,8 @@
     allow(dead_code, unused_variables)
 )]
 
+use core::str;
+
 #[cfg(not(any(
     feature = "vdir",
     feature = "pimdir",
@@ -36,9 +38,18 @@ use log::debug;
 use pimalaya_config::secret::SecretResolver;
 use vcard::tree::cst::VcardCst;
 
+#[cfg(any(
+    feature = "vdir",
+    feature = "pimdir",
+    feature = "carddav",
+    feature = "jmap",
+    feature = "msgraph",
+    feature = "gpeople"
+))]
+use crate::shared::card::search::{CardSearch, CardSearchPage};
 use crate::{
     account::context::Account,
-    backend::Backend,
+    backend::{Backend, not_built},
     capability::{self, Capability},
     config::{AccountConfig, Config},
     error::{self, ItemError},
@@ -47,6 +58,24 @@ use crate::{
         card::{Card, CardUpdateOutcome},
     },
 };
+#[cfg(feature = "carddav")]
+use crate::{
+    carddav::{
+        backend::CarddavBackend,
+        client::{check_addressbook_id, check_addressbook_name, check_card_id, unauthenticated},
+    },
+    config::CarddavConfig,
+};
+#[cfg(feature = "gpeople")]
+use crate::{config::GpeopleConfig, gpeople::backend::GpeopleBackend};
+#[cfg(feature = "jmap")]
+use crate::{config::JmapConfig, jmap::backend::JmapBackend};
+#[cfg(feature = "msgraph")]
+use crate::{config::MsgraphConfig, msgraph::backend::MsgraphBackend};
+#[cfg(feature = "pimdir")]
+use crate::{config::PimdirConfig, pimdir::backend::PimdirBackend};
+#[cfg(feature = "vdir")]
+use crate::{config::VdirConfig, vdir::backend::VdirBackend};
 
 /// Cross-protocol addressbook client.
 ///
@@ -85,7 +114,7 @@ pub fn resolve_backend(
     for name in account_config.backends() {
         match name.parse::<Backend>() {
             Ok(found) if backend == Backend::Auto || backend == found => return Ok(Some(found)),
-            Err(_) if backend == Backend::Auto => return Err(crate::backend::not_built(name)),
+            Err(_) if backend == Backend::Auto => return Err(not_built(name)),
             _ => continue,
         }
     }
@@ -96,17 +125,17 @@ pub fn resolve_backend(
 /// The configuration of the backend an [`AddressbookClient`] speaks to.
 enum BackendConfig {
     #[cfg(feature = "vdir")]
-    Vdir(crate::config::VdirConfig),
+    Vdir(VdirConfig),
     #[cfg(feature = "pimdir")]
-    Pimdir(crate::config::PimdirConfig),
+    Pimdir(PimdirConfig),
     #[cfg(feature = "carddav")]
-    Carddav(Box<crate::config::CarddavConfig>),
+    Carddav(Box<CarddavConfig>),
     #[cfg(feature = "jmap")]
-    Jmap(Box<crate::config::JmapConfig>),
+    Jmap(Box<JmapConfig>),
     #[cfg(feature = "msgraph")]
-    Msgraph(Box<crate::config::MsgraphConfig>),
+    Msgraph(Box<MsgraphConfig>),
     #[cfg(feature = "gpeople")]
-    Gpeople(Box<crate::config::GpeopleConfig>),
+    Gpeople(Box<GpeopleConfig>),
     /// Stands in when no backend is compiled in: never built, so every
     /// match over the backends stays exhaustive.
     #[cfg(not(any(
@@ -123,17 +152,17 @@ enum BackendConfig {
 /// The active backend of an [`AddressbookClient`].
 enum BackendClient {
     #[cfg(feature = "vdir")]
-    Vdir(crate::vdir::backend::VdirBackend),
+    Vdir(VdirBackend),
     #[cfg(feature = "pimdir")]
-    Pimdir(Box<crate::pimdir::backend::PimdirBackend>),
+    Pimdir(Box<PimdirBackend>),
     #[cfg(feature = "carddav")]
-    Carddav(Box<crate::carddav::backend::CarddavBackend>),
+    Carddav(Box<CarddavBackend>),
     #[cfg(feature = "jmap")]
-    Jmap(Box<crate::jmap::backend::JmapBackend>),
+    Jmap(Box<JmapBackend>),
     #[cfg(feature = "msgraph")]
-    Msgraph(Box<crate::msgraph::backend::MsgraphBackend>),
+    Msgraph(Box<MsgraphBackend>),
     #[cfg(feature = "gpeople")]
-    Gpeople(Box<crate::gpeople::backend::GpeopleBackend>),
+    Gpeople(Box<GpeopleBackend>),
     /// Stands in when no backend is compiled in: never built, so every
     /// match over the backends stays exhaustive.
     #[cfg(not(any(
@@ -277,9 +306,7 @@ impl AddressbookClient {
     pub fn explain(&self, err: Error) -> Error {
         match &self.config {
             #[cfg(feature = "carddav")]
-            BackendConfig::Carddav(config) => {
-                crate::carddav::client::unauthenticated(err, &config.auth)
-            }
+            BackendConfig::Carddav(config) => unauthenticated(err, &config.auth),
             #[allow(unreachable_patterns)]
             _ => err,
         }
@@ -315,10 +342,8 @@ impl AddressbookClient {
         match &self.config {
             #[cfg(feature = "carddav")]
             BackendConfig::Carddav(_) => {
-                crate::carddav::client::check_addressbook_id(addressbook_id)?;
-                card_id.map_or(Ok(()), |id| {
-                    crate::carddav::client::check_card_id(addressbook_id, id)
-                })
+                check_addressbook_id(addressbook_id)?;
+                card_id.map_or(Ok(()), |id| check_card_id(addressbook_id, id))
             }
             #[allow(unreachable_patterns)]
             _ => Ok(()),
@@ -332,24 +357,10 @@ impl AddressbookClient {
     fn check_name(&self, name: &str) -> Result<()> {
         match &self.config {
             #[cfg(feature = "carddav")]
-            BackendConfig::Carddav(_) => crate::carddav::client::check_addressbook_name(name),
+            BackendConfig::Carddav(_) => check_addressbook_name(name),
             #[allow(unreachable_patterns)]
             _ => Ok(()),
         }
-    }
-
-    /// Opens the client on `backend`, a Graph client over a scripted
-    /// stream, rather than connecting.
-    #[cfg(all(test, feature = "msgraph"))]
-    pub fn open_msgraph(&mut self, backend: crate::msgraph::backend::MsgraphBackend) {
-        self.inner = Some(BackendClient::Msgraph(Box::new(backend)));
-    }
-
-    /// Opens the client on `backend`, a CardDAV client over a scripted
-    /// stream, rather than connecting.
-    #[cfg(all(test, feature = "carddav"))]
-    pub fn open_carddav(&mut self, backend: crate::carddav::backend::CarddavBackend) {
-        self.inner = Some(BackendClient::Carddav(Box::new(backend)));
     }
 }
 
@@ -377,37 +388,29 @@ impl BackendConfig {
             )))]
             Self::Unused(never) => match *never {},
             #[cfg(feature = "vdir")]
-            Self::Vdir(config) => {
-                use crate::vdir::backend::VdirBackend;
-                Ok(BackendClient::Vdir(VdirBackend::new(config.clone())))
-            }
+            Self::Vdir(config) => Ok(BackendClient::Vdir(VdirBackend::new(config.clone()))),
             #[cfg(feature = "pimdir")]
             Self::Pimdir(config) => {
-                use crate::pimdir::backend::PimdirBackend;
                 let client = PimdirBackend::new(config.clone())?;
                 Ok(BackendClient::Pimdir(Box::new(client)))
             }
             #[cfg(feature = "carddav")]
             Self::Carddav(config) => {
-                use crate::carddav::backend::CarddavBackend;
                 let client = CarddavBackend::new(config.as_ref().clone(), resolver)?;
                 Ok(BackendClient::Carddav(Box::new(client)))
             }
             #[cfg(feature = "jmap")]
             Self::Jmap(config) => {
-                use crate::jmap::backend::JmapBackend;
                 let client = JmapBackend::new(config.as_ref().clone(), resolver)?;
                 Ok(BackendClient::Jmap(Box::new(client)))
             }
             #[cfg(feature = "msgraph")]
             Self::Msgraph(config) => {
-                use crate::msgraph::backend::MsgraphBackend;
                 let client = MsgraphBackend::new(config.as_ref().clone(), resolver)?;
                 Ok(BackendClient::Msgraph(Box::new(client)))
             }
             #[cfg(feature = "gpeople")]
             Self::Gpeople(config) => {
-                use crate::gpeople::backend::GpeopleBackend;
                 let client = GpeopleBackend::new(config.as_ref().clone(), resolver)?;
                 Ok(BackendClient::Gpeople(Box::new(client)))
             }
@@ -661,10 +664,7 @@ impl AddressbookClient {
         feature = "msgraph",
         feature = "gpeople"
     ))]
-    pub fn search_cards(
-        &mut self,
-        search: &crate::shared::card::search::CardSearch,
-    ) -> Result<crate::shared::card::search::CardSearchPage> {
+    pub fn search_cards(&mut self, search: &CardSearch) -> Result<CardSearchPage> {
         use crate::shared::card::search;
 
         #[cfg(feature = "pimdir")]
@@ -856,7 +856,7 @@ pub fn first_page(errors: Vec<ItemError>, skip: usize) -> Vec<ItemError> {
 /// not parse, or that opens no `BEGIN:VCARD` (the parser reads any
 /// `name: value` text as lines); `None` for one that does.
 pub fn unreadable(contents: &[u8]) -> Option<Error> {
-    if let Err(err) = std::str::from_utf8(contents) {
+    if let Err(err) = str::from_utf8(contents) {
         return Some(Error::new(err).context("Cannot read the card body as UTF-8"));
     }
 
@@ -951,8 +951,7 @@ pub struct CardPage {
 mod tests {
     use anyhow::anyhow;
 
-    use super::*;
-    use crate::error::ErrorCode;
+    use crate::{error::ErrorCode, shared::client::*};
 
     #[test]
     fn a_body_opening_no_vcard_is_unreadable() {
@@ -1015,5 +1014,16 @@ mod tests {
         let ids: Vec<&str> = page.cards.iter().map(|card| card.id.as_str()).collect();
         assert_eq!(ids, ["1"]);
         assert!(page.errors.is_empty());
+    }
+
+    /// The whole address book is read before the page is cut, so the
+    /// entries of a CardDAV listing print on the first page only.
+    #[cfg(any(feature = "carddav", feature = "vdir"))]
+    #[test]
+    fn a_carddav_listing_prints_its_entries_on_the_first_page_only() {
+        let entry = || error::unreadable_card(Some("c2"), anyhow!("Cannot read the card body"));
+
+        assert_eq!(first_page(vec![entry()], 0).len(), 1);
+        assert!(first_page(vec![entry()], 1).is_empty());
     }
 }

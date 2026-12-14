@@ -10,6 +10,9 @@ use std::{
 
 use anyhow::{Context, Result};
 use clap::Parser;
+use pimalaya_cli::session::check_stdin;
+
+use crate::error::ErrorCode;
 
 /// Positional raw Graph-contact JSON source for `create` / `update`.
 #[derive(Debug, Parser)]
@@ -27,7 +30,7 @@ impl ContactJsonArg {
     /// else is the JSON itself.
     pub fn read(self) -> Result<serde_json::Value> {
         let raw = if self.body == "-" {
-            pimalaya_cli::session::check_stdin(crate::error::ErrorCode::StdinTaken)?;
+            check_stdin(ErrorCode::StdinTaken)?;
             let mut buf = String::new();
             stdin()
                 .read_to_string(&mut buf)

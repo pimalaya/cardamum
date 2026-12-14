@@ -7,6 +7,15 @@ use anyhow::Result;
 use clap::Subcommand;
 use pimalaya_cli::printer::Printer;
 
+#[cfg(any(
+    feature = "vdir",
+    feature = "pimdir",
+    feature = "carddav",
+    feature = "jmap",
+    feature = "msgraph",
+    feature = "gpeople"
+))]
+use crate::shared::card::search::CardSearchCommand;
 use crate::{
     capability,
     session::Session,
@@ -35,7 +44,7 @@ pub enum CardCommand {
         feature = "gpeople"
     ))]
     #[command(after_long_help = capability::help("card", "search"))]
-    Search(crate::shared::card::search::CardSearchCommand),
+    Search(CardSearchCommand),
     Build(Box<CardBuildCommand>),
     #[command(aliases = ["create", "new"], after_long_help = capability::help("card", "add"))]
     Add(Box<CardAddCommand>),

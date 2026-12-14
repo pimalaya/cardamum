@@ -81,7 +81,7 @@ fn resolve_url(path: &str) -> Result<Url> {
 mod tests {
     use pimalaya_cli::error::{CommonCode, code_of};
 
-    use super::resolve_url;
+    use crate::gpeople::request::resolve_url;
 
     /// A path and a full URL on the People origin resolve.
     #[test]

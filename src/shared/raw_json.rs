@@ -38,7 +38,7 @@ impl fmt::Display for RawJsonOutput {
 mod tests {
     use serde_json::json;
 
-    use super::*;
+    use crate::shared::raw_json::*;
 
     #[test]
     fn an_empty_response_prints_nothing() {

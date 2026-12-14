@@ -33,12 +33,17 @@ pub struct GpeopleContactGroupListCommand {
 }
 
 impl GpeopleContactGroupListCommand {
-    pub fn execute(self, printer: &mut impl Printer, mut client: GpeopleClient) -> Result<()> {
-        let params = GpeopleContactGroupListParams {
+    /// The parameters of the page of contact groups the flags ask.
+    pub(crate) fn params(&self) -> GpeopleContactGroupListParams<'_> {
+        GpeopleContactGroupListParams {
             page_size: self.page_size,
             page_token: self.page_token.token.as_deref(),
             sync_token: self.sync_token.as_deref(),
-        };
+        }
+    }
+
+    pub fn execute(self, printer: &mut impl Printer, mut client: GpeopleClient) -> Result<()> {
+        let params = self.params();
         // NOTE: People returns a group's member count only when the mask
         // asks for it, and an absent count renders as 0, which reads as
         // an empty group rather than as a question never asked.

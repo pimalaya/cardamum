@@ -99,7 +99,7 @@ impl fmt::Display for AddressbookCreateOutput {
 
 #[cfg(test)]
 mod tests {
-    use super::AddressbookCreateOutput;
+    use crate::shared::addressbook::create::AddressbookCreateOutput;
 
     /// The receipt names the address book created, by its id and the name
     /// it was given, and says whether a sync creates it.

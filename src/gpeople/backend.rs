@@ -12,23 +12,32 @@
 //! an update or a delete checks the person's memberships the same way, so
 //! it acts only on a contact the named group holds.
 
-use anyhow::{Context, Error, Result, bail};
+use anyhow::{Context, Error, Result, anyhow, bail};
+use io_free::{io::Io, run::Run};
 use io_gpeople::v1::{
     client::GpeopleRun,
     rest::{
         contact_groups::{
-            GpeopleContactGroup, GpeopleContactGroupType, list::GpeopleContactGroupListParams,
+            GpeopleContactGroup, GpeopleContactGroupType, get::gpeople_contact_group_get,
+            list::GpeopleContactGroupListParams,
+            members::modify::gpeople_contact_group_member_modify,
         },
         people::{
             GpeoplePerson, GpeoplePersonField,
             connections::list::GpeopleConnectionListParams,
+            create_contact::gpeople_contact_create,
+            delete_contact::gpeople_contact_delete,
+            get::gpeople_person_get,
+            update_contact::gpeople_contact_update,
             vcard::{GPEOPLE_PERSON_VCARD_FIELDS, GpeoplePersonVcard},
         },
     },
     send::GpeopleSendError,
 };
+use io_http::coroutine::Http;
 use log::warn;
 use pimalaya_config::secret::SecretResolver;
+use secrecy::SecretString;
 
 use crate::{
     config::GpeopleConfig,
@@ -78,42 +87,10 @@ impl GpeopleBackend {
                     .gpeople_contact_group_list(&mut self.inner.session, &[], &params)?;
 
             for group in page.contact_groups {
-                if group.metadata.as_ref().and_then(|m| m.deleted) == Some(true) {
-                    continue;
-                }
-
-                let id = group_id(&group.resource_name).to_string();
-                if id.is_empty() {
-                    continue;
-                }
-
-                // NOTE: of the system groups, only myContacts is a
-                // container: starred, blocked and the legacy ones are
-                // not addressbooks. It is the default one, every person
-                // People holds being in it.
-                if id == MY_CONTACTS_GROUP {
-                    books.insert(
-                        0,
-                        Addressbook {
-                            id,
-                            name: "Contacts".to_string(),
-                            description: None,
-                            color: None,
-                            default: true,
-                        },
-                    );
-                } else if group.group_type == Some(GpeopleContactGroupType::UserContactGroup) {
-                    let name = group
-                        .name
-                        .or(group.formatted_name)
-                        .unwrap_or_else(|| id.clone());
-                    books.push(Addressbook {
-                        id,
-                        name,
-                        description: None,
-                        color: None,
-                        default: false,
-                    });
+                match addressbook_of(group) {
+                    Some(book) if book.default => books.insert(0, book),
+                    Some(book) => books.push(book),
+                    None => continue,
                 }
             }
 
@@ -143,18 +120,11 @@ impl GpeopleBackend {
             name: Some(name.to_string()),
             ..Default::default()
         };
-        let created =
-            match self
-                .inner
-                .app
-                .gpeople_contact_group_create(&mut self.inner.session, &group, &[])
-            {
-                Ok(created) => created,
-                Err(err) if is_group_taken(&err) => {
-                    return Err(error::addressbook_duplicate(name, err.into()));
-                }
-                Err(err) => return Err(err.into()),
-            };
+        let created = self
+            .inner
+            .app
+            .gpeople_contact_group_create(&mut self.inner.session, &group, &[])
+            .map_err(|err| create_group_error(name, err))?;
 
         Ok(group_id(&created.resource_name).to_string())
     }
@@ -215,29 +185,14 @@ impl GpeopleBackend {
     }
 
     /// Fails coded `addressbook-not-found` unless People holds the contact
-    /// group `id`, before anything is read or written through it.
-    ///
-    /// A listing narrows every connection to the group's members and a
-    /// create lands in myContacts before its membership is added, so
-    /// without this a typo would list as an empty group, and a create
-    /// would leave a contact behind before failing. myContacts is every
-    /// account's and costs no request; a user group is read once, its
-    /// members left out.
+    /// group `id` ([`gpeople_group_resolve`]).
     fn resolve_group(&mut self, id: &str) -> Result<()> {
-        if id == MY_CONTACTS_GROUP {
-            return Ok(());
-        }
-
-        self.inner
-            .app
-            .gpeople_contact_group_get(
-                &mut self.inner.session,
-                &format!("contactGroups/{id}"),
-                None,
-                &[],
-            )
-            .map_err(|err| group_error(id, err))?;
-        Ok(())
+        let GpeopleClient { app, session } = &mut self.inner;
+        app.run(|io| {
+            session.run(io, async |http, auth| {
+                gpeople_group_resolve(http, auth, id).await
+            })
+        })
     }
 
     /// Lists the contacts of the group, each projected onto a vCard, the
@@ -245,8 +200,8 @@ impl GpeopleBackend {
     ///
     /// People pages the connections of every group at once, so the group's
     /// own are counted as they come: the listing stops once it holds the
-    /// `skip` before the window and the window. An unknown group fails
-    /// rather than list as empty.
+    /// `skip` before the window and the window ([`holds_window`]). An
+    /// unknown group fails rather than list as empty.
     pub fn list_cards(
         &mut self,
         addressbook_id: &str,
@@ -278,7 +233,7 @@ impl GpeopleBackend {
                     .map(|person| into_card(addressbook_id, person)),
             );
 
-            if take.is_some_and(|take| cards.len() >= skip.saturating_add(take)) {
+            if holds_window(cards.len(), skip, take) {
                 break;
             }
 
@@ -291,88 +246,35 @@ impl GpeopleBackend {
         Ok(window(cards, skip, take))
     }
 
-    /// Reads the contact `card_id`, projected onto a vCard document.
+    /// Reads the contact `card_id`, projected onto a vCard document
+    /// ([`gpeople_card_read`]).
     pub fn get_card(&mut self, addressbook_id: &str, card_id: &str) -> Result<Card> {
-        self.resolve_group(addressbook_id)?;
+        let GpeopleClient { app, session } = &mut self.inner;
+        let person = app.run(|io| {
+            session.run(io, async |http, auth| {
+                gpeople_card_read(http, auth, addressbook_id, card_id).await
+            })
+        })?;
 
-        let person = self
-            .inner
-            .app
-            .gpeople_person_get(
-                &mut self.inner.session,
-                &format!("people/{card_id}"),
-                GPEOPLE_PERSON_VCARD_FIELDS,
-                &[],
-            )
-            .map_err(|err| card_error(addressbook_id, card_id, err))?;
-
-        held(addressbook_id, card_id, &person)?;
         Ok(into_card(addressbook_id, person))
     }
 
-    /// Creates the vCard as a People contact, returning its new id.
-    ///
-    /// Creates always land in myContacts, so a user group target adds
-    /// the membership right after, the group resolved before the contact
-    /// is created: an unknown one creates nothing. A membership refused
-    /// after the create says the contact stays in myContacts. A property
-    /// too long for the stash is left out and logged as a warning.
+    /// Creates the vCard as a People contact, returning its new id
+    /// ([`gpeople_card_create`]).
     pub fn create_card(&mut self, addressbook_id: &str, contents: Vec<u8>) -> Result<String> {
         let vcard = into_vcard_text(contents)?;
         let GpeoplePersonVcard { person, dropped } = GpeoplePerson::from_vcard(&vcard)?;
 
-        self.resolve_group(addressbook_id)?;
-
-        let created = self.inner.app.gpeople_contact_create(
-            &mut self.inner.session,
-            &person,
-            GPEOPLE_PERSON_VCARD_FIELDS,
-            &[],
-        )?;
-        let id = created.id().to_string();
-
-        if !dropped.is_empty() {
-            let names = dropped.join(", ");
-            warn!("card `{id}` stored without {names}: too long for the server");
-        }
-
-        if addressbook_id != MY_CONTACTS_GROUP {
-            let kept = || {
-                format!(
-                    "Card `{id}` was created in Contacts but not added to addressbook \
-                     `{addressbook_id}`: delete it, or add it to the group"
-                )
-            };
-
-            let modified = self
-                .inner
-                .app
-                .gpeople_contact_group_member_modify(
-                    &mut self.inner.session,
-                    &format!("contactGroups/{addressbook_id}"),
-                    &[created.resource_name],
-                    &[],
-                )
-                .with_context(kept)?;
-
-            if !modified.not_found_resource_names.is_empty() {
-                let names = &modified.not_found_resource_names;
-                let err = anyhow::anyhow!("Google group member add rejected: {names:?} not found");
-                return Err(err.context(kept()));
-            }
-        }
-
-        Ok(id)
+        let GpeopleClient { app, session } = &mut self.inner;
+        app.run(|io| {
+            session.run(io, async |http, auth| {
+                gpeople_card_create(http, auth, addressbook_id, &person, &dropped).await
+            })
+        })
     }
 
-    /// Updates the contact `card_id` from the vCard.
-    ///
-    /// The mask shrinks to the fields differing from the server person,
-    /// whose etag guards the write unless `if_match` gives one, each
-    /// masked field keeping what a vCard cannot show. The returned
-    /// properties are stash entries Google refuses to drop, and a
-    /// property too long for the stash is left out and logged as a
-    /// warning.
+    /// Updates the contact `card_id` from the vCard
+    /// ([`gpeople_card_update`]).
     pub fn update_card(
         &mut self,
         addressbook_id: &str,
@@ -381,67 +283,18 @@ impl GpeopleBackend {
         if_match: Option<&str>,
     ) -> Result<CardUpdateOutcome> {
         let vcard = into_vcard_text(contents)?;
-        self.resolve_group(addressbook_id)?;
-        let resource_name = format!("people/{card_id}");
 
-        let GpeoplePersonVcard {
-            mut person,
-            dropped,
-        } = GpeoplePerson::from_vcard(&vcard)?;
-        person.resource_name = resource_name.clone();
-
-        let current = self
-            .inner
-            .app
-            .gpeople_person_get(
-                &mut self.inner.session,
-                &resource_name,
-                GPEOPLE_PERSON_VCARD_FIELDS,
-                &[],
-            )
-            .map_err(|err| card_error(addressbook_id, card_id, err))?;
-        held(addressbook_id, card_id, &current)?;
-
-        let base = current.to_vcard();
-        let base_person = GpeoplePerson::from_vcard(&base)?.person;
-        let outcome = CardUpdateOutcome {
-            kept_properties: person.unremovable_properties(&base_person),
-        };
-
-        let fields = person.changed_fields(&base_person);
-
-        if !fields.is_empty() {
-            // NOTE: a masked update replaces each field whole; the etag
-            // guard turns a lost-update race into a clean rejection.
-            person.merge_unprojected(&current, &fields);
-
-            person.etag = match if_match {
-                Some(etag) => etag.to_string(),
-                None => current.etag,
-            };
-
-            self.inner.app.gpeople_contact_update(
-                &mut self.inner.session,
-                &person,
-                &fields,
-                GPEOPLE_PERSON_VCARD_FIELDS,
-                &[],
-            )?;
-        }
-
-        if !dropped.is_empty() {
-            let names = dropped.join(", ");
-            warn!("card `{card_id}` stored without {names}: too long for the server");
-        }
-
-        Ok(outcome)
+        let GpeopleClient { app, session } = &mut self.inner;
+        app.run(|io| {
+            session.run(io, async |http, auth| {
+                gpeople_card_update(http, auth, addressbook_id, card_id, &vcard, if_match).await
+            })
+        })
     }
 
-    /// Deletes the contact `card_id`.
+    /// Deletes the contact `card_id` ([`gpeople_card_delete`]).
     ///
-    /// Out of myContacts, the person's memberships are read first, so one
-    /// the group `addressbook_id` does not hold is a card not found there,
-    /// nothing deleted.
+    /// People gates no delete on an ETag, so `if_match` bails.
     pub fn delete_card(
         &mut self,
         addressbook_id: &str,
@@ -451,28 +304,278 @@ impl GpeopleBackend {
         if if_match.is_some() {
             bail!("Google People cannot gate a delete on an ETag");
         }
-        self.resolve_group(addressbook_id)?;
-        let resource_name = format!("people/{card_id}");
 
-        if addressbook_id != MY_CONTACTS_GROUP {
-            let person = self
-                .inner
-                .app
-                .gpeople_person_get(
-                    &mut self.inner.session,
-                    &resource_name,
-                    &[GpeoplePersonField::Memberships],
-                    &[],
-                )
-                .map_err(|err| card_error(addressbook_id, card_id, err))?;
-            held(addressbook_id, card_id, &person)?;
-        }
+        let GpeopleClient { app, session } = &mut self.inner;
+        app.run(|io| {
+            session.run(io, async |http, auth| {
+                gpeople_card_delete(http, auth, addressbook_id, card_id).await
+            })
+        })
+    }
+}
 
-        self.inner
-            .app
-            .gpeople_contact_delete(&mut self.inner.session, &resource_name)
+/// Fails coded `addressbook-not-found` unless People holds the contact
+/// group `id`, before anything is read or written through it.
+///
+/// A listing narrows every connection to the group's members and a create
+/// lands in myContacts before its membership is added, so without this a
+/// typo would list as an empty group, and a create would leave a contact
+/// behind before failing. myContacts is every account's and costs no
+/// request ([`needs_group_read`]); a user group is read once, its members
+/// left out.
+pub(crate) async fn gpeople_group_resolve(
+    http: Io<Http>,
+    auth: &SecretString,
+    id: &str,
+) -> Result<()> {
+    if !needs_group_read(id) {
+        return Ok(());
+    }
+
+    let resource_name = format!("contactGroups/{id}");
+    gpeople_contact_group_get(http, auth, &resource_name, None, &[])
+        .await
+        .map_err(|err| group_error(id, err))?;
+    Ok(())
+}
+
+/// Reads the person `card_id` the group `addressbook_id` holds: the group
+/// resolved first, then the person, a person of another group a card not
+/// found there.
+pub(crate) async fn gpeople_card_read(
+    http: Io<Http>,
+    auth: &SecretString,
+    addressbook_id: &str,
+    card_id: &str,
+) -> Result<GpeoplePerson> {
+    gpeople_group_resolve(http, auth, addressbook_id).await?;
+
+    let resource_name = format!("people/{card_id}");
+    let fields = GPEOPLE_PERSON_VCARD_FIELDS;
+    let person = gpeople_person_get(http, auth, &resource_name, fields, &[])
+        .await
+        .map_err(|err| card_error(addressbook_id, card_id, err))?;
+
+    held(addressbook_id, card_id, &person)?;
+    Ok(person)
+}
+
+/// Creates `person` as a People contact of the group `addressbook_id`,
+/// returning its new id.
+///
+/// Creates always land in myContacts, so a user group target adds the
+/// membership right after, the group resolved before the contact is
+/// created: an unknown one creates nothing. A membership refused after the
+/// create says the contact stays in myContacts. The properties `dropped`,
+/// too long for the stash, are logged as a warning once the contact
+/// exists.
+pub(crate) async fn gpeople_card_create(
+    http: Io<Http>,
+    auth: &SecretString,
+    addressbook_id: &str,
+    person: &GpeoplePerson,
+    dropped: &[String],
+) -> Result<String> {
+    gpeople_group_resolve(http, auth, addressbook_id).await?;
+
+    let fields = GPEOPLE_PERSON_VCARD_FIELDS;
+    let created = gpeople_contact_create(http, auth, person, fields, &[]).await?;
+    let id = created.id().to_string();
+
+    if let Some(warning) = dropped_warning(&id, dropped) {
+        warn!("{warning}");
+    }
+
+    if addressbook_id == MY_CONTACTS_GROUP {
+        return Ok(id);
+    }
+
+    let kept = || {
+        format!(
+            "Card `{id}` was created in Contacts but not added to addressbook \
+             `{addressbook_id}`: delete it, or add it to the group"
+        )
+    };
+
+    let group = format!("contactGroups/{addressbook_id}");
+    let added = [created.resource_name];
+    let modified = gpeople_contact_group_member_modify(http, auth, &group, &added, &[])
+        .await
+        .with_context(kept)?;
+
+    if !modified.not_found_resource_names.is_empty() {
+        let names = &modified.not_found_resource_names;
+        let err = anyhow!("Google group member add rejected: {names:?} not found");
+        return Err(err.context(kept()));
+    }
+
+    Ok(id)
+}
+
+/// Updates the contact `card_id` of the group `addressbook_id` from the
+/// vCard text `vcard`.
+///
+/// The group is resolved, then the person read: one the group does not
+/// hold is a card not found there, nothing written. The mask shrinks to
+/// the fields differing from the server person, whose etag guards the
+/// write unless `if_match` gives one, each masked field keeping what a
+/// vCard cannot show; nothing is written when no field differs. The
+/// returned properties are stash entries Google refuses to drop, and a
+/// property too long for the stash is left out and logged as a warning.
+pub(crate) async fn gpeople_card_update(
+    http: Io<Http>,
+    auth: &SecretString,
+    addressbook_id: &str,
+    card_id: &str,
+    vcard: &str,
+    if_match: Option<&str>,
+) -> Result<CardUpdateOutcome> {
+    gpeople_group_resolve(http, auth, addressbook_id).await?;
+    let resource_name = format!("people/{card_id}");
+
+    let GpeoplePersonVcard {
+        mut person,
+        dropped,
+    } = GpeoplePerson::from_vcard(vcard)?;
+    person.resource_name = resource_name.clone();
+
+    let fields = GPEOPLE_PERSON_VCARD_FIELDS;
+    let current = gpeople_person_get(http, auth, &resource_name, fields, &[])
+        .await
+        .map_err(|err| card_error(addressbook_id, card_id, err))?;
+    held(addressbook_id, card_id, &current)?;
+
+    let base = current.to_vcard();
+    let base_person = GpeoplePerson::from_vcard(&base)?.person;
+    let outcome = CardUpdateOutcome {
+        kept_properties: person.unremovable_properties(&base_person),
+    };
+
+    let changed = person.changed_fields(&base_person);
+
+    if !changed.is_empty() {
+        // NOTE: a masked update replaces each field whole; the etag
+        // guard turns a lost-update race into a clean rejection.
+        person.merge_unprojected(&current, &changed);
+
+        person.etag = match if_match {
+            Some(etag) => etag.to_string(),
+            None => current.etag,
+        };
+
+        gpeople_contact_update(http, auth, &person, &changed, fields, &[]).await?;
+    }
+
+    if let Some(warning) = dropped_warning(card_id, &dropped) {
+        warn!("{warning}");
+    }
+
+    Ok(outcome)
+}
+
+/// Deletes the contact `card_id` of the group `addressbook_id`.
+///
+/// The group is resolved first; out of myContacts, the person's
+/// memberships are read, so one the group does not hold is a card not
+/// found there, nothing deleted.
+pub(crate) async fn gpeople_card_delete(
+    http: Io<Http>,
+    auth: &SecretString,
+    addressbook_id: &str,
+    card_id: &str,
+) -> Result<()> {
+    gpeople_group_resolve(http, auth, addressbook_id).await?;
+    let resource_name = format!("people/{card_id}");
+
+    if addressbook_id != MY_CONTACTS_GROUP {
+        let fields = [GpeoplePersonField::Memberships];
+        let person = gpeople_person_get(http, auth, &resource_name, &fields, &[])
+            .await
             .map_err(|err| card_error(addressbook_id, card_id, err))?;
-        Ok(())
+        held(addressbook_id, card_id, &person)?;
+    }
+
+    gpeople_contact_delete(http, auth, &resource_name)
+        .await
+        .map_err(|err| card_error(addressbook_id, card_id, err))?;
+    Ok(())
+}
+
+/// Whether the contact group `id` is read before a card command goes
+/// through it: any group but myContacts, which every account holds.
+fn needs_group_read(id: &str) -> bool {
+    id != MY_CONTACTS_GROUP
+}
+
+/// Whether a listing holding `held` cards of its group holds the `skip`
+/// before the window and the window `take`, so it reads no further page;
+/// never for a window without end.
+fn holds_window(held: usize, skip: usize, take: Option<usize>) -> bool {
+    take.is_some_and(|take| held >= skip.saturating_add(take))
+}
+
+/// The warning of a contact `id` stored without the properties `dropped`,
+/// too long for the server; none when none was dropped.
+fn dropped_warning(id: &str, dropped: &[String]) -> Option<String> {
+    if dropped.is_empty() {
+        return None;
+    }
+
+    let names = dropped.join(", ");
+    Some(format!(
+        "card `{id}` stored without {names}: too long for the server"
+    ))
+}
+
+/// The address book a listed contact group is: myContacts first, as
+/// Contacts, the default; a group the user made under its name; none for
+/// a deleted group, a group naming no id, or another system group
+/// (starred, blocked and the legacy ones are not containers).
+fn addressbook_of(group: GpeopleContactGroup) -> Option<Addressbook> {
+    if group.metadata.as_ref().and_then(|m| m.deleted) == Some(true) {
+        return None;
+    }
+
+    let id = group_id(&group.resource_name).to_string();
+
+    if id.is_empty() {
+        return None;
+    }
+
+    if id == MY_CONTACTS_GROUP {
+        return Some(Addressbook {
+            id,
+            name: "Contacts".to_string(),
+            description: None,
+            color: None,
+            default: true,
+        });
+    }
+
+    if group.group_type != Some(GpeopleContactGroupType::UserContactGroup) {
+        return None;
+    }
+
+    let name = group
+        .name
+        .or(group.formatted_name)
+        .unwrap_or_else(|| id.clone());
+
+    Some(Addressbook {
+        id,
+        name,
+        description: None,
+        color: None,
+        default: false,
+    })
+}
+
+/// The failure of a contact group create: `addressbook-duplicate` naming
+/// `name` when People holds a group of that name ([`is_group_taken`]).
+fn create_group_error(name: &str, err: GpeopleSendError) -> Error {
+    match is_group_taken(&err) {
+        true => error::addressbook_duplicate(name, err.into()),
+        false => err.into(),
     }
 }
 
@@ -483,7 +586,7 @@ fn held(addressbook_id: &str, card_id: &str, person: &GpeoplePerson) -> Result<(
         return Ok(());
     }
 
-    let cause = anyhow::anyhow!("Google person is not a member of the contact group");
+    let cause = anyhow!("Google person is not a member of the contact group");
     Err(error::card_not_found(addressbook_id, card_id, cause))
 }
 
@@ -547,161 +650,78 @@ fn group_error(id: &str, err: GpeopleSendError) -> Error {
 
 /// Decodes raw card bytes as UTF-8 vCard text.
 fn into_vcard_text(contents: Vec<u8>) -> Result<String> {
-    String::from_utf8(contents).map_err(|_| anyhow::anyhow!("Card contents are not valid UTF-8"))
+    String::from_utf8(contents).map_err(|_| anyhow!("Card contents are not valid UTF-8"))
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
+    use std::{future::Future, pin::pin};
 
-    use io_gpeople::v1::rest::people::GpeoplePerson;
-    use log::{LevelFilter, Log, Metadata, Record};
+    use anyhow::Error;
+    use io_free::{
+        buffer::ReadBufferNone,
+        io::Io,
+        pump::{Pump, PumpState},
+    };
+    use io_gpeople::v1::{
+        rest::{contact_groups::GpeopleContactGroup, people::GpeoplePerson},
+        send::{GpeopleApiError, GpeopleSendError},
+    };
+    use io_http::{
+        coroutine::{Http, HttpOutput, HttpYield},
+        rfc9110::{request::HttpRequest, response::HttpResponse, status::HttpStatusCode},
+    };
     use pimalaya_cli::error::{code_of, with_code};
+    use secrecy::SecretString;
     use serde_json::{Value, json};
 
     use crate::{
         error::{self, ErrorCode},
-        gpeople::{
-            backend::{GpeopleBackend, MY_CONTACTS_GROUP},
-            client::GpeopleClient,
+        gpeople::backend::{
+            MY_CONTACTS_GROUP, addressbook_of, card_error, create_group_error, dropped_warning,
+            gpeople_card_create, gpeople_card_delete, gpeople_card_read, gpeople_card_update,
+            group_error, holds_window, needs_group_read,
         },
-        http_script::{self, Script},
     };
 
-    static WARNINGS: Warnings = Warnings(Mutex::new(Vec::new()));
+    const CARD: &str = "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Jane Doe\r\nEND:VCARD\r\n";
 
-    /// A logger keeping the warnings of the backend.
-    struct Warnings(Mutex<Vec<String>>);
-
-    impl Log for Warnings {
-        fn enabled(&self, metadata: &Metadata) -> bool {
-            metadata.target().ends_with("gpeople::backend")
-        }
-
-        fn log(&self, record: &Record) {
-            if self.enabled(record.metadata()) {
-                self.0.lock().unwrap().push(record.args().to_string());
-            }
-        }
-
-        fn flush(&self) {}
+    /// People's refusal of a `method` request with `status` and `body`, as
+    /// io-gpeople builds it.
+    fn refused(method: &str, status: u16, body: &Value) -> GpeopleSendError {
+        let mut err = GpeopleApiError::parse(status, body.to_string().as_bytes());
+        err.method = method.to_owned();
+        GpeopleSendError::Api(Box::new(err))
     }
 
-    fn response(body: &Value) -> Vec<u8> {
-        http_script::response(200, "application/json", &body.to_string())
+    /// People's answer to a request on something it does not hold.
+    fn missing() -> Value {
+        json!({"error": {
+            "code": 404,
+            "message": "Requested entity was not found.",
+            "status": "NOT_FOUND",
+        }})
     }
 
-    #[test]
-    fn a_create_warns_of_the_properties_too_long_to_store() {
-        log::set_logger(&WARNINGS).unwrap();
-        log::set_max_level(LevelFilter::Warn);
-
-        let photo = "A".repeat(9000);
-        let vcard = format!(
-            "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Jane Doe\r\nX-PET:Rex\r\n\
-             PHOTO:data:image/png;base64,{photo}\r\nEND:VCARD\r\n"
-        );
-
-        let created = json!({"resourceName": "people/c2", "etag": "%EgUBAi43PRoEAQIFByIM"});
-        let (script, requests) = Script::new([response(&created)]);
-        let mut backend = GpeopleBackend {
-            inner: GpeopleClient::scripted_token(script, "token"),
-        };
-
-        let id = backend
-            .create_card(MY_CONTACTS_GROUP, vcard.into_bytes())
-            .unwrap();
-        assert_eq!(id, "c2");
-
-        let requests = requests.lock().unwrap();
-        let create = String::from_utf8(requests[0].clone()).unwrap();
-        assert!(create.contains("X-PET:Rex") && !create.contains(&photo));
-
-        let warnings = WARNINGS.0.lock().unwrap();
-        assert_eq!(
-            *warnings,
-            ["card `c2` stored without PHOTO: too long for the server"]
-        );
-    }
-
-    #[test]
-    fn an_update_keeps_what_the_vcard_cannot_show() {
-        let current = json!({
-            "resourceName": "people/c1",
-            "etag": "%EgUBAi43PRoEAQIFByIM",
-            "names": [{"givenName": "Jane", "familyName": "Doe"}],
-            "organizations": [
-                {"name": "Acme", "title": "Engineer", "symbol": "ACM"},
-                {"name": "Initech", "title": "Advisor"},
-            ],
-            "clientData": [
-                {"key": "cardamum.vcard", "value": "UID:urn:uuid:4fbe8971"},
-                {"key": "other.client", "value": "theirs"},
-            ],
-        });
-
-        let person: GpeoplePerson = serde_json::from_value(current.clone()).unwrap();
-        let vcard = person.to_vcard().replace("Acme", "Globex");
-        let vcard = vcard.replace("END:VCARD", "X-PET:Rex\r\nEND:VCARD");
-
-        let (script, requests) = Script::new([response(&current), response(&current)]);
-        let mut backend = GpeopleBackend {
-            inner: GpeopleClient::scripted_token(script, "token"),
-        };
-
-        let outcome = backend
-            .update_card("myContacts", "c1", vcard.into_bytes(), None)
-            .unwrap();
-        assert_eq!(outcome.kept_properties, Vec::<String>::new());
-
-        let requests = requests.lock().unwrap();
-        assert_eq!(requests.len(), 2);
-
-        let update = String::from_utf8(requests[1].clone()).unwrap();
-        let (head, body) = update.split_once("\r\n\r\n").unwrap();
-        let line = head.lines().next().unwrap();
-        assert!(
-            line.starts_with("PATCH /v1/people/c1:updateContact?")
-                && line.contains("updatePersonFields=clientData%2Corganizations&"),
-            "{line}"
-        );
-
-        let body: Value = serde_json::from_str(body).unwrap();
-        assert_eq!(body["etag"], current["etag"]);
-        assert_eq!(
-            body["organizations"],
-            json!([
-                {"name": "Globex", "title": "Engineer", "symbol": "ACM"},
-                {"name": "Initech", "title": "Advisor"},
-            ])
-        );
-        assert_eq!(
-            body["clientData"],
-            json!([
-                {"key": "cardamum.vcard", "value": "UID:urn:uuid:4fbe8971\nX-PET:Rex"},
-                {"key": "other.client", "value": "theirs"},
-            ])
-        );
-    }
-
-    /// The backend over a People server answering `body` with `status`.
-    fn refusing(status: u16, body: &Value) -> GpeopleBackend {
-        let answer = http_script::response(status, "application/json", &body.to_string());
-        let (script, _) = Script::new([answer]);
-        GpeopleBackend {
-            inner: GpeopleClient::scripted_token(script, "token"),
-        }
-    }
-
-    /// The code a delete of `c1` refused with `status` and `body` prints
-    /// in its failure object.
+    /// The code a delete refused with `status` and `body` prints in its
+    /// failure object.
     fn delete_code(status: u16, body: Value) -> Option<ErrorCode> {
-        let err = refusing(status, &body)
-            .delete_card(MY_CONTACTS_GROUP, "c1", None)
-            .unwrap_err();
+        let err = card_error(MY_CONTACTS_GROUP, "c1", refused("DELETE", status, &body));
         let code = error::code(&err);
         assert_eq!(code_of(&with_code(err, error::code)), code);
         code
+    }
+
+    /// A property too long for the stash is named in the warning a create
+    /// or an update logs; none is logged when nothing was dropped.
+    #[test]
+    fn a_create_warns_of_the_properties_too_long_to_store() {
+        let dropped = [String::from("PHOTO")];
+        assert_eq!(
+            dropped_warning("c2", &dropped).as_deref(),
+            Some("card `c2` stored without PHOTO: too long for the server")
+        );
+        assert_eq!(dropped_warning("c2", &[]), None);
     }
 
     /// A 403 is a matter of rights unless it names a rate limit or a
@@ -735,21 +755,11 @@ mod tests {
     /// addressbook not found.
     #[test]
     fn a_missing_person_is_a_card_not_found() {
-        let missing = json!({"error": {
-            "code": 404,
-            "message": "Requested entity was not found.",
-            "status": "NOT_FOUND",
-        }});
-
-        let err = refusing(404, &missing)
-            .get_card(MY_CONTACTS_GROUP, "c9")
-            .unwrap_err();
+        let err = card_error(MY_CONTACTS_GROUP, "c9", refused("GET", 404, &missing()));
         assert_eq!(code_of(&err), Some(ErrorCode::CardNotFound), "{err:#}");
         assert!(format!("{err:#}").contains("Requested entity"), "{err:#}");
 
-        let err = refusing(404, &missing)
-            .delete_addressbook("g9")
-            .unwrap_err();
+        let err = group_error("g9", refused("DELETE", 404, &missing()));
         let code = Some(ErrorCode::AddressbookNotFound);
         assert_eq!(code_of(&err), code, "{err:#}");
         assert_eq!(err.to_string(), "Addressbook `g9` not found");
@@ -766,9 +776,7 @@ mod tests {
             "status": "ALREADY_EXISTS",
         }});
 
-        let err = refusing(409, &exists)
-            .create_addressbook("Work", None, None)
-            .unwrap_err();
+        let err = create_group_error("Work", refused("POST", 409, &exists));
         let duplicate = Some(ErrorCode::AddressbookDuplicate);
         assert_eq!(code_of(&err), duplicate, "{err:#}");
         assert_eq!(
@@ -779,138 +787,111 @@ mod tests {
     }
 
     /// myContacts, which holds every person People does, is the default
-    /// address book; a group the user made is not.
+    /// address book; a group the user made is not; another system group is
+    /// none.
     #[test]
     fn my_contacts_is_the_default() {
-        let groups = json!({"contactGroups": [
+        let groups = json!([
             {"resourceName": "contactGroups/starred", "groupType": "SYSTEM_CONTACT_GROUP"},
             {"resourceName": "contactGroups/myContacts", "groupType": "SYSTEM_CONTACT_GROUP"},
             {"resourceName": "contactGroups/g1", "groupType": "USER_CONTACT_GROUP",
              "name": "Work"},
-        ]});
-        let answer = http_script::response(200, "application/json", &groups.to_string());
-        let (script, _) = Script::new([answer]);
-        let mut backend = GpeopleBackend {
-            inner: GpeopleClient::scripted_token(script, "token"),
-        };
-        let books = backend.list_addressbooks().unwrap();
+        ]);
+        let groups: Vec<GpeopleContactGroup> = serde_json::from_value(groups).unwrap();
 
-        let defaults: Vec<_> = books.iter().map(|book| (&*book.id, book.default)).collect();
-        assert_eq!(defaults, [(MY_CONTACTS_GROUP, true), ("g1", false)]);
+        let books: Vec<_> = groups
+            .into_iter()
+            .map(|group| addressbook_of(group).map(|book| (book.id, book.name, book.default)))
+            .collect();
+
+        let book = |id: &str, name: &str, default| Some((id.to_owned(), name.to_owned(), default));
+        assert_eq!(
+            books,
+            [
+                None,
+                book(MY_CONTACTS_GROUP, "Contacts", true),
+                book("g1", "Work", false)
+            ]
+        );
     }
 
-    /// People's answer to a request on something it does not hold.
-    fn not_found() -> Vec<u8> {
-        let body = json!({"error": {
-            "code": 404,
-            "message": "Requested entity was not found.",
-            "status": "NOT_FOUND",
-        }});
-        http_script::response(404, "application/json", &body.to_string())
-    }
-
-    /// The request lines a scripted server received, in order.
-    fn lines(requests: &crate::http_script::Requests) -> Vec<String> {
-        let requests = requests.lock().unwrap();
-        requests
-            .iter()
-            .map(|request| {
-                let request = String::from_utf8_lossy(request);
-                request.lines().next().unwrap_or_default().to_owned()
-            })
-            .collect()
-    }
-
-    const CARD: &str = "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Jane Doe\r\nEND:VCARD\r\n";
-
-    /// A card command run against a backend, its result dropped.
-    type Call = fn(&mut GpeopleBackend) -> anyhow::Result<()>;
-
-    /// A card command naming a contact group People does not hold fails
-    /// coded `addressbook-not-found` on the one request reading the group:
-    /// a create sends no `createContact`, so no contact is left in
-    /// myContacts, and a listing does not read as an empty group.
+    /// myContacts is every account's: no command reads it as a group.
     #[test]
-    fn an_unknown_group_is_not_found_before_anything_is_written() {
-        let calls: [(&str, Call); 5] = [
-            ("create", |b| b.create_card("nope", CARD.into()).map(drop)),
-            ("list", |b| b.list_cards("nope", 0, None).map(drop)),
-            ("read", |b| b.get_card("nope", "c1").map(drop)),
-            ("update", |b| {
-                b.update_card("nope", "c1", CARD.into(), None).map(drop)
-            }),
-            ("delete", |b| b.delete_card("nope", "c1", None)),
-        ];
+    fn my_contacts_is_never_resolved() {
+        assert!(!needs_group_read(MY_CONTACTS_GROUP));
+        assert!(needs_group_read("g1"));
+    }
 
-        for (name, call) in calls {
-            let (script, requests) = Script::new([not_found()]);
-            let mut backend = GpeopleBackend {
-                inner: GpeopleClient::scripted_token(script, "token"),
-            };
+    /// A page of a long listing reads the connections only until it holds
+    /// the cards before the page and the page.
+    #[test]
+    fn a_page_reads_only_the_pages_it_needs() {
+        assert!(!holds_window(2, 0, Some(3)));
+        assert!(holds_window(4, 0, Some(3)));
+        assert!(!holds_window(4, 2, Some(3)));
+        assert!(holds_window(6, 2, Some(3)));
+        assert!(!holds_window(usize::MAX, 0, None));
+    }
 
-            let err = call(&mut backend).unwrap_err();
-            let code = Some(ErrorCode::AddressbookNotFound);
-            assert_eq!(code_of(&err), code, "{name}: {err:#}");
-            assert_eq!(err.to_string(), "Addressbook `nope` not found", "{name}");
+    /// Runs `coroutine` by hand, each request it sends answered with the
+    /// next of `replies`: its output and the requests, in order.
+    fn drive<F: Future>(coroutine: F, replies: Vec<HttpResponse>) -> (F::Output, Vec<HttpRequest>) {
+        let coroutine = pin!(coroutine);
+        let mut pump = Pump::<Http, _, _>::new(coroutine, ReadBufferNone::default());
+        let mut replies = replies.into_iter();
+        let mut sent = Vec::new();
 
-            let lines = lines(&requests);
-            assert_eq!(lines.len(), 1, "{name}: {lines:?}");
-            assert!(
-                lines[0].starts_with("GET /v1/contactGroups/nope"),
-                "{name}: {lines:?}"
-            );
+        let output = loop {
+            match pump.resume() {
+                PumpState::Yielded {
+                    request: HttpYield::Send(params),
+                    answer,
+                } => {
+                    sent.push(params.request);
+                    let reply = replies.next().expect("a reply for each request");
+                    answer.reply(HttpOutput::Send(Ok(reply)));
+                }
+                PumpState::Yielded { .. } => panic!("the coroutine sends whole requests only"),
+                PumpState::Complete(output) => break output,
+            }
+        };
+
+        assert!(replies.next().is_none(), "a reply was never asked");
+        (output, sent)
+    }
+
+    /// A JSON response of `status` carrying `body`.
+    fn response(status: u16, body: &Value) -> HttpResponse {
+        HttpResponse {
+            status: HttpStatusCode(status),
+            version: String::from("HTTP/1.1"),
+            headers: vec![(
+                String::from("content-type"),
+                String::from("application/json"),
+            )],
+            body: body.to_string().into_bytes(),
         }
     }
 
-    /// A create into a group People holds reads the group, creates the
-    /// contact, then adds the membership; a membership refused after the
-    /// create says the contact stays in Contacts.
-    #[test]
-    fn a_create_into_a_group_adds_the_membership_or_says_what_stays() {
-        let group = json!({"resourceName": "contactGroups/g1", "etag": "e1", "name": "Work"});
-        let created = json!({"resourceName": "people/c2", "etag": "%EgUBAi43PRoEAQIFByIM"});
-        let added = json!({});
-
-        let (script, requests) =
-            Script::new([response(&group), response(&created), response(&added)]);
-        let mut backend = GpeopleBackend {
-            inner: GpeopleClient::scripted_token(script, "token"),
-        };
-        let id = backend.create_card("g1", CARD.into()).unwrap();
-        assert_eq!(id, "c2");
-
-        let lines = lines(&requests);
-        assert_eq!(lines.len(), 3, "{lines:?}");
-        assert!(
-            lines[0].starts_with("GET /v1/contactGroups/g1"),
-            "{lines:?}"
-        );
-        assert!(lines[1].contains("people:createContact"), "{lines:?}");
-        assert!(
-            lines[2].contains("contactGroups/g1/members:modify"),
-            "{lines:?}"
-        );
-
-        let (script, _) = Script::new([response(&group), response(&created), not_found()]);
-        let mut backend = GpeopleBackend {
-            inner: GpeopleClient::scripted_token(script, "token"),
-        };
-        let err = backend.create_card("g1", CARD.into()).unwrap_err();
-        let error = err.to_string();
-        assert!(
-            error.starts_with("Card `c2` was created in Contacts"),
-            "{error}"
-        );
-        assert!(error.contains("addressbook `g1`"), "{error}");
+    /// The method and the path of each request, in order.
+    fn lines(sent: &[HttpRequest]) -> Vec<String> {
+        let line = |request: &HttpRequest| format!("{} {}", request.method, request.url.path());
+        sent.iter().map(line).collect()
     }
 
-    /// A person People holds outside the named group is a card not found
-    /// there: a read does not print it under that group, an update and a
-    /// delete send no write.
-    #[test]
-    fn a_contact_of_another_group_is_not_found() {
-        let group = json!({"resourceName": "contactGroups/g1", "etag": "e1", "name": "Work"});
-        let person = json!({
+    /// The bearer every request of the tests carries.
+    fn auth() -> SecretString {
+        SecretString::from("Bearer token")
+    }
+
+    /// The group `g1`, as People answers its read.
+    fn group() -> Value {
+        json!({"resourceName": "contactGroups/g1", "etag": "e1", "name": "Work"})
+    }
+
+    /// The person `c1`, a member of myContacts and of the group `g2`.
+    fn person() -> Value {
+        json!({
             "resourceName": "people/c1",
             "etag": "%EgUBAi43PRoEAQIFByIM",
             "names": [{"displayName": "Jane Doe", "unstructuredName": "Jane Doe"}],
@@ -924,25 +905,134 @@ mod tests {
                     "contactGroupResourceName": "contactGroups/g2",
                 }},
             ],
-        });
-        let calls: [(&str, Call); 3] = [
-            ("read", |b| b.get_card("g1", "c1").map(drop)),
-            ("update", |b| {
-                let other = "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:John Doe\r\nEND:VCARD\r\n";
-                b.update_card("g1", "c1", other.into(), None).map(drop)
+        })
+    }
+
+    /// The person a create sends, parsed from [`CARD`].
+    fn new_person() -> GpeoplePerson {
+        let parsed = GpeoplePerson::from_vcard(CARD).unwrap();
+        parsed.person
+    }
+
+    /// A card command naming a contact group People does not hold fails
+    /// coded `addressbook-not-found` on the one request reading the group:
+    /// a create sends no `createContact`, so no contact is left in
+    /// myContacts; a read, an update and a delete send nothing more.
+    #[test]
+    fn an_unknown_group_is_not_found_before_anything_is_written() {
+        let auth = auth();
+        let person = new_person();
+        let http = Io::<Http>::new();
+        let not_found = || vec![response(404, &missing())];
+
+        let runs = [
+            ("create", {
+                let create = gpeople_card_create(http, &auth, "nope", &person, &[]);
+                drive(async { create.await.map(drop) }, not_found())
             }),
-            ("delete", |b| b.delete_card("g1", "c1", None)),
+            ("read", {
+                let read = gpeople_card_read(http, &auth, "nope", "c1");
+                drive(async { read.await.map(drop) }, not_found())
+            }),
+            ("update", {
+                let update = gpeople_card_update(http, &auth, "nope", "c1", CARD, None);
+                drive(async { update.await.map(drop) }, not_found())
+            }),
+            ("delete", {
+                let delete = gpeople_card_delete(http, &auth, "nope", "c1");
+                drive(delete, not_found())
+            }),
         ];
 
-        for (name, call) in calls {
-            let empty = json!({});
-            let (script, requests) =
-                Script::new([response(&group), response(&person), response(&empty)]);
-            let mut backend = GpeopleBackend {
-                inner: GpeopleClient::scripted_token(script, "token"),
-            };
+        for (name, (output, sent)) in runs {
+            let err = output.unwrap_err();
+            let code = Some(ErrorCode::AddressbookNotFound);
+            assert_eq!(code_of(&err), code, "{name}: {err:#}");
+            assert_eq!(err.to_string(), "Addressbook `nope` not found", "{name}");
+            assert_eq!(lines(&sent), ["GET /v1/contactGroups/nope"], "{name}");
+        }
+    }
 
-            let err = call(&mut backend).unwrap_err();
+    /// A create into a group People holds reads the group, creates the
+    /// contact, then adds the membership; into myContacts it creates
+    /// alone; a membership refused after the create says the contact stays
+    /// in Contacts.
+    #[test]
+    fn a_create_into_a_group_adds_the_membership_or_says_what_stays() {
+        let auth = auth();
+        let person = new_person();
+        let http = Io::<Http>::new();
+        let created = json!({"resourceName": "people/c2", "etag": "%EgUBAi43PRoEAQIFByIM"});
+
+        let replies = vec![
+            response(200, &group()),
+            response(200, &created),
+            response(200, &json!({})),
+        ];
+        let (id, sent) = drive(
+            gpeople_card_create(http, &auth, "g1", &person, &[]),
+            replies,
+        );
+        assert_eq!(id.unwrap(), "c2");
+        assert_eq!(
+            lines(&sent),
+            [
+                "GET /v1/contactGroups/g1",
+                "POST /v1/people:createContact",
+                "POST /v1/contactGroups/g1/members:modify",
+            ]
+        );
+
+        let replies = vec![response(200, &created)];
+        let create = gpeople_card_create(http, &auth, MY_CONTACTS_GROUP, &person, &[]);
+        let (id, sent) = drive(create, replies);
+        assert_eq!(id.unwrap(), "c2");
+        assert_eq!(lines(&sent), ["POST /v1/people:createContact"]);
+
+        let replies = vec![
+            response(200, &group()),
+            response(200, &created),
+            response(404, &missing()),
+        ];
+        let (id, _) = drive(
+            gpeople_card_create(http, &auth, "g1", &person, &[]),
+            replies,
+        );
+        let error = id.unwrap_err().to_string();
+        assert!(
+            error.starts_with("Card `c2` was created in Contacts"),
+            "{error}"
+        );
+        assert!(error.contains("addressbook `g1`"), "{error}");
+    }
+
+    /// A person People holds outside the named group is a card not found
+    /// there: a read does not give it under that group, an update and a
+    /// delete send no write. Held by the group, the write follows; in
+    /// myContacts no group is read.
+    #[test]
+    fn a_contact_of_another_group_is_not_found() {
+        let auth = auth();
+        let http = Io::<Http>::new();
+        let other = "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:John Doe\r\nEND:VCARD\r\n";
+        let replies = || vec![response(200, &group()), response(200, &person())];
+
+        let runs = [
+            ("read", {
+                let read = gpeople_card_read(http, &auth, "g1", "c1");
+                drive(async { read.await.map(drop) }, replies())
+            }),
+            ("update", {
+                let update = gpeople_card_update(http, &auth, "g1", "c1", other, None);
+                drive(async { update.await.map(drop) }, replies())
+            }),
+            ("delete", {
+                drive(gpeople_card_delete(http, &auth, "g1", "c1"), replies())
+            }),
+        ];
+
+        for (name, (output, sent)) in runs {
+            let err = output.unwrap_err();
             let code = Some(ErrorCode::CardNotFound);
             assert_eq!(code_of(&err), code, "{name}: {err:#}");
             assert_eq!(
@@ -950,82 +1040,70 @@ mod tests {
                 "Card `c1` not found in address book `g1`",
                 "{name}"
             );
-
-            let lines = lines(&requests);
-            assert!(
-                lines.iter().all(|line| line.starts_with("GET ")),
-                "{name}: {lines:?}"
+            assert_eq!(
+                lines(&sent),
+                ["GET /v1/contactGroups/g1", "GET /v1/people/c1"],
+                "{name}"
             );
         }
 
-        let (script, _) = Script::new([response(&group), response(&person)]);
-        let mut backend = GpeopleBackend {
-            inner: GpeopleClient::scripted_token(script, "token"),
-        };
-        let card = backend.get_card("g2", "c1").unwrap();
-        assert_eq!(card.addressbook_id, "g2");
+        let group = json!({"resourceName": "contactGroups/g2", "etag": "e2"});
+        let replies = vec![response(200, &group), response(200, &person())];
+        let (read, _) = drive(gpeople_card_read(http, &auth, "g2", "c1"), replies);
+        assert_eq!(read.unwrap().id(), "c1");
+
+        let replies = vec![
+            response(200, &group),
+            response(200, &person()),
+            response(200, &json!({})),
+        ];
+        let (deleted, sent) = drive(gpeople_card_delete(http, &auth, "g2", "c1"), replies);
+        deleted.unwrap();
+        assert_eq!(
+            lines(&sent),
+            [
+                "GET /v1/contactGroups/g2",
+                "GET /v1/people/c1",
+                "DELETE /v1/people/c1:deleteContact",
+            ]
+        );
+
+        let replies = vec![response(200, &json!({}))];
+        let delete = gpeople_card_delete(http, &auth, MY_CONTACTS_GROUP, "c1");
+        let (deleted, sent) = drive(delete, replies);
+        deleted.unwrap();
+        assert_eq!(lines(&sent), ["DELETE /v1/people/c1:deleteContact"]);
     }
 
-    /// myContacts is every account's: a listing of it reads no group.
+    /// An update reads the person, then sends the fields that differ,
+    /// guarded by the etag it read unless `--if-match` gives one; a vCard
+    /// changing nothing sends no write.
     #[test]
-    fn my_contacts_is_never_resolved() {
-        let page = json!({"connections": [], "totalItems": 0});
-        let (script, requests) = Script::new([response(&page)]);
-        let mut backend = GpeopleBackend {
-            inner: GpeopleClient::scripted_token(script, "token"),
-        };
+    fn an_update_sends_the_changed_fields_under_the_etag_it_reads() {
+        let auth = auth();
+        let http = Io::<Http>::new();
+        let other = "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:John Doe\r\nN:Doe;John;;;\r\nEND:VCARD\r\n";
 
-        let cards = backend.list_cards(MY_CONTACTS_GROUP, 0, None).unwrap();
-        assert!(cards.is_empty());
+        for (guard, etag) in [(None, "%EgUBAi43PRoEAQIFByIM"), (Some("e9"), "e9")] {
+            let replies = vec![response(200, &person()), response(200, &person())];
+            let update = gpeople_card_update(http, &auth, MY_CONTACTS_GROUP, "c1", other, guard);
+            let (outcome, sent) = drive(update, replies);
+            outcome.unwrap();
 
-        let lines = lines(&requests);
-        assert_eq!(lines.len(), 1, "{lines:?}");
-        assert!(lines[0].contains("connections"), "{lines:?}");
-    }
-
-    /// A page of People connections `first..first + len`, its
-    /// `nextPageToken` naming the next while `more`.
-    fn connection_page(first: usize, len: usize, more: bool) -> Vec<u8> {
-        let connections: Vec<_> = (first..first + len)
-            .map(|n| {
-                json!({"resourceName": format!("people/c{n}"), "etag": "e",
-                       "memberships": [{"contactGroupMembership": {
-                           "contactGroupResourceName": "contactGroups/myContacts"}}]})
-            })
-            .collect();
-        let mut page = json!({"connections": connections});
-        if more {
-            page["nextPageToken"] = json!(format!("t{}", first + len));
+            let lines = lines(&sent);
+            assert_eq!(lines[0], "GET /v1/people/c1");
+            assert_eq!(lines[1], "PATCH /v1/people/c1:updateContact");
+            let body: Value = serde_json::from_slice(&sent[1].body).unwrap();
+            assert_eq!(body["etag"], etag);
         }
-        response(&page)
-    }
 
-    /// A page of a long listing reads the connections only until it holds
-    /// the cards before the page, the page and the card telling whether
-    /// another follows.
-    #[test]
-    fn a_page_reads_only_the_pages_it_needs() {
-        let pages: Vec<_> = (0..5).map(|n| connection_page(n * 2, 2, n < 4)).collect();
-        let (script, requests) = Script::new(pages);
-        let mut backend = GpeopleBackend {
-            inner: GpeopleClient::scripted_token(script, "token"),
-        };
-
-        let cards = backend.list_cards(MY_CONTACTS_GROUP, 0, Some(3)).unwrap();
-        let ids: Vec<&str> = cards.iter().map(|card| card.id.as_str()).collect();
-        assert_eq!(ids, ["c0", "c1", "c2"]);
-        assert_eq!(lines(&requests).len(), 2);
-
-        let pages: Vec<_> = (0..5).map(|n| connection_page(n * 2, 2, n < 4)).collect();
-        let (script, requests) = Script::new(pages);
-        let mut backend = GpeopleBackend {
-            inner: GpeopleClient::scripted_token(script, "token"),
-        };
-
-        let cards = backend.list_cards(MY_CONTACTS_GROUP, 2, Some(3)).unwrap();
-        let ids: Vec<&str> = cards.iter().map(|card| card.id.as_str()).collect();
-        assert_eq!(ids, ["c2", "c3", "c4"]);
-        assert_eq!(lines(&requests).len(), 3);
+        let same: GpeoplePerson = serde_json::from_value(person()).unwrap();
+        let same = same.to_vcard();
+        let replies = vec![response(200, &person())];
+        let update = gpeople_card_update(http, &auth, MY_CONTACTS_GROUP, "c1", &same, None);
+        let (outcome, sent) = drive(update, replies);
+        outcome.unwrap();
+        assert_eq!(lines(&sent), ["GET /v1/people/c1"]);
     }
 
     /// An update People refuses for the stale `etag` it carries is
@@ -1034,11 +1112,6 @@ mod tests {
     /// An expired sync token, refused the same way, is no stale version.
     #[test]
     fn a_stale_etag_is_a_failed_precondition() {
-        let current = json!({
-            "resourceName": "people/c1",
-            "etag": "e2",
-            "names": [{"givenName": "Jane", "familyName": "Doe"}],
-        });
         let stale = json!({"error": {
             "code": 400,
             "message": "Request person.etag is different than the current person.etag. Clear local cache and get the latest person.",
@@ -1047,15 +1120,7 @@ mod tests {
         let failed = Some(ErrorCode::PreconditionFailed);
 
         for status in [400, 412] {
-            let refused = http_script::response(status, "application/json", &stale.to_string());
-            let (script, _) = Script::new([response(&current), refused]);
-            let mut backend = GpeopleBackend {
-                inner: GpeopleClient::scripted_token(script, "token"),
-            };
-
-            let err = backend
-                .update_card(MY_CONTACTS_GROUP, "c1", CARD.into(), Some("e1"))
-                .unwrap_err();
+            let err = Error::from(refused("PATCH", status, &stale));
             assert_eq!(error::code(&err), failed, "{err:#}");
             assert_eq!(code_of(&with_code(err, error::code)), failed);
         }

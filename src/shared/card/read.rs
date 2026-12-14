@@ -142,8 +142,8 @@ pub enum CardEncoding {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::shared::card::Card;
+    use crate::shared::card::read::*;
 
     fn output(contents: &[u8]) -> CardReadOutput {
         let card = Card {

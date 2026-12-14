@@ -7,7 +7,7 @@
 //! server description and, for `invalidProperties`, the property names
 //! at fault. Mirrors himalaya's jmap/error.rs.
 
-use std::fmt;
+use core::{error, fmt};
 
 use anyhow::Error;
 use io_jmap::{
@@ -110,13 +110,13 @@ impl fmt::Display for JmapSetRefusal {
     }
 }
 
-impl std::error::Error for JmapSetRefusal {}
+impl error::Error for JmapSetRefusal {}
 
 /// The code of a JMAP refusal in an error chain: a refused write by its
 /// SetError type, an HTTP 429 `rate-limited` and a 403
 /// `permission-denied`, as is a method error `forbidden` (RFC 8620
 /// §3.6.2).
-pub(crate) fn refusal_code(cause: &(dyn std::error::Error + 'static)) -> Option<ErrorCode> {
+pub(crate) fn refusal_code(cause: &(dyn error::Error + 'static)) -> Option<ErrorCode> {
     if let Some(err) = cause.downcast_ref::<JmapSetRefusal>() {
         return err.code;
     }
@@ -139,7 +139,7 @@ pub(crate) fn refusal_code(cause: &(dyn std::error::Error + 'static)) -> Option<
 /// non-2xx answer by its status (and its problem type, for a request the
 /// server refused whole), a method error or a refused write by its type
 /// and description.
-pub(crate) fn refusal(cause: &(dyn std::error::Error + 'static)) -> Option<Refusal> {
+pub(crate) fn refusal(cause: &(dyn error::Error + 'static)) -> Option<Refusal> {
     if let Some(err) = cause.downcast_ref::<JmapSetRefusal>() {
         let message = err
             .description
@@ -163,7 +163,7 @@ pub(crate) fn refusal(cause: &(dyn std::error::Error + 'static)) -> Option<Refus
 
 /// The method error of a chain cause: one in the chain, or the one the
 /// typed `ContactCard/query` call holds without naming it as its source.
-fn method_error<'a>(cause: &'a (dyn std::error::Error + 'static)) -> Option<&'a JmapMethodError> {
+fn method_error<'a>(cause: &'a (dyn error::Error + 'static)) -> Option<&'a JmapMethodError> {
     match cause.downcast_ref::<JmapClientError>() {
         Some(JmapClientError::ContactCardQuery(
             JmapContactCardQueryError::QueryMethod(err) | JmapContactCardQueryError::GetMethod(err),
@@ -175,7 +175,7 @@ fn method_error<'a>(cause: &'a (dyn std::error::Error + 'static)) -> Option<&'a 
 
 /// The send error of a chain cause: one met by a typed call, or the one a
 /// raw send ends with, which io-jmap's client wraps transparently.
-fn send_error<'a>(cause: &'a (dyn std::error::Error + 'static)) -> Option<&'a JmapSendError> {
+fn send_error<'a>(cause: &'a (dyn error::Error + 'static)) -> Option<&'a JmapSendError> {
     match cause.downcast_ref::<JmapClientError>() {
         Some(JmapClientError::Send(err)) => Some(err),
         Some(_) => None,
@@ -340,7 +340,7 @@ impl JmapSetError for JmapContactCardCopyItemError {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::{error::code, jmap::error::*};
 
     #[test]
     fn renders_the_type_the_properties_and_the_description() {
@@ -362,12 +362,12 @@ mod tests {
         assert_eq!(format_set_error(&err), ": notFound");
     }
 
-    /// The code a refused write of a card answered `set_error` fails with,
-    /// the error read as io-jmap reads it off the wire.
-    fn card_code(set_error: serde_json::Value) -> Option<ErrorCode> {
-        let err: JmapContactCardSetItemError = serde_json::from_value(set_error).unwrap();
-        let err = super::set_error("ContactCard destroy rejected", &err);
-        crate::error::code(&err)
+    /// The code a refused write of a card fails with, `answer` its SetError
+    /// read as io-jmap reads it off the wire.
+    fn card_code(answer: serde_json::Value) -> Option<ErrorCode> {
+        let err: JmapContactCardSetItemError = serde_json::from_value(answer).unwrap();
+        let err = set_error("ContactCard destroy rejected", &err);
+        code(&err)
     }
 
     #[test]
@@ -387,14 +387,13 @@ mod tests {
     /// An address book a set does not find is no card.
     #[test]
     fn an_address_book_not_found_is_coded_so() {
+        use serde_json::json;
+
         let err: JmapAddressBookSetItemError =
-            serde_json::from_value(serde_json::json!({"type": "notFound"})).unwrap();
+            serde_json::from_value(json!({"type": "notFound"})).unwrap();
         let err = set_error("AddressBook destroy rejected", &err);
 
-        assert_eq!(
-            crate::error::code(&err),
-            Some(ErrorCode::AddressbookNotFound)
-        );
+        assert_eq!(code(&err), Some(ErrorCode::AddressbookNotFound));
         assert_eq!(err.to_string(), "AddressBook destroy rejected: notFound");
     }
 

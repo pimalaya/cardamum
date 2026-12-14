@@ -31,12 +31,12 @@ Each backend sits behind its own cargo feature, and a network backend needs a TL
 | `gpeople`     | io-gpeople (`client`) on the network catalogue: the People API       |
 | `vdir`        | io-vdir (`client`) on the vdir catalogue: the vdir home              |
 | `pimdir`      | io-pimdir: the local pimdir store, its own blocking client           |
-| `rustls-ring` | the default TLS provider, on io-free-hosts alone                     |
-| `rustls-aws`  | Rustls with the aws-lc crypto provider, on io-free-hosts alone       |
-| `native-tls`  | the platform TLS stack, on io-free-hosts alone                       |
+| `rustls-ring` | the default TLS provider, on io-net-std alone                        |
+| `rustls-aws`  | Rustls with the aws-lc crypto provider, on io-net-std alone          |
+| `native-tls`  | the platform TLS stack, on io-net-std alone                          |
 | `vendored`    | SQLite and OpenSSL built from source rather than linked              |
 
-Each backend runs its library's commands on an io-free catalogue declared with `app!` over io-free-hosts' modules (`app.carddav_card_list(&mut session, ..)`): the four network features on src/net.rs, whose net module decides each connection's proxy and TLS, vdir on src/vdir/app.rs, and the configuration loading and the secret commands on src/boot.rs. The protocol crates take their `client` feature alone.
+Each backend runs its library's commands on an io-free catalogue declared with `app!` (`app.carddav_card_list(&mut session, ..)`) over the std host crate of each domain ([pimalaya/io-net-std](https://github.com/pimalaya/io-net-std) and its siblings io-env-std, io-fs-std, io-process-std and io-random-std): the four network features on src/net.rs, whose net module decides each connection's proxy and TLS, vdir on src/vdir/app.rs, and the configuration loading and the secret commands on src/boot.rs. The protocol crates take their `client` feature alone.
 
 The unified client is fully cfg-gated, so a change touching a feature gate or an import is checked against the feature matrix before it lands, the default build hiding what a single-backend build breaks. The CI `features` job runs clippy over every set, each backend alone included; locally:
 

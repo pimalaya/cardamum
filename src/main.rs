@@ -44,8 +44,9 @@
 //! io-msgraph, people over io-gpeople, vdir over io-vdir and pimdir over
 //! io-pimdir, each behind its own cargo feature.
 //!
-//! The catalogues: each declares with io-free's `app!` the io-free-hosts
-//! modules its coroutines run on. [`boot`] loads the configuration and
+//! The catalogues: each declares with io-free's `app!` the std host
+//! modules its coroutines run on (io-net-std, io-env-std, io-fs-std,
+//! io-process-std, io-random-std). [`boot`] loads the configuration and
 //! runs the secret commands before any backend opens; [`net`] serves the
 //! four network backends, each keeping one `App` beside the session state
 //! its library lends to every command (`app.carddav_card_list(&mut

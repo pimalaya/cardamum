@@ -2,7 +2,7 @@
 //!
 //! The io-free catalogue cardamum runs the coroutines of io-http,
 //! io-webdav, io-jmap, io-msgraph and io-gpeople on: its net module
-//! ([`host`]), io-free-hosts' blocking one over real sockets, and the
+//! ([`host`]), io-net-std's blocking one over real sockets, and the
 //! environment, where the system proxy is read.
 //!
 //! Each network backend builds one [`App`] from its block ([`App::build`])
@@ -19,12 +19,13 @@ pub mod host;
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use anyhow::Result;
-use io_free::{buffer::ReadBuffers, net::connect::NetProfile};
-use io_free_hosts::net::{
+use io_free::buffer::ReadBuffers;
+use io_http::rfc9112::read_headers::HTTP_DEFAULT_MAX_HEADERS_LEN;
+use io_net::connect::NetProfile;
+use io_net_std::{
     proxy::NetProxy,
     view::{NetProfileView, NetView},
 };
-use io_http::rfc9112::read_headers::HTTP_DEFAULT_MAX_HEADERS_LEN;
 use pimalaya_config::{
     net::{ProxyConfig, TlsConfig, profile_view},
     secret::SecretResolver,
@@ -35,7 +36,7 @@ use crate::http_script::Script;
 
 io_free::app! {
     net: crate::net::host;
-    env: io_free_hosts::env::std;
+    env: io_env_std;
 }
 
 /// How long a connect, a TLS handshake, a read or a write waits for the
@@ -124,8 +125,7 @@ mod tests {
         time::Duration,
     };
 
-    use io_free::{io::Io, net::NetError, run::Run};
-    use io_free_hosts::net::{proxy::NetProxy, view::NetProfileView};
+    use io_free::{io::Io, run::Run};
     use io_http::{
         client::HttpRun,
         coroutine::{
@@ -135,6 +135,8 @@ mod tests {
         layer::{HttpLayer, http_layer},
         rfc9110::{request::HttpRequest, status::HttpStatusCode},
     };
+    use io_net::NetError;
+    use io_net_std::{proxy::NetProxy, view::NetProfileView};
     use pimalaya_config::{
         command::CommandConfig,
         net::{ProxyConfig, TlsConfig},

@@ -458,7 +458,7 @@ pub(crate) fn check_addressbook_name(name: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use io_free::net::connect::NetEndpoint;
+    use io_net::connect::NetEndpoint;
     use io_webdav::client::WebdavSession;
     use secrecy::SecretString;
     use url::Url;

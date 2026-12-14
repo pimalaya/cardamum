@@ -7,16 +7,17 @@
 use std::path::PathBuf;
 
 use anyhow::Result;
-use io_free::{fs::path::FsPath, run::Run};
-use io_free_hosts::fs::std::fs_path_from_std;
+use io_free::run::Run;
+use io_fs::path::FsPath;
+use io_fs_std::fs_path_from_std;
 use pimalaya_config::toml::{self, LoadError};
 
 use crate::config::Config;
 
 io_free::app! {
-    fs: io_free_hosts::fs::std;
-    env: io_free_hosts::env::std;
-    process: io_free_hosts::process::std;
+    fs: io_fs_std;
+    env: io_env_std;
+    process: io_process_std;
 }
 
 impl App<'static> {

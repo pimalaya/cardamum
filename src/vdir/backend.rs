@@ -5,7 +5,7 @@
 //! configured home directory.
 
 use anyhow::{Error, Result, anyhow, bail};
-use io_free::fs::FsError;
+use io_fs::FsError;
 use io_vdir::{
     client::{VdirRun, error::VdirClientError},
     collection::VdirCollection,

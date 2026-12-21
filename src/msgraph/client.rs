@@ -8,12 +8,15 @@
 use core::error::Error;
 
 use io_free::run::Run;
-use io_msgraph::v1::{
-    client::MsgraphSession,
-    page::{MsgraphPage, msgraph_page_get},
-    send::{
-        MSGRAPH_API_BASE, MsgraphRequest, MsgraphSendError, MsgraphSendOutput, msgraph_send,
-        path_segment, user_path,
+use io_msgraph::{
+    pim::MsgraphPimConfig,
+    v1::{
+        client::MsgraphSession,
+        page::{MsgraphPage, msgraph_page_get},
+        send::{
+            MSGRAPH_API_BASE, MsgraphRequest, MsgraphSendError, MsgraphSendOutput, msgraph_send,
+            path_segment, user_path,
+        },
     },
 };
 use secrecy::SecretString;
@@ -23,7 +26,7 @@ use url::Url;
 
 use crate::{
     app::App,
-    error::{code::ErrorCode, report::coded_cause},
+    error::{code::ErrorCode, pim, report::coded_cause},
     shared::refusal::Refusal,
 };
 
@@ -119,18 +122,11 @@ fn raw_request(
     }
 }
 
-/// The code of a Graph refusal in an error chain, as neverest reads it:
-/// Graph's `ErrorQuotaExceeded` or a 507 is `quota-exceeded`, a 429
-/// `rate-limited`, a 403 `permission-denied`.
+/// The code of a Graph failure in an error chain, the one io-msgraph's
+/// binding gives a refused capability.
 pub(crate) fn refusal_code(cause: &(dyn Error + 'static)) -> Option<ErrorCode> {
-    let err = cause.downcast_ref::<MsgraphSendError>()?.api()?;
-
-    match (err.status, err.code.as_str()) {
-        (_, "ErrorQuotaExceeded") | (507, _) => Some(ErrorCode::QuotaExceeded),
-        (429, _) => Some(ErrorCode::RateLimited),
-        (403, _) => Some(ErrorCode::PermissionDenied),
-        _ => None,
-    }
+    let err = cause.downcast_ref::<MsgraphSendError>()?;
+    pim::code(MsgraphPimConfig::error_code(err))
 }
 
 /// The refusal of a Graph error in a chain, for the `msgraph` commands:

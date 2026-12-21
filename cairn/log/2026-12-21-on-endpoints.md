@@ -21,7 +21,7 @@ Cardamum runs its unified and raw commands on io-pim's endpoints over the backen
 
 - The configuration is read again after a failure and not while everything succeeds. Reading it at each raw line, as v1 did, would run the secret commands and connect as often as v1.
 - A property too long for Microsoft Graph, which the binding reports and v1 did not, goes to the log at debug.
-- io-msgraph and io-gpeople give a raw command no static reader of an error's code, where io-webdav has `CarddavPimConfig::error_code`: src/msgraph/client.rs keeps a table of its own and src/gpeople/client.rs asks a throwaway `GpeoplePimConfig`.
+- A raw command on CardDAV, Graph or People takes its code from its binding (`CarddavPimConfig::error_code`, `MsgraphPimConfig::error_code`, `GpeoplePimConfig::error_code`), the same as v1's: src/msgraph/client.rs and src/gpeople/client.rs hold no table of their own.
 
 ## Checks
 
@@ -35,6 +35,6 @@ Cardamum runs its unified and raw commands on io-pim's endpoints over the backen
 ## Left open
 
 - The git pins of the family, which Cargo.toml patches by path, the push and the live suites, waiting on the owner's grant.
-- The contacts case of io-jmap's Fastmail suite.
+- The first run of io-jmap's `fastmail_contacts`, by its CI.
 
 Capabilities moved: [backends](../spec/backends.md) (the contract in place of the adapters, "A session keeps its connections and drops them on a failure" added), [commands](../spec/commands.md) (`account check`, `account capability`, the dispatch), [config](../spec/config.md) (one memo per session), [packaging](../spec/packaging.md) (features, the one catalogue, the tests), [projection](../spec/projection.md) and [repl](../spec/repl.md). The visible changes are in the change's delta.md.

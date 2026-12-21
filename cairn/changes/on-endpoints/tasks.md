@@ -43,7 +43,7 @@ The others, unified and raw, their part of the oracle after each:
 
 - [x] pimdir: account by domain, `pim` split by domain (io-maildir and io-mbox adjusted), `card_search`, queue commands kept (2026-12-21)
 - [x] vdir (2026-12-21)
-- [ ] JMAP, the version digest identical to v1: done; contacts added to io-jmap's Fastmail suite: not there yet
+- [x] JMAP, the version digest identical to v1; contacts added to io-jmap's Fastmail suite, `fastmail_contacts` in its tests/pim.rs, not run yet (2026-12-21)
 - [x] Graph (2026-12-21)
 - [x] People (2026-12-21)
 - [x] src/shared/client.rs and the emptied adapters deleted (2026-12-21)

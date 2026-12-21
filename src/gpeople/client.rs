@@ -16,7 +16,6 @@ use io_gpeople::{
     },
 };
 use io_http::rfc9110::request::HttpRequest;
-use io_net::connect::NetProfile;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use url::Url;
@@ -80,16 +79,11 @@ fn raw_url(collection: &str, id: &str, pairs: &[(&str, String)]) -> Result<Url, 
     Ok(url)
 }
 
-/// The code of a People refusal in an error chain, the one io-gpeople's
+/// The code of a People failure in an error chain, the one io-gpeople's
 /// binding gives a refused capability.
 pub(crate) fn refusal_code(cause: &(dyn Error + 'static)) -> Option<ErrorCode> {
-    let err = cause.downcast_ref::<GpeopleSendError>()?.api()?;
-    let err = GpeopleSendError::Api(Box::new(err.clone()));
-    let config = GpeoplePimConfig {
-        alpn: Vec::new(),
-        profile: NetProfile::default(),
-    };
-    pim::code(config.error(err).code)
+    let err = cause.downcast_ref::<GpeopleSendError>()?;
+    pim::code(GpeoplePimConfig::error_code(err))
 }
 
 /// The refusal of a People error in a chain, for the `gpeople` commands:

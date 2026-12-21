@@ -1,6 +1,6 @@
 //! # JMAP client
 //!
-//! The network catalogue beside io-jmap's [`JmapClientState`], built from
+//! The catalogue beside io-jmap's [`JmapClientState`], built from
 //! the account's `[jmap]` block, the session already discovered: every
 //! command runs on the catalogue, lent the state.
 
@@ -10,9 +10,13 @@ use pimalaya_config::secret::SecretResolver;
 use url::Url;
 
 use crate::{
-    config::{AccountConfig, JmapConfig, parse_server, parse_url},
+    app::App,
+    config::{
+        AccountConfig, JmapConfig,
+        net::{JMAP_PROFILE, base, endpoint_add},
+        parse_server, parse_url,
+    },
     jmap::backend::jmap_http_auth,
-    net::App,
 };
 
 /// A JMAP client with a live session.
@@ -30,11 +34,14 @@ impl JmapClient {
     /// `server`, a base URL for `/.well-known/jmap` discovery or a direct
     /// session endpoint.
     pub fn open(config: JmapConfig, resolver: &mut SecretResolver) -> Result<Self> {
-        let http_auth = jmap_http_auth(config.auth, resolver)?;
+        let mut app = App::open(base());
+        let http_auth = jmap_http_auth(config.auth, &mut app, resolver)?;
         let url = parse_jmap_server(&config.server)?;
-        let mut app = App::build(&config.tls, config.proxy.as_ref(), resolver)?;
+        let proxy = config.proxy.as_ref();
+        endpoint_add(&mut app, JMAP_PROFILE, &config.tls, proxy, resolver)?;
 
         let mut state = JmapClientState::new(http_auth);
+        state.profile = JMAP_PROFILE;
         state.http.alpn = config.alpn;
         app.jmap_session_get(&mut state, &url)?;
 

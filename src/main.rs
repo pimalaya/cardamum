@@ -44,14 +44,14 @@
 //! io-msgraph, people over io-gpeople, vdir over io-vdir and pimdir over
 //! io-pimdir, each behind its own cargo feature.
 //!
-//! The catalogues: each declares with io-free's `app!` the std host
-//! modules its coroutines run on (io-net-std, io-env-std, io-fs-std,
-//! io-process-std, io-random-std). [`boot`] loads the configuration and
-//! runs the secret commands before any backend opens; [`net`] serves the
-//! four network backends, each keeping one `App` beside the session state
-//! its library lends to every command (`app.carddav_card_list(&mut
-//! session, ..)`); [`vdir::app`] serves io-vdir's filesystem and random
-//! requests. io-pimdir's blocking client does its own I/O, as before.
+//! The catalogue: [`app`] declares with io-free's `app!` the std host
+//! modules every coroutine runs on (io-net-std, io-env-std, io-fs-std,
+//! io-process-std, io-random-std): the configuration loader, the secret
+//! commands, vdir and the four network backends. Each of these keeps one
+//! `App` beside the session state its library lends to every command
+//! (`app.carddav_card_list(&mut session, ..)`), connecting with the
+//! profile `config::net` adds when the backend is first used. io-pimdir's
+//! blocking client does its own I/O.
 //!
 //! The cross-backend layer is owned here, not by a per-domain
 //! aggregator crate, per the org's aggregator-retirement decision: the
@@ -78,8 +78,8 @@
 //! under cairn/spec, one file per capability.
 
 mod account;
+mod app;
 mod backend;
-mod boot;
 mod capability;
 #[cfg(feature = "carddav")]
 mod carddav;
@@ -94,13 +94,6 @@ mod json_schema;
 mod mcp;
 #[cfg(feature = "msgraph")]
 mod msgraph;
-#[cfg(any(
-    feature = "carddav",
-    feature = "gpeople",
-    feature = "jmap",
-    feature = "msgraph"
-))]
-mod net;
 #[cfg(feature = "pimdir")]
 mod pimdir;
 mod repl;
@@ -125,6 +118,7 @@ use simd_cpu::SimdCpu;
 
 use crate::{
     cli::Cli,
+    config::Config,
     error::ErrorCode,
     session::{Session, SessionAccount},
 };
@@ -166,7 +160,7 @@ fn execute(cli: Cli, printer: &mut StdoutPrinter) -> Result<()> {
 
     let Some(cmd) = cli.cmd else {
         let config_missing = || {
-            let config = boot::load(account.config_paths);
+            let config = Config::load(account.config_paths);
             config.err().filter(|err| err.is::<ConfigMissingError>())
         };
         return meet_bare_invocation(printer, Cli::command(), config_missing);

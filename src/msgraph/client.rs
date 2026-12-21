@@ -1,6 +1,6 @@
 //! # Microsoft Graph client
 //!
-//! The network catalogue beside io-msgraph's [`MsgraphSession`], built from
+//! The catalogue beside io-msgraph's [`MsgraphSession`], built from
 //! the account's `[msgraph]` block: every command runs on the catalogue,
 //! lent the session, which holds the credential and the mailbox owner.
 
@@ -23,10 +23,12 @@ use serde_json::Value;
 use url::Url;
 
 use crate::{
-    boot,
-    config::{AccountConfig, MsgraphConfig},
+    app::App,
+    config::{
+        AccountConfig, MsgraphConfig,
+        net::{MSGRAPH_PROFILE, base, endpoint_add},
+    },
     error::{ErrorCode, coded_cause},
-    net::App,
     shared::refusal::Refusal,
 };
 
@@ -44,11 +46,14 @@ impl MsgraphClient {
     /// through `resolver` first. The connection opens at the first
     /// request.
     pub fn open(config: MsgraphConfig, resolver: &mut SecretResolver) -> Result<Self> {
-        let token = boot::secret(resolver, &config.auth.token)?;
-        let app = App::build(&config.tls, config.proxy.as_ref(), resolver)?;
+        let mut app = App::open(base());
+        let token = app.run(|io| resolver.resolve(io, &config.auth.token))?;
+        let proxy = config.proxy.as_ref();
+        endpoint_add(&mut app, MSGRAPH_PROFILE, &config.tls, proxy, resolver)?;
 
         let http_auth = SecretString::from(format!("Bearer {}", token.expose_secret()));
         let mut session = MsgraphSession::new(http_auth);
+        session.profile = MSGRAPH_PROFILE;
         session.user_id = config.user_id;
         session.layer.alpn = config.alpn;
 

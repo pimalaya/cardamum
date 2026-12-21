@@ -1,6 +1,6 @@
 //! # CardDAV client
 //!
-//! The network catalogue beside io-webdav's [`WebdavSession`], built from
+//! The catalogue beside io-webdav's [`WebdavSession`], built from
 //! the account's `[carddav]` block: every command runs on the catalogue,
 //! lent the session.
 //!
@@ -34,10 +34,13 @@ use secrecy::{ExposeSecret, SecretString};
 use url::Url;
 
 use crate::{
-    boot,
-    config::{AccountConfig, CarddavAuthConfig, CarddavConfig, parse_url},
+    app::App,
+    config::{
+        AccountConfig, CarddavAuthConfig, CarddavConfig,
+        net::{CARDDAV_PROFILE, base, endpoint_add},
+        parse_url,
+    },
     error::{self, ErrorCode, coded_cause},
-    net::App,
     shared::refusal::Refusal,
 };
 
@@ -84,11 +87,13 @@ pub fn open_carddav_client(
         auth,
     } = config;
 
-    let http_auth = build_auth(auth, resolver)?;
-    let app = App::build(&tls, proxy.as_ref(), resolver)?;
+    let mut app = App::open(base());
+    let http_auth = build_auth(auth, &mut app, resolver)?;
+    endpoint_add(&mut app, CARDDAV_PROFILE, &tls, proxy.as_ref(), resolver)?;
 
     if let Some(home) = home {
         let mut session = WebdavSession::new(home.clone(), http_auth);
+        session.profile = CARDDAV_PROFILE;
         session.addressbook_home_set = Some(home);
         session.layer.alpn = alpn;
         return Ok(CarddavClient { app, session });
@@ -97,6 +102,7 @@ pub fn open_carddav_client(
     let server = server.ok_or_else(|| anyhow!("CardDAV config needs `server` or `home`"))?;
     let server = parse_carddav_server(&server)?;
     let mut session = WebdavSession::new(server.clone(), http_auth);
+    session.profile = CARDDAV_PROFILE;
     session.layer.alpn = alpn;
     let mut client = CarddavClient { app, session };
 
@@ -258,21 +264,22 @@ pub fn parse_carddav_server(server: &str) -> Result<Url> {
 /// Resolves the configured credential into the `Authorization` header
 /// value every request carries, none for `auth = "none"`.
 ///
-/// The credential goes through `resolver`, so a command it already
-/// spawned for this account is not run again.
+/// The credential goes through `resolver`, its command run on `app`, so a
+/// command it already spawned for this account is not run again.
 fn build_auth(
     auth: CarddavAuthConfig,
+    app: &mut App<'static>,
     resolver: &mut SecretResolver,
 ) -> Result<Option<SecretString>> {
     Ok(match auth {
         CarddavAuthConfig::None => None,
         CarddavAuthConfig::Basic { username, password } => {
-            let password = boot::secret(resolver, &password)?;
+            let password = app.run(|io| resolver.resolve(io, &password))?;
             let basic = HttpAuthBasic::new(username, password)?;
             Some(basic.to_authorization().into())
         }
         CarddavAuthConfig::Bearer { token } => {
-            let token = boot::secret(resolver, &token)?;
+            let token = app.run(|io| resolver.resolve(io, &token))?;
             let bearer = HttpAuthBearer::new(token.expose_secret());
             Some(bearer.to_authorization().into())
         }

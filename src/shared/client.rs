@@ -152,7 +152,7 @@ enum BackendConfig {
 /// The active backend of an [`AddressbookClient`].
 enum BackendClient {
     #[cfg(feature = "vdir")]
-    Vdir(VdirBackend),
+    Vdir(Box<VdirBackend>),
     #[cfg(feature = "pimdir")]
     Pimdir(Box<PimdirBackend>),
     #[cfg(feature = "carddav")]
@@ -388,7 +388,10 @@ impl BackendConfig {
             )))]
             Self::Unused(never) => match *never {},
             #[cfg(feature = "vdir")]
-            Self::Vdir(config) => Ok(BackendClient::Vdir(VdirBackend::new(config.clone()))),
+            Self::Vdir(config) => {
+                let client = VdirBackend::new(config.clone());
+                Ok(BackendClient::Vdir(Box::new(client)))
+            }
             #[cfg(feature = "pimdir")]
             Self::Pimdir(config) => {
                 let client = PimdirBackend::new(config.clone())?;

@@ -45,7 +45,7 @@ use crate::config::PimdirConfig;
 use crate::config::VdirConfig;
 use crate::{
     backend::{Backend, NAMES, is_built, not_built},
-    boot,
+    config::Config,
     error::{self, ErrorCode},
 };
 
@@ -86,7 +86,7 @@ impl AccountCheckCommand {
         account_name: Option<&str>,
         backend: Backend,
     ) -> Result<()> {
-        let mut config = boot::load(config_paths)?;
+        let mut config = Config::load(config_paths)?;
         let (name, account_config) = config.take_account(account_name)?;
 
         let mut report = AccountCheck {

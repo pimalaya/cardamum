@@ -1,6 +1,6 @@
 //! # Vdir client
 //!
-//! The vdir catalogue beside the root of the store, resolving collection
+//! The catalogue beside the root of the store, resolving collection
 //! names to their paths under it.
 
 use core::error::Error;
@@ -22,9 +22,9 @@ use io_vdir::{
 use pimalaya_cli::error::CodedError;
 
 use crate::{
+    app::App,
     config::{AccountConfig, VdirConfig},
     error::ErrorCode,
-    vdir::app::App,
 };
 
 /// The vdir client a command runs against.
@@ -40,7 +40,7 @@ impl VdirClient {
     /// is read yet.
     pub fn new(config: VdirConfig) -> Self {
         Self {
-            app: App::new(&()),
+            app: App::local(),
             root: VdirPath::from(config.root),
         }
     }

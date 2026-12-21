@@ -6,12 +6,15 @@
 //! The reference document, key by key, is config.sample.toml. The TLS and
 //! proxy tables are pimalaya-config's, shared by the family's binaries.
 
-use std::collections::HashMap;
-#[cfg(feature = "pimdir")]
-use std::path::PathBuf;
+#[cfg(network)]
+pub mod net;
+
+use std::{collections::HashMap, path::PathBuf};
 
 #[cfg(any(feature = "carddav", feature = "jmap"))]
 use anyhow::{Result, bail};
+use io_free::run::Run;
+use io_fs_std::fs_path_from_std;
 #[cfg(any(
     feature = "carddav",
     feature = "jmap",
@@ -29,7 +32,7 @@ use pimalaya_config::shell::expanded;
 use pimalaya_config::{
     command::CommandConfig,
     net::{ProxyConfig, TlsConfig},
-    toml::TomlConfig,
+    toml::{LoadError, TomlConfig, load},
 };
 use serde::Deserialize;
 #[cfg(not(all(
@@ -46,7 +49,7 @@ use serde::{Deserializer, de::Error as _};
 #[cfg(any(feature = "carddav", feature = "jmap"))]
 use url::{ParseError, Url};
 
-use crate::backend::NAMES;
+use crate::{app::App, backend::NAMES};
 
 /// The whole configuration file: the options shared by every account,
 /// then the accounts themselves, refusing a key it does not know.
@@ -61,6 +64,23 @@ pub struct Config {
     pub card: CardConfig,
     /// The accounts, keyed by their `[accounts.<name>]` table name.
     pub accounts: HashMap<String, AccountConfig>,
+}
+
+impl Config {
+    /// Loads the configuration from `paths`, else from the default ones.
+    ///
+    /// A missing configuration fails with the loader's
+    /// [`ConfigMissingError`](pimalaya_config::toml::ConfigMissingError)
+    /// itself, which main meets with the welcome.
+    pub fn load(paths: &[PathBuf]) -> anyhow::Result<Self> {
+        let paths: Vec<_> = paths.iter().map(|path| fs_path_from_std(path)).collect();
+        let mut app = App::local();
+
+        app.run(|io| load(io, &paths)).map_err(|err| match err {
+            LoadError::Missing(err) => err.into(),
+            err => err.into(),
+        })
+    }
 }
 
 impl TomlConfig for Config {
@@ -588,14 +608,14 @@ mod tests {
 
     use tempfile::NamedTempFile;
 
-    use crate::{boot, config::Config};
+    use crate::config::Config;
 
     /// Loads `text` through the loader `-c` uses, which expands the paths
     /// and the variables a marked field holds.
     fn load(text: &str) -> anyhow::Result<Config> {
         let mut file = NamedTempFile::new().unwrap();
         file.write_all(text.as_bytes()).unwrap();
-        boot::load(&[file.path().to_path_buf()])
+        Config::load(&[file.path().to_path_buf()])
     }
 
     /// A `-c` path that is not UTF-8 reaches the filesystem as spelled,
@@ -609,7 +629,7 @@ mod tests {
         let path = dir.path().join(OsStr::from_bytes(b"config-\xff.toml"));
         fs::write(&path, "[accounts.a]\n").unwrap();
 
-        let config = boot::load(&[path]).unwrap();
+        let config = Config::load(&[path]).unwrap();
         assert!(config.accounts.contains_key("a"));
     }
 

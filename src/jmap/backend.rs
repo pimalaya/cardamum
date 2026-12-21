@@ -49,7 +49,7 @@ use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Map, Value};
 
 use crate::{
-    boot,
+    app::App,
     config::{JmapAuthConfig, JmapConfig},
     error::{self, ErrorCode},
     jmap::{
@@ -661,20 +661,21 @@ const SERVER: &str = "the JMAP server";
 
 /// Renders a [`JmapAuthConfig`] as the `Authorization` header value.
 ///
-/// The credential goes through `resolver`, so a command it already
-/// spawned for this account is not run again.
+/// The credential goes through `resolver`, its command run on `app`, so a
+/// command it already spawned for this account is not run again.
 pub fn jmap_http_auth(
     config: JmapAuthConfig,
+    app: &mut App<'static>,
     resolver: &mut SecretResolver,
 ) -> Result<SecretString> {
     match config {
-        JmapAuthConfig::Header(header) => Ok(boot::secret(resolver, &header)?),
+        JmapAuthConfig::Header(header) => Ok(app.run(|io| resolver.resolve(io, &header))?),
         JmapAuthConfig::Bearer { token } => {
-            let token = boot::secret(resolver, &token)?;
+            let token = app.run(|io| resolver.resolve(io, &token))?;
             Ok(format!("Bearer {}", token.expose_secret()).into())
         }
         JmapAuthConfig::Basic { username, password } => {
-            let password = boot::secret(resolver, &password)?;
+            let password = app.run(|io| resolver.resolve(io, &password))?;
             let creds = format!("{}:{}", username, password.expose_secret());
             let mut encoded = Vec::new();
             Base64Codec::default().encode_vec(creds.as_bytes(), &mut encoded);
@@ -829,6 +830,7 @@ mod tests {
     use serde_json::{Map, Value, json};
 
     use crate::{
+        app::App,
         config::JmapAuthConfig,
         error::{self, ErrorCode},
         jmap::{
@@ -1101,7 +1103,7 @@ mod tests {
             username: String::from("user"),
             password: Secret::Raw(SecretString::from("pa\u{e9}ss")),
         };
-        let header = jmap_http_auth(auth, &mut SecretResolver::new()).unwrap();
+        let header = jmap_http_auth(auth, &mut App::local(), &mut SecretResolver::new()).unwrap();
         assert_eq!(header.expose_secret(), "Basic dXNlcjpwYcOpc3M=");
     }
 

@@ -1,6 +1,6 @@
 //! # People client
 //!
-//! The network catalogue beside io-gpeople's [`GpeopleSession`], built from
+//! The catalogue beside io-gpeople's [`GpeopleSession`], built from
 //! the account's `[gpeople]` block: every command runs on the catalogue,
 //! lent the session, which holds the credential.
 
@@ -20,10 +20,12 @@ use serde_json::Value;
 use url::Url;
 
 use crate::{
-    boot,
-    config::{AccountConfig, GpeopleConfig},
+    app::App,
+    config::{
+        AccountConfig, GpeopleConfig,
+        net::{GPEOPLE_PROFILE, base, endpoint_add},
+    },
     error::{ErrorCode, coded_cause},
-    net::App,
     shared::refusal::Refusal,
 };
 
@@ -40,11 +42,14 @@ impl GpeopleClient {
     /// through `resolver` first. The connection opens at the first
     /// request.
     pub fn open(config: GpeopleConfig, resolver: &mut SecretResolver) -> Result<Self> {
-        let token = boot::secret(resolver, &config.auth.token)?;
-        let app = App::build(&config.tls, config.proxy.as_ref(), resolver)?;
+        let mut app = App::open(base());
+        let token = app.run(|io| resolver.resolve(io, &config.auth.token))?;
+        let proxy = config.proxy.as_ref();
+        endpoint_add(&mut app, GPEOPLE_PROFILE, &config.tls, proxy, resolver)?;
 
         let http_auth = SecretString::from(format!("Bearer {}", token.expose_secret()));
         let mut session = GpeopleSession::new(http_auth);
+        session.profile = GPEOPLE_PROFILE;
         session.layer.alpn = config.alpn;
 
         Ok(Self { app, session })

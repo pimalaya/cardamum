@@ -6,12 +6,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
-#[cfg(any(
-    feature = "carddav",
-    feature = "jmap",
-    feature = "msgraph",
-    feature = "gpeople"
-))]
+#[cfg(network)]
 use clap::Command as ClapCommand;
 use clap::{CommandFactory, Parser, Subcommand};
 use pimalaya_cli::{
@@ -30,10 +25,9 @@ use pimalaya_cli::{
 use pimalaya_config::toml::{ConfigMissingError, TomlConfig};
 
 #[cfg(feature = "carddav")]
-use crate::carddav::{
-    cli::CarddavCommand,
-    client::{build_carddav_client, unauthenticated},
-};
+use crate::carddav::{cli::CarddavCommand, client::CarddavClient};
+#[cfg(feature = "carddav")]
+use crate::client::{endpoint, opened};
 #[cfg(feature = "gpeople")]
 use crate::gpeople::{cli::GpeopleCommand, client::build_gpeople_client};
 #[cfg(feature = "jmap")]
@@ -46,7 +40,7 @@ use crate::{
     account::cli::AccountCommand,
     backend::{self, Backend},
     config::{AccountConfig, Config},
-    error::{self, ErrorCode},
+    error::{code::ErrorCode, report::code},
     json_schema,
     mcp::McpCommand,
     repl::ReplCommand,
@@ -179,33 +173,31 @@ impl Command {
     /// commands resolve and whose unified client the unified ones keep.
     ///
     /// A failure carries the code a typed error of its chain names
-    /// ([`with_code`] over [`error::code`]), in the failure object as in a
+    /// ([`with_code`] over [`code`]), in the failure object as in a
     /// session.
     pub fn execute(self, printer: &mut impl Printer, session: &mut Session) -> Result<()> {
         self.dispatch(printer, session)
-            .map_err(|err| with_code(err, error::code))
+            .map_err(|err| with_code(err, code))
     }
 
     /// Runs the command, its failure as the backend returned it.
     fn dispatch(self, printer: &mut impl Printer, session: &mut Session) -> Result<()> {
-        let account = session.account;
-        let (config_paths, account_name) = (account.config_paths, account.name);
+        let source = &session.source;
+        let (config_paths, account_name) = (source.config_paths, source.name);
 
         match self {
-            Self::Addressbook(cmd) => {
-                session.run_unified(printer, |p, client| cmd.execute(p, client))
-            }
+            Self::Addressbook(cmd) => session.run_unified(|client| cmd.execute(printer, client)),
             Self::Card(cmd) => cmd.execute(printer, session),
 
             #[cfg(feature = "carddav")]
             Self::Carddav(cmd) => {
-                let (_, name, account_config) = resolve_account(config_paths, account_name)?;
+                session.source.load()?;
                 cmd.check()?;
-                let carddav = account_config.carddav.as_ref();
-                let auth = carddav.map(|c| c.auth.clone()).unwrap_or_default();
-                build_carddav_client(name, account_config)
-                    .and_then(|client| cmd.execute(printer, client))
-                    .map_err(|err| unauthenticated(err, &auth))
+                session.run_raw(Backend::Carddav, |client| {
+                    let session = opened(endpoint!(client, Carddav)?)?;
+                    let app = &mut client.app;
+                    cmd.execute(printer, CarddavClient { app, session })
+                })
             }
             #[cfg(feature = "jmap")]
             Self::Jmap(cmd) => {
@@ -240,7 +232,7 @@ impl Command {
                 cmd.execute(printer, client)
             }
 
-            Self::Account(cmd) => cmd.execute(printer, config_paths, account_name, account.backend),
+            Self::Account(cmd) => cmd.execute(printer, config_paths, account_name, session.backend),
             Self::Repl(cmd) => cmd.execute(&*printer, session),
             Self::Mcp(cmd) => {
                 // NOTE: stdout carries protocol messages only, so a failure
@@ -248,9 +240,7 @@ impl Command {
                 match cmd.execute(session) {
                     Err(err) if err.is::<ConfigMissingError>() && is_wanted(&*printer) => Err(err),
                     result => {
-                        exit_on_failure::<ErrorCode, _>(
-                            result.map_err(|err| with_code(err, error::code)),
-                        );
+                        exit_on_failure::<ErrorCode, _>(result.map_err(|err| with_code(err, code)));
                         Ok(())
                     }
                 }
@@ -263,23 +253,13 @@ impl Command {
 }
 
 /// What exit status 3 means, under the help of every protocol command.
-#[cfg(any(
-    feature = "carddav",
-    feature = "jmap",
-    feature = "msgraph",
-    feature = "gpeople"
-))]
+#[cfg(network)]
 const PROTOCOL_EXIT: &str =
     "Exit status 3: the server refused the request, its answer printed as the result.";
 
 /// Gives `cmd` and every command under it the meaning of exit status 3,
 /// which a protocol command exits with when the server refuses it.
-#[cfg(any(
-    feature = "carddav",
-    feature = "jmap",
-    feature = "msgraph",
-    feature = "gpeople"
-))]
+#[cfg(network)]
 fn protocol_exit(cmd: ClapCommand) -> ClapCommand {
     cmd.mut_subcommands(protocol_exit)
         .after_long_help(PROTOCOL_EXIT)

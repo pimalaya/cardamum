@@ -2,7 +2,7 @@
 //!
 //! Cardamum's catalogue: the std host of each domain every backend runs
 //! its coroutines on. The net module comes with a network backend, the
-//! random one with vdir, which alone asks it.
+//! random one with CardDAV and vdir, which name the cards they create.
 //!
 //! A network backend opens its [`App`] over the deadlines of
 //! `crate::config::net`, adds its profile when it connects, and keeps the
@@ -29,7 +29,7 @@ app! {
     env: io_env_std;
     fs: io_fs_std;
     process: io_process_std;
-    #[cfg(feature = "vdir")]
+    #[cfg(any(feature = "carddav", feature = "vdir"))]
     random: io_random_std;
 }
 

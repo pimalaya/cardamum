@@ -27,8 +27,8 @@ use crate::carddav::client::CarddavClient;
 pub struct CarddavDiscoverCommand;
 
 impl CarddavDiscoverCommand {
-    pub fn execute(self, printer: &mut impl Printer, mut client: CarddavClient) -> Result<()> {
-        let CarddavClient { app, session } = &mut client;
+    pub fn execute(self, printer: &mut impl Printer, client: CarddavClient) -> Result<()> {
+        let CarddavClient { app, session } = client;
         let server = session.base_url.to_string();
         let principal = app
             .webdav_current_user_principal(session)

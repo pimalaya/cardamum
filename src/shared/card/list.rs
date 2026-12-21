@@ -7,6 +7,7 @@ use std::fmt;
 
 use anyhow::Result;
 use clap::Parser;
+use io_pim::capability::PimCapability;
 use pimalaya_cli::{
     clap::args::PageTokenArg,
     listing::{Listing, ListingPage},
@@ -18,12 +19,14 @@ use serde::Serialize;
 
 use crate::{
     backend::Backend,
-    capability::Capability,
-    error::{ItemError, page_token_invalid, partial_when},
+    client::Client,
+    error::{
+        code::page_token_invalid,
+        item::{ItemError, partial_when},
+    },
     shared::{
         arg::AddressbookIdArg,
         card::{Card, project::CardFields},
-        client::AddressbookClient,
     },
 };
 
@@ -58,8 +61,8 @@ pub struct CardListCommand {
 }
 
 impl CardListCommand {
-    pub fn execute(self, printer: &mut impl Printer, client: &mut AddressbookClient) -> Result<()> {
-        client.require(&[Capability::CardList])?;
+    pub fn execute(self, printer: &mut impl Printer, client: &mut Client) -> Result<()> {
+        client.require(&[PimCapability::CardList])?;
         let addressbook_id = client.account.addressbook_id(self.addressbook.id)?;
         let page = match &self.page_token.token {
             Some(token) => token.parse().map_err(|_| page_token_invalid(token))?,
@@ -70,11 +73,11 @@ impl CardListCommand {
             .page_size
             .unwrap_or(client.account.cards_list_page_size());
         let page_size = Some(page_size).filter(|size| *size > 0);
-        let listing = client.list_cards(&addressbook_id, Some(page), page_size)?;
+        let listing = client.list_cards(&addressbook_id, page, page_size)?;
 
         let output = CardListOutput {
             account: client.name.clone(),
-            backend: client.backend(),
+            backend: client.backend,
             addressbook: addressbook_id,
             page: page_size.map(|_| page),
             page_size,
@@ -277,14 +280,14 @@ Page:         3, empty
     fn the_errors_print_last_after_one_blank_line() {
         use anyhow::anyhow;
 
-        use crate::{error, shared::client::unreadable};
+        use crate::{error::item::unreadable_card, shared::card::page::unreadable};
 
         // NOTE: a card in `errors` is never among the cards, so no row of
         // empty cells stands for it.
         let mut output = output();
         output.errors = vec![
-            error::unreadable_card(Some("bad"), unreadable(b"not a card").unwrap()),
-            error::ItemError::new(Some("42"), &anyhow!("Gone")),
+            unreadable_card(Some("bad"), unreadable(b"not a card").unwrap()),
+            ItemError::new(Some("42"), &anyhow!("Gone")),
         ];
 
         let expected = "\

@@ -7,14 +7,14 @@ use std::fmt;
 
 use anyhow::Result;
 use clap::Parser;
+use io_pim::capability::PimCapability;
 use pimalaya_cli::{listing::Listing, printer::Printer, sanitize};
 use schemars::JsonSchema;
 use serde::Serialize;
 
 use crate::backend::Backend;
-use crate::capability::Capability;
-use crate::error::{ItemError, partial_when};
-use crate::shared::{addressbook::Addressbook, client::AddressbookClient};
+use crate::error::item::{ItemError, partial_when};
+use crate::{client::Client, shared::addressbook::Addressbook};
 
 /// List every addressbook available to the active account.
 ///
@@ -31,13 +31,13 @@ use crate::shared::{addressbook::Addressbook, client::AddressbookClient};
 pub struct AddressbookListCommand;
 
 impl AddressbookListCommand {
-    pub fn execute(self, printer: &mut impl Printer, client: &mut AddressbookClient) -> Result<()> {
-        client.require(&[Capability::AddressbookList])?;
+    pub fn execute(self, printer: &mut impl Printer, client: &mut Client) -> Result<()> {
+        client.require(&[PimCapability::AddressbookList])?;
         let addressbooks = client.list_addressbooks()?;
 
         let output = AddressbookListOutput {
             account: client.name.clone(),
-            backend: client.backend(),
+            backend: client.backend,
             rows: addressbooks.into_iter().map(From::from).collect(),
             errors: Vec::new(),
         };

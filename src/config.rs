@@ -8,6 +8,7 @@
 
 #[cfg(network)]
 pub mod net;
+pub mod pim;
 
 use std::{collections::HashMap, path::PathBuf};
 
@@ -15,12 +16,7 @@ use std::{collections::HashMap, path::PathBuf};
 use anyhow::{Result, bail};
 use io_free::run::Run;
 use io_fs_std::fs_path_from_std;
-#[cfg(any(
-    feature = "carddav",
-    feature = "jmap",
-    feature = "msgraph",
-    feature = "gpeople"
-))]
+#[cfg(network)]
 use pimalaya_config::secret::Secret;
 #[cfg(any(
     feature = "vdir",
@@ -102,12 +98,7 @@ impl TomlConfig for Config {
     fn take_named_account(&mut self, name: &str) -> Option<(String, Self::Account)> {
         let entry = self.accounts.remove_entry(name);
 
-        #[cfg(any(
-            feature = "carddav",
-            feature = "jmap",
-            feature = "msgraph",
-            feature = "gpeople"
-        ))]
+        #[cfg(network)]
         let entry = entry.map(|(name, mut account)| {
             account.inherit_proxy();
             account.inherit_tls();
@@ -140,12 +131,7 @@ impl AccountConfig {
 
     /// Hands the account proxy to every network backend naming none of
     /// its own.
-    #[cfg(any(
-        feature = "carddav",
-        feature = "jmap",
-        feature = "msgraph",
-        feature = "gpeople"
-    ))]
+    #[cfg(network)]
     fn inherit_proxy(&mut self) {
         let Some(proxy) = &self.proxy else {
             return;
@@ -169,12 +155,7 @@ impl AccountConfig {
 
     /// Hands the account TLS to every network backend, each field its
     /// own `tls` leaves unset taking the account's.
-    #[cfg(any(
-        feature = "carddav",
-        feature = "jmap",
-        feature = "msgraph",
-        feature = "gpeople"
-    ))]
+    #[cfg(network)]
     fn inherit_tls(&mut self) {
         let Some(tls) = &self.tls else {
             return;
@@ -202,7 +183,7 @@ impl AccountConfig {
 /// The block of a backend the build leaves out loads unread, so one file
 /// serves every build, and a command reaching it fails coded
 /// `backend-not-built`.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct AccountConfig {
     /// Whether a command passing no `-a <NAME>` runs against it.
@@ -499,12 +480,7 @@ pub struct GpeopleAuthConfig {
     pub token: Secret,
 }
 
-#[cfg(any(
-    feature = "carddav",
-    feature = "gpeople",
-    feature = "jmap",
-    feature = "msgraph"
-))]
+#[cfg(network)]
 fn default_http_alpn() -> Vec<String> {
     vec![String::from("http/1.1")]
 }
@@ -745,30 +721,23 @@ mod tests {
         assert!(matches!(carddav.auth, CarddavAuthConfig::None));
     }
 
-    /// A CardDAV `server` or `home` whose host is not ASCII is refused,
-    /// the message naming the host and its Punycode form as the way out.
+    /// A CardDAV `home` whose host is not ASCII is refused, the message
+    /// naming the host and its Punycode form as the way out.
     #[cfg(feature = "carddav")]
     #[test]
     fn a_non_ascii_dav_host_names_its_punycode_form() {
-        use crate::{carddav::client::parse_carddav_server, config::CarddavConfig};
+        use crate::config::CarddavConfig;
 
         let hint = "Host `b\u{fc}cher.example` is not ASCII: write it in its Punycode form";
-
-        for server in [
-            "https://b\u{fc}cher.example/dav/",
-            "b\u{fc}cher.example",
-            "b\u{fc}cher.example:8443",
-        ] {
-            let err = parse_carddav_server(server).unwrap_err().to_string();
-            assert!(err.contains(hint), "{server}: {err}");
-        }
 
         let home = "home = \"https://alice@b\u{fc}cher.example:8443/dav/\"";
         let err = toml::from_str::<CarddavConfig>(home).unwrap_err();
         assert!(err.to_string().contains(hint), "{err}");
 
-        let url = parse_carddav_server("https://xn--bcher-kva.example/dav/").unwrap();
-        assert_eq!(url.host_str(), Some("xn--bcher-kva.example"));
+        let home = "home = \"https://xn--bcher-kva.example/dav/\"";
+        let config = toml::from_str::<CarddavConfig>(home).unwrap();
+        let home = config.home.unwrap();
+        assert_eq!(home.host_str(), Some("xn--bcher-kva.example"));
     }
 
     #[cfg(all(feature = "carddav", feature = "jmap"))]

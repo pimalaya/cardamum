@@ -16,11 +16,11 @@ all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
-default = ["rustls-ring", "carddav", "jmap", "msgraph", "gpeople", "vdir", "pimdir", "vendored"]
+default = ["rustls-ring", "carddav", "vendored"]
 native-tls = ["io-net-std?/native-tls"]
 rustls-aws = ["io-net-std?/rustls-aws"]
 rustls-ring = ["io-net-std?/rustls-ring"]
-carddav = ["dep:io-webdav", "dep:io-http", "dep:io-net", "dep:io-net-std", "pimalaya-config/net-std", "dep:io-pimdir", "dep:ariadne", "io-pimdir/contact"]
+carddav = ["dep:io-webdav", "io-pim-backends/carddav", "io-webdav/pim", "dep:io-http", "dep:io-net", "dep:io-net-std", "dep:io-random-std", "pimalaya-config/net-std", "dep:io-pimdir", "dep:ariadne", "io-pimdir/contact"]
 jmap = ["dep:io-jmap", "dep:io-http", "dep:io-net", "dep:io-net-std", "pimalaya-config/net-std", "dep:blake3", "vcard-rs/jscontact", "dep:io-pimdir", "dep:ariadne", "io-pimdir/contact"]
 msgraph = ["dep:io-msgraph", "dep:io-http", "dep:io-net", "dep:io-net-std", "pimalaya-config/net-std", "io-msgraph/vcard", "dep:io-pimdir", "dep:ariadne", "io-pimdir/contact"]
 gpeople = ["dep:io-gpeople", "dep:io-http", "dep:io-net", "dep:io-net-std", "pimalaya-config/net-std", "io-gpeople/vcard", "dep:io-pimdir", "dep:ariadne", "io-pimdir/contact"]
@@ -64,6 +64,8 @@ io-msgraph = { version = "0.11.1", default-features = false, features = ["client
 io-gpeople = { version = "0.9.1", default-features = false, features = ["client"], optional = true }
 io-net = { version = "0.1", default-features = false, optional = true }
 io-net-std = { version = "0.1", default-features = false, optional = true }
+io-pim = { version = "0.1", default-features = false }
+io-pim-backends = { version = "0.1", default-features = false }
 io-pimdir = { version = "1.0.0", default-features = false, optional = true }
 io-process-std = { version = "0.1", default-features = false }
 io-random-std = { version = "0.1", default-features = false, optional = true }
@@ -107,4 +109,5 @@ io-time = { path = "../io-time" }
 io-time-std = { path = "../io-time-std" }
 io-vdir = { path = "../io-vdir" }
 io-webdav = { path = "../io-webdav" }
+pimalaya-cli = { path = "../cli" }
 pimalaya-config = { path = "../config" }

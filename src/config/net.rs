@@ -5,9 +5,12 @@
 //! from its block's `tls` and `proxy` tables by pimalaya-config.
 //!
 //! An `App` starts from [`base`], holding no profile: each network backend
-//! has a profile number of its own, added when the backend is first used
-//! ([`endpoint_add`]) and named by the session its library lends to every
-//! command.
+//! of an account gets a profile number of its own (`crate::config::pim`),
+//! added when a command first reaches it ([`endpoint_add`]).
+//!
+//! A proxy password is resolved as the account secrets are, through
+//! io-pim's [`pim_secret_resolve`] and the session's [`PimMemo`], so a
+//! command an account secret and a proxy secret share runs once.
 
 use std::time::Duration;
 
@@ -15,32 +18,17 @@ use anyhow::Result;
 use io_free::run::Run;
 use io_net::connect::NetProfile;
 use io_net_std::{proxy::NetProxy, view::NetView};
+use io_pim::endpoint::{PimMemo, pim_secret_resolve};
 use pimalaya_config::{
     net::{ProxyConfig, TlsConfig, view::profile_view},
-    secret::SecretResolver,
+    secret::{Secret, SecretResolver},
 };
 
-use crate::app::App;
+use crate::{app::App, error::pim::report};
 
 /// How long a connect, a TLS handshake, a read or a write waits for the
 /// server: one minute, each socket operation its own budget.
 pub const NET_TIMEOUT: Duration = Duration::from_secs(60);
-
-/// The profile the CardDAV backend connects with.
-#[cfg(feature = "carddav")]
-pub const CARDDAV_PROFILE: NetProfile = NetProfile(0);
-
-/// The profile the JMAP backend connects with.
-#[cfg(feature = "jmap")]
-pub const JMAP_PROFILE: NetProfile = NetProfile(1);
-
-/// The profile the Microsoft Graph backend connects with.
-#[cfg(feature = "msgraph")]
-pub const MSGRAPH_PROFILE: NetProfile = NetProfile(2);
-
-/// The profile the Google People backend connects with.
-#[cfg(feature = "gpeople")]
-pub const GPEOPLE_PROFILE: NetProfile = NetProfile(3);
 
 /// The network settings of an `App` holding no profile yet, every socket
 /// operation (a connect, a TLS handshake, a read, a write) waiting
@@ -61,27 +49,30 @@ pub fn base() -> NetView {
 ///
 /// An absent proxy reads the environment's at each connection. Nothing
 /// connects yet. The proxy URL is checked first, a refused one failing
-/// with its reason as the error itself, then the proxy password is
-/// resolved through `secrets`, beside a username alone, so no command
-/// runs for a table refused anyway.
+/// with its reason as the error itself, then the proxy password is read
+/// from `memo` or resolved on `app` and kept there, beside a username
+/// alone, so no command runs for a table refused anyway.
 pub fn endpoint_add(
     app: &mut App<'static>,
     profile: NetProfile,
     tls: &TlsConfig,
     proxy: Option<&ProxyConfig>,
-    secrets: &mut SecretResolver,
+    memo: &mut PimMemo,
 ) -> Result<()> {
-    if let Some(proxy) = proxy {
+    let mut proxy = proxy.cloned();
+
+    if let Some(proxy) = &mut proxy {
         NetProxy::from_url(&proxy.url)?;
 
         if proxy.username.is_some()
-            && let Some(password) = &proxy.password
+            && let Some(password) = &mut proxy.password
         {
-            app.run(|io| secrets.resolve(io, password))?;
+            let resolved = app.run(|io| pim_secret_resolve(io, memo, password));
+            *password = Secret::Raw(resolved.map_err(report)?);
         }
     }
 
-    let view = profile_view(tls, proxy, secrets)?;
+    let view = profile_view(tls, proxy.as_ref(), &SecretResolver::new())?;
     app.modules.net.profile_add(profile, view)?;
     Ok(())
 }
@@ -90,10 +81,11 @@ pub fn endpoint_add(
 mod tests {
     use anyhow::Result;
     use io_net::connect::NetProfile;
+    use io_pim::endpoint::PimMemo;
     use pimalaya_config::{
         command::CommandConfig,
         net::{ProxyConfig, TlsConfig},
-        secret::{Secret, SecretResolver},
+        secret::Secret,
     };
 
     use crate::{
@@ -134,7 +126,7 @@ mod tests {
             NetProfile::default(),
             &TlsConfig::default(),
             Some(&proxy),
-            &mut SecretResolver::new(),
+            &mut PimMemo::new(),
         )
     }
 

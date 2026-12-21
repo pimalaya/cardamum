@@ -33,7 +33,7 @@ pub struct CarddavProppatchCommand {
 }
 
 impl CarddavProppatchCommand {
-    pub fn execute(self, printer: &mut impl Printer, mut client: CarddavClient) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, client: CarddavClient) -> Result<()> {
         if self.name.is_none() && self.description.is_none() && self.color.is_none() {
             bail!("Nothing to patch: pass at least one of --name, --description or --color");
         }
@@ -47,7 +47,7 @@ impl CarddavProppatchCommand {
 
         client
             .app
-            .carddav_addressbook_update(&mut client.session, &patch)?;
+            .carddav_addressbook_update(client.session, &patch)?;
 
         printer.out(IdReceipt {
             id: self.id,

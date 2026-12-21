@@ -43,12 +43,12 @@ pub struct CarddavReportSyncCommand {
 }
 
 impl CarddavReportSyncCommand {
-    pub fn execute(self, printer: &mut impl Printer, mut client: CarddavClient) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, client: CarddavClient) -> Result<()> {
         let opts = WebdavSyncCollectionOptions {
             fallback: self.fallback,
         };
         let delta = client.app.carddav_card_sync(
-            &mut client.session,
+            client.session,
             &self.addressbook_id,
             self.sync_token.as_deref(),
             opts,

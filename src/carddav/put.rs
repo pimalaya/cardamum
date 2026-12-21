@@ -49,12 +49,12 @@ pub struct CarddavPutCommand {
 }
 
 impl CarddavPutCommand {
-    pub fn execute(self, printer: &mut impl Printer, mut client: CarddavClient) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, client: CarddavClient) -> Result<()> {
         let contents = read_source(&self.vcard)?;
 
         let (id, etag) = if self.if_none_match.is_some() {
             let created = client.app.carddav_card_create(
-                &mut client.session,
+                client.session,
                 &self.addressbook_id,
                 &self.card_id,
                 contents,
@@ -62,7 +62,7 @@ impl CarddavPutCommand {
             (created.id, created.etag)
         } else {
             let updated = client.app.carddav_card_update(
-                &mut client.session,
+                client.session,
                 &self.addressbook_id,
                 &self.card_id,
                 contents,

@@ -5,13 +5,11 @@
 
 use anyhow::Result;
 use clap::Parser;
+use io_pim::capability::PimCapability;
 use pimalaya_cli::printer::Printer;
 
-use crate::capability::Capability;
-use crate::shared::{
-    client::AddressbookClient,
-    receipt::{Write, WriteReceipt},
-};
+use crate::client::Client;
+use crate::shared::receipt::{Write, WriteReceipt};
 
 /// Delete the given addressbook and every card it contains.
 ///
@@ -39,7 +37,7 @@ pub struct AddressbookDeleteCommand {
 }
 
 impl AddressbookDeleteCommand {
-    pub fn execute(self, printer: &mut impl Printer, client: &mut AddressbookClient) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, client: &mut Client) -> Result<()> {
         // NOTE: clap waives the required positional when the conflicting
         // option is present, so exactly one of the two holds the id.
         let id = self
@@ -47,7 +45,7 @@ impl AddressbookDeleteCommand {
             .or(self.addressbook_flag)
             .unwrap_or_default();
 
-        client.require(&[Capability::AddressbookDelete])?;
+        client.require(&[PimCapability::AddressbookDelete])?;
         client.delete_addressbook(&id)?;
 
         printer.out(WriteReceipt {

@@ -12,7 +12,7 @@ use schemars::JsonSchema;
 use serde::Serialize;
 
 use crate::{
-    carddav::client::{CarddavClient, card_refusal},
+    carddav::{client::CarddavClient, error::card_refusal},
     shared::card::read::{CardContents, CardEncoding},
 };
 
@@ -32,10 +32,10 @@ pub struct CarddavGetCommand {
 }
 
 impl CarddavGetCommand {
-    pub fn execute(self, printer: &mut impl Printer, mut client: CarddavClient) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, client: CarddavClient) -> Result<()> {
         let body = client
             .app
-            .carddav_card_read(&mut client.session, &self.addressbook_id, &self.card_id)
+            .carddav_card_read(client.session, &self.addressbook_id, &self.card_id)
             .map_err(card_refusal)?;
 
         let contents = CardContents::new(body.data);

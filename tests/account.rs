@@ -164,7 +164,14 @@ fn account_check_reports_a_backend_left_out_as_failed() {
     let home = TempDir::new().unwrap();
 
     let output = run(home.path(), GPEOPLE, &["account", "check"]);
-    let json = printed(&output, 3);
+    assert_eq!(output.status.code(), Some(3));
+    let lines = serde_json::Deserializer::from_slice(&output.stdout).into_iter::<Value>();
+    let lines: Vec<Value> = lines.map(Result::unwrap).collect();
+    let [event, json] = &lines[..] else {
+        panic!("not an event and a result: {lines:?}");
+    };
+    assert_eq!(event["event"], "backend-checked", "{event}");
+    assert_eq!(event["code"], "backend-not-built", "{event}");
     assert_eq!(
         json["accounts"][0]["backends"][0]["backend"], "gpeople",
         "{json}"
@@ -237,5 +244,5 @@ fn auto_never_skips_a_backend_left_out() {
     let args = ["--backend", "carddav", "account", "capability"];
     let output = run(home.path(), toml, &args);
     let json = printed(&output, 0);
-    assert_eq!(json["capabilities"][0]["backend"], "carddav", "{json}");
+    assert_eq!(json["capabilities"][0]["backends"][0], "carddav", "{json}");
 }

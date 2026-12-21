@@ -125,7 +125,12 @@ fn a_failed_account_check_prints_its_report_and_exits_3() {
     let stdout = text(&output.stdout);
 
     assert_eq!(output.status.code(), Some(3), "{stdout}");
-    let json: Value = serde_json::from_str(&stdout).unwrap();
+    let lines = serde_json::Deserializer::from_str(&stdout).into_iter::<Value>();
+    let lines: Vec<Value> = lines.map(Result::unwrap).collect();
+    let [event, json] = &lines[..] else {
+        panic!("not an event and a result: {stdout}");
+    };
+    assert_eq!(event["event"], "backend-checked", "{event}");
     assert_eq!(
         json["accounts"][0]["backends"][0]["backend"], "vdir",
         "{json}"

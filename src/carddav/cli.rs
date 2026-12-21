@@ -9,12 +9,11 @@ use pimalaya_cli::printer::Printer;
 
 use crate::{
     carddav::{
-        client::{
-            CarddavClient, check_addressbook_id, check_addressbook_name, check_card_id,
-            refusal as dav_refusal,
-        },
+        check::{check_addressbook_id, check_addressbook_name, check_card_id},
+        client::CarddavClient,
         delete::CarddavDeleteCommand,
         discover::CarddavDiscoverCommand,
+        error::refusal as dav_refusal,
         get::CarddavGetCommand,
         mkcol::CarddavMkcolCommand,
         propfind::CarddavPropfindCommand,
@@ -107,7 +106,7 @@ mod tests {
     use crate::{
         carddav::{
             cli::CarddavCommand,
-            client::{card_refusal, refusal as dav_refusal},
+            error::{card_refusal, refusal as dav_refusal},
         },
         cli::{Cli, Command},
         shared::refusal,

@@ -14,7 +14,7 @@ use vcard::{
     value::VcardValue,
 };
 
-use crate::{error::ItemError, shared::card::read::CardContents};
+use crate::{error::item::ItemError, shared::card::read::CardContents};
 
 /// Cards returned by a `query` or `multiget` REPORT.
 ///
@@ -167,13 +167,13 @@ mod report_tests {
 
     use crate::{
         carddav::{
-            backend::unreadable_row,
+            error::unreadable_row,
             report::{
                 entries::{CarddavCardEntriesOutput, EntryRow},
                 multiget::multiget_row,
             },
         },
-        error::{ItemError, partial_when},
+        error::item::{ItemError, partial_when},
         shared::card::read::CardContents,
     };
 

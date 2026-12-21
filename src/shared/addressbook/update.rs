@@ -5,12 +5,12 @@
 
 use anyhow::{Result, bail};
 use clap::Parser;
+use io_pim::capability::PimCapability;
 use pimalaya_cli::printer::Printer;
 
-use crate::capability::Capability;
+use crate::client::Client;
 use crate::shared::{
     addressbook::AddressbookDiff,
-    client::AddressbookClient,
     receipt::{Write, WriteReceipt},
 };
 
@@ -49,16 +49,16 @@ pub struct AddressbookUpdateCommand {
 }
 
 impl AddressbookUpdateCommand {
-    pub fn execute(self, printer: &mut impl Printer, client: &mut AddressbookClient) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, client: &mut Client) -> Result<()> {
         let mut capabilities = Vec::new();
         if self.name.is_some() {
-            capabilities.push(Capability::AddressbookUpdate);
+            capabilities.push(PimCapability::AddressbookUpdate);
         }
         if self.description.is_some() {
-            capabilities.push(Capability::AddressbookDescription);
+            capabilities.push(PimCapability::AddressbookUpdateDescription);
         }
         if self.color.is_some() {
-            capabilities.push(Capability::AddressbookColor);
+            capabilities.push(PimCapability::AddressbookUpdateColor);
         }
         client.require(&capabilities)?;
 

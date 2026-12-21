@@ -8,15 +8,15 @@ use core::fmt;
 
 use anyhow::{Result, bail};
 use clap::Parser;
+use io_pim::capability::PimCapability;
 use pimalaya_cli::{printer::Printer, sanitize};
 use schemars::JsonSchema;
 use serde::Serialize;
 
-use crate::capability::Capability;
+use crate::client::Client;
 use crate::shared::{
     arg::{AddressbookIdArg, CardComposerArgs},
     card::{composer::CardComposer, fields::CardFieldsArgs, vcard::read_source},
-    client::AddressbookClient,
 };
 
 /// Rewrite an existing vCard.
@@ -62,10 +62,10 @@ pub struct CardUpdateCommand {
 }
 
 impl CardUpdateCommand {
-    pub fn execute(self, printer: &mut impl Printer, client: &mut AddressbookClient) -> Result<()> {
-        let mut capabilities = vec![Capability::CardUpdate];
+    pub fn execute(self, printer: &mut impl Printer, client: &mut Client) -> Result<()> {
+        let mut capabilities = vec![PimCapability::CardUpdate];
         if self.if_match.is_some() {
-            capabilities.push(Capability::CardUpdateIfMatch);
+            capabilities.push(PimCapability::CardUpdateIfMatch);
         }
         client.require(&capabilities)?;
 
@@ -86,13 +86,20 @@ impl CardUpdateCommand {
             }
         };
 
-        let serves_if_match = client.serves(Capability::CardUpdateIfMatch);
+        let serves_if_match = client.serves(PimCapability::CardUpdateIfMatch);
+        let read = etag.is_some() && self.if_match.is_none();
         let if_match = update_guard(self.if_match, etag, serves_if_match);
+        let read = read.then_some(&base[..]);
         let seeded = self.fields.apply(&base)?;
 
         if !self.composer.interactive {
-            let outcome =
-                client.update_card(&addressbook_id, &self.card_id, seeded, if_match.as_deref())?;
+            let outcome = client.update_card(
+                &addressbook_id,
+                &self.card_id,
+                &seeded,
+                if_match.as_deref(),
+                read,
+            )?;
 
             return printer.out(CardUpdateOutput::Applied(CardUpdatedOutput {
                 id: self.card_id,
@@ -109,7 +116,7 @@ impl CardUpdateCommand {
         // before the editor, so its connection is dropped here rather than
         // left idle for the minutes an edit takes: a server closes such a
         // connection, and the update below opens a fresh one.
-        client.disconnect();
+        client.close();
 
         let Some(draft) = composer.edit(printer, &seeded)? else {
             return printer.out(CardUpdateOutput::Abandoned {});
@@ -118,8 +125,9 @@ impl CardUpdateCommand {
         let updated = client.update_card(
             &addressbook_id,
             &self.card_id,
-            draft.contents.clone(),
+            &draft.contents,
             if_match.as_deref(),
+            read,
         );
 
         let outcome = draft.finish(updated)?;

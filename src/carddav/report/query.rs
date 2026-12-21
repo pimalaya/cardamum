@@ -21,9 +21,9 @@ use pimalaya_cli::printer::Printer;
 
 use crate::{
     carddav::{
-        backend::unreadable_row, client::CarddavClient, report::entries::CarddavCardEntriesOutput,
+        client::CarddavClient, error::unreadable_row, report::entries::CarddavCardEntriesOutput,
     },
-    error::partial_when,
+    error::item::partial_when,
 };
 
 /// Query the cards of an addressbook (RFC 6352 §8.6).
@@ -71,14 +71,14 @@ pub struct CarddavReportQueryCommand {
 }
 
 impl CarddavReportQueryCommand {
-    pub fn execute(self, printer: &mut impl Printer, mut client: CarddavClient) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, client: CarddavClient) -> Result<()> {
         let opts = CarddavCardListOptions {
             limit: self.limit,
             filter: self.filter()?,
         };
         let ok = client
             .app
-            .carddav_card_list(&mut client.session, &self.addressbook_id, &opts)?;
+            .carddav_card_list(client.session, &self.addressbook_id, &opts)?;
 
         let output =
             CarddavCardEntriesOutput::of(ok.cards, ok.truncated, ok.unreadable, unreadable_row);

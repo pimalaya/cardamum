@@ -8,6 +8,7 @@ use std::fmt;
 
 use anyhow::Result;
 use clap::{Parser, ValueEnum};
+use io_pim::capability::PimCapability;
 use io_pimdir::search::{
     card::PimdirCard,
     fold,
@@ -27,11 +28,13 @@ use serde::Serialize;
 use crate::pimdir::{backend::PimdirBackend, search::search_page};
 use crate::{
     backend::Backend,
-    capability::Capability,
-    error::{ErrorCode, ItemError, page_token_invalid, partial_when},
+    client::Client,
+    error::{
+        code::{ErrorCode, page_token_invalid},
+        item::{ItemError, partial_when},
+    },
     shared::{
         card::{Card, list::CardRow},
-        client::AddressbookClient,
         query::parse_query,
     },
 };
@@ -91,11 +94,11 @@ pub struct CardSearchCommand {
 
 impl CardSearchCommand {
     /// Searches the cards in scope and prints one page of hits.
-    pub fn execute(self, printer: &mut impl Printer, client: &mut AddressbookClient) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, client: &mut Client) -> Result<()> {
         let words = self.query.join(" ");
         let query = parse_query(&self.query, printer.is_json())?;
 
-        client.require(&[Capability::CardSearch])?;
+        client.require(&[PimCapability::CardSearch])?;
 
         let limit = self
             .page_size
@@ -114,7 +117,7 @@ impl CardSearchCommand {
 
         let output = CardSearchOutput {
             account: client.name.clone(),
-            backend: client.backend(),
+            backend: client.backend,
             addressbook: self.addressbook,
             query: words,
             page: found.page,
@@ -210,11 +213,11 @@ fn term_text(words: &str, term: &PimdirQueryTerm) -> String {
 /// refused, as the store terms are, before anything is read. A page is
 /// numbered, its token the number of the next. The cards that could not
 /// be read are listed on the first page.
-pub fn matched_page(client: &mut AddressbookClient, search: &CardSearch) -> Result<CardSearchPage> {
+pub fn matched_page(client: &mut Client, search: &CardSearch) -> Result<CardSearchPage> {
     if let CardSearchSort::Relevance = search.sort {
-        client.require(&[Capability::CardSearchRelevance])?;
+        client.require(&[PimCapability::CardSearchSort])?;
     }
-    check_store_terms(search, client.backend())?;
+    check_store_terms(search, client.backend)?;
 
     let page = match &search.token {
         Some(token) => token
@@ -245,7 +248,7 @@ pub fn matched_page(client: &mut AddressbookClient, search: &CardSearch) -> Resu
     let mut errors = Vec::new();
 
     for id in &scope {
-        let listing = client.list_cards(id, None, None)?;
+        let listing = client.list_cards(id, 1, None)?;
         cards.extend(listing.cards);
         errors.extend(listing.errors);
     }

@@ -10,9 +10,12 @@ use pimalaya_cli::printer::Printer;
 
 use crate::{
     carddav::{
-        backend::unreadable_row, client::CarddavClient, report::entries::CarddavCardEntriesOutput,
+        client::CarddavClient, error::unreadable_row, report::entries::CarddavCardEntriesOutput,
     },
-    error::{ErrorCode, ItemError, partial_when},
+    error::{
+        code::ErrorCode,
+        item::{ItemError, partial_when},
+    },
 };
 
 /// Fetch the named cards in one round-trip (RFC 6352 §8.7).
@@ -37,12 +40,11 @@ pub struct CarddavReportMultigetCommand {
 }
 
 impl CarddavReportMultigetCommand {
-    pub fn execute(self, printer: &mut impl Printer, mut client: CarddavClient) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, client: CarddavClient) -> Result<()> {
         let ids: Vec<&str> = self.card_ids.iter().map(String::as_str).collect();
-        let ok =
-            client
-                .app
-                .carddav_card_multiget(&mut client.session, &self.addressbook_id, &ids)?;
+        let ok = client
+            .app
+            .carddav_card_multiget(client.session, &self.addressbook_id, &ids)?;
 
         let output = CarddavCardEntriesOutput::of(ok.cards, false, ok.unreadable, multiget_row);
 

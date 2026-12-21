@@ -14,14 +14,14 @@
 
 use std::{fmt, iter, str::FromStr};
 
-use anyhow::{Error, bail};
+use anyhow::{Error, Result, anyhow, bail};
 use clap::{
     Parser,
     builder::{PossibleValue, PossibleValuesParser, TypedValueParser},
 };
 use pimalaya_cli::error::CodedError;
 
-use crate::error::ErrorCode;
+use crate::{config::AccountConfig, error::code::ErrorCode};
 
 /// Every backend an account may configure, in the order `auto` resolves
 /// them. Each one's cargo feature is its name.
@@ -29,17 +29,8 @@ pub const NAMES: [&str; 6] = ["vdir", "pimdir", "carddav", "jmap", "msgraph", "g
 
 /// Whether this build carries the backend `name`.
 pub fn is_built(name: &str) -> bool {
-    let built = [
-        cfg!(feature = "vdir"),
-        cfg!(feature = "pimdir"),
-        cfg!(feature = "carddav"),
-        cfg!(feature = "jmap"),
-        cfg!(feature = "msgraph"),
-        cfg!(feature = "gpeople"),
-    ];
-
-    let mut names = NAMES.into_iter().zip(built);
-    names.any(|(known, built)| built && known == name)
+    let mut compiled = Backend::COMPILED.iter();
+    compiled.any(|backend| backend.name() == name)
 }
 
 /// What each backend of [`NAMES`] speaks, as the help names it.
@@ -76,6 +67,12 @@ pub fn not_built(name: &str) -> Error {
     CodedError::new(ErrorCode::BackendNotBuilt, message).into()
 }
 
+/// The failure of a command over an account configuring no backend
+/// `backend` allows.
+pub fn unmatched(backend: Backend) -> Error {
+    anyhow!("No backend matching `{backend}` is configured for this account")
+}
+
 /// The backend a unified command targets.
 #[derive(Clone, Copy, Debug, Default, Parser, PartialEq, Eq)]
 pub enum Backend {
@@ -102,85 +99,86 @@ pub enum Backend {
     Vdir,
 }
 
-#[allow(unused)]
 impl Backend {
-    /// Whether the CardDAV arm of a unified command is allowed to run.
-    #[cfg(feature = "carddav")]
-    pub fn allows_carddav(self) -> bool {
-        matches!(self, Self::Auto | Self::Carddav)
+    /// The backends this build carries, in the order of [`NAMES`].
+    pub const COMPILED: &[Self] = &[
+        #[cfg(feature = "vdir")]
+        Self::Vdir,
+        #[cfg(feature = "pimdir")]
+        Self::Pimdir,
+        #[cfg(feature = "carddav")]
+        Self::Carddav,
+        #[cfg(feature = "jmap")]
+        Self::Jmap,
+        #[cfg(feature = "msgraph")]
+        Self::Msgraph,
+        #[cfg(feature = "gpeople")]
+        Self::Gpeople,
+    ];
+
+    /// The name of the backend, its value of `--backend` and its cargo
+    /// feature.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            #[cfg(feature = "carddav")]
+            Self::Carddav => "carddav",
+            #[cfg(feature = "jmap")]
+            Self::Jmap => "jmap",
+            #[cfg(feature = "msgraph")]
+            Self::Msgraph => "msgraph",
+            #[cfg(feature = "gpeople")]
+            Self::Gpeople => "gpeople",
+            #[cfg(feature = "pimdir")]
+            Self::Pimdir => "pimdir",
+            #[cfg(feature = "vdir")]
+            Self::Vdir => "vdir",
+        }
     }
 
-    /// Whether the JMAP arm of a unified command is allowed to run.
-    #[cfg(feature = "jmap")]
-    pub fn allows_jmap(self) -> bool {
-        matches!(self, Self::Auto | Self::Jmap)
+    /// Whether the flag lets a command reach `backend`.
+    pub fn allows(self, backend: Self) -> bool {
+        self == Self::Auto || self == backend
     }
 
-    /// Whether the Microsoft Graph arm of a unified command may run.
-    #[cfg(feature = "msgraph")]
-    pub fn allows_msgraph(self) -> bool {
-        matches!(self, Self::Auto | Self::Msgraph)
-    }
+    /// The backend the unified commands run on: the first one `config`
+    /// declares that the flag allows, `None` without any.
+    ///
+    /// Fails coded `backend-not-built` when, under `auto`, that first one
+    /// is left out of the build: the account's backend is the same in
+    /// every build, so another build never silently takes the next one.
+    pub fn resolve(self, config: &AccountConfig) -> Result<Option<Self>> {
+        for name in config.backends() {
+            match name.parse::<Self>() {
+                Ok(found) if self.allows(found) => return Ok(Some(found)),
+                Err(err) if self == Self::Auto => return Err(err),
+                _ => continue,
+            }
+        }
 
-    /// Whether the Google People arm of a unified command may run.
-    #[cfg(feature = "gpeople")]
-    pub fn allows_gpeople(self) -> bool {
-        matches!(self, Self::Auto | Self::Gpeople)
-    }
-
-    /// Whether the pimdir arm of a unified command is allowed to run.
-    #[cfg(feature = "pimdir")]
-    pub fn allows_pimdir(self) -> bool {
-        matches!(self, Self::Auto | Self::Pimdir)
-    }
-
-    /// Whether the vdir arm of a unified command is allowed to run.
-    #[cfg(feature = "vdir")]
-    pub fn allows_vdir(self) -> bool {
-        matches!(self, Self::Auto | Self::Vdir)
+        Ok(None)
     }
 }
 
 impl FromStr for Backend {
     type Err = Error;
 
-    fn from_str(backend: &str) -> Result<Self, Self::Err> {
-        match backend {
-            "auto" => Ok(Self::Auto),
-            #[cfg(feature = "carddav")]
-            "carddav" => Ok(Self::Carddav),
-            #[cfg(feature = "jmap")]
-            "jmap" => Ok(Self::Jmap),
-            #[cfg(feature = "msgraph")]
-            "msgraph" => Ok(Self::Msgraph),
-            #[cfg(feature = "gpeople")]
-            "gpeople" => Ok(Self::Gpeople),
-            #[cfg(feature = "pimdir")]
-            "pimdir" => Ok(Self::Pimdir),
-            #[cfg(feature = "vdir")]
-            "vdir" => Ok(Self::Vdir),
-            backend if NAMES.contains(&backend) => Err(not_built(backend)),
-            backend => bail!("Invalid backend {backend}"),
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        if name == Self::Auto.name() {
+            return Ok(Self::Auto);
+        }
+
+        let mut compiled = Self::COMPILED.iter().copied();
+        match compiled.find(|backend| backend.name() == name) {
+            Some(backend) => Ok(backend),
+            None if NAMES.contains(&name) => Err(not_built(name)),
+            None => bail!("Invalid backend {name}"),
         }
     }
 }
 
 impl fmt::Display for Backend {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Auto => write!(f, "auto"),
-            #[cfg(feature = "carddav")]
-            Self::Carddav => write!(f, "carddav"),
-            #[cfg(feature = "jmap")]
-            Self::Jmap => write!(f, "jmap"),
-            #[cfg(feature = "msgraph")]
-            Self::Msgraph => write!(f, "msgraph"),
-            #[cfg(feature = "gpeople")]
-            Self::Gpeople => write!(f, "gpeople"),
-            #[cfg(feature = "pimdir")]
-            Self::Pimdir => write!(f, "pimdir"),
-            #[cfg(feature = "vdir")]
-            Self::Vdir => write!(f, "vdir"),
-        }
+        f.write_str(self.name())
     }
 }

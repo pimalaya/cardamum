@@ -7,50 +7,19 @@
 //! code is the contract. A failure with no code prints `"code": null`.
 //! The mechanism (`CodedError`, `code_of`, the report) lives in
 //! `pimalaya_cli::error`; only the vocabulary is cardamum's.
-//!
-//! A server's refusal takes a code of the vocabulary Himalaya shares,
-//! `permission-denied`, `quota-exceeded` and `rate-limited`, read from
-//! the typed error of the protocol that answered it ([`code`]): one
-//! reader per backend walks the error chain, which keeps the typed
-//! errors the backends return. cardamum retries nothing, so
-//! `rate-limited` codes the first throttled answer met. The account a
-//! command names, or the default one it takes, is coded the same way,
-//! read from the `AccountError` pimalaya-config returns.
-
-use core::error;
-#[cfg(any(
-    feature = "carddav",
-    feature = "gpeople",
-    feature = "jmap",
-    feature = "msgraph"
-))]
-use core::fmt;
 
 use anyhow::Error;
 #[cfg(feature = "pimdir")]
 use io_pimdir::client::PimdirError;
-use pimalaya_cli::error::{CodedError, PartialOutcome, code_of, with_code};
-use pimalaya_config::toml::AccountError;
+use pimalaya_cli::error::CodedError;
 use schemars::JsonSchema;
 use serde::Serialize;
-
-#[cfg(feature = "carddav")]
-use crate::carddav;
-#[cfg(feature = "gpeople")]
-use crate::gpeople;
-#[cfg(feature = "jmap")]
-use crate::jmap;
-#[cfg(feature = "msgraph")]
-use crate::msgraph;
-#[cfg(feature = "vdir")]
-use crate::vdir::client::missing_code;
 
 /// The stable codes, each serialised in kebab-case.
 ///
 /// Declared in every build, the pimdir ones included, so the
 /// `cardamum-error` schema a caller reads does not change with the
 /// backends compiled in.
-// NOTE: a build leaves out the backends raising some codes.
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
@@ -278,248 +247,6 @@ impl ErrorCode {
             .map(|(_, ours)| *ours)
     }
 }
-/// The code of `err`: the one a coded error in its chain carries, else
-/// the one a typed error under it names.
-pub fn code(err: &Error) -> Option<ErrorCode> {
-    code_of(err).or_else(|| typed_code(err))
-}
-
-/// A reader of one kind of typed errors, coding those it knows.
-type Reader = fn(&(dyn error::Error + 'static)) -> Option<ErrorCode>;
-
-/// The code a typed error of `err`'s chain names, the account taken or
-/// the refusal of the backend that answered: the first cause a reader
-/// codes.
-fn typed_code(err: &Error) -> Option<ErrorCode> {
-    let readers: &[Reader] = &[
-        #[cfg(any(
-            feature = "carddav",
-            feature = "gpeople",
-            feature = "jmap",
-            feature = "msgraph"
-        ))]
-        coded_cause_code,
-        account_code,
-        #[cfg(feature = "jmap")]
-        jmap::error::refusal_code,
-        #[cfg(feature = "carddav")]
-        carddav::client::refusal_code,
-        #[cfg(feature = "gpeople")]
-        gpeople::client::refusal_code,
-        #[cfg(feature = "msgraph")]
-        msgraph::client::refusal_code,
-        #[cfg(feature = "vdir")]
-        missing_code,
-    ];
-
-    err.chain()
-        .find_map(|cause| readers.iter().find_map(|reader| reader(cause)))
-}
-
-/// A typed error a code was put on, kept whole in the chain: a protocol
-/// command still prints what the server answered
-/// ([`crate::shared::refusal`]), which a [`with_code`] rebuilding the
-/// chain from its messages would lose.
-#[cfg(any(
-    feature = "carddav",
-    feature = "gpeople",
-    feature = "jmap",
-    feature = "msgraph"
-))]
-#[derive(Debug)]
-pub struct CodedCause {
-    code: ErrorCode,
-    cause: Box<dyn error::Error + Send + Sync + 'static>,
-}
-
-#[cfg(any(
-    feature = "carddav",
-    feature = "gpeople",
-    feature = "jmap",
-    feature = "msgraph"
-))]
-impl CodedCause {
-    /// The typed error, as the backend returned it.
-    pub fn cause(&self) -> &(dyn error::Error + 'static) {
-        &*self.cause
-    }
-}
-
-#[cfg(any(
-    feature = "carddav",
-    feature = "gpeople",
-    feature = "jmap",
-    feature = "msgraph"
-))]
-impl fmt::Display for CodedCause {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&self.cause, f)
-    }
-}
-
-#[cfg(any(
-    feature = "carddav",
-    feature = "gpeople",
-    feature = "jmap",
-    feature = "msgraph"
-))]
-impl error::Error for CodedCause {
-    fn source(&self) -> Option<&(dyn error::Error + 'static)> {
-        self.cause.source()
-    }
-}
-
-/// `cause` carrying `code`, the typed error kept whole.
-#[cfg(all(
-    any(
-        feature = "carddav",
-        feature = "gpeople",
-        feature = "jmap",
-        feature = "msgraph"
-    ),
-    any(feature = "carddav", feature = "gpeople", feature = "msgraph", test)
-))]
-pub fn coded_cause(cause: impl error::Error + Send + Sync + 'static, code: ErrorCode) -> Error {
-    Error::new(CodedCause {
-        code,
-        cause: Box::new(cause),
-    })
-}
-
-/// The code a [`CodedCause`] carries.
-#[cfg(any(
-    feature = "carddav",
-    feature = "gpeople",
-    feature = "jmap",
-    feature = "msgraph"
-))]
-fn coded_cause_code(cause: &(dyn error::Error + 'static)) -> Option<ErrorCode> {
-    cause.downcast_ref::<CodedCause>().map(|coded| coded.code)
-}
-
-/// The code of the account `-a` names, or the default one, not taken.
-fn account_code(cause: &(dyn error::Error + 'static)) -> Option<ErrorCode> {
-    match cause.downcast_ref::<AccountError>()? {
-        AccountError::Missing { .. } => Some(ErrorCode::AccountMissing),
-        AccountError::NoDefault => Some(ErrorCode::AccountDefaultMissing),
-        AccountError::SeveralDefaults(_) => Some(ErrorCode::AccountDefaultSeveral),
-    }
-}
-
-/// The error of one item a listing could not read.
-pub type ItemError = pimalaya_cli::error::ItemError<ErrorCode>;
-
-/// The entry of the card `id` a listing could not read, `err` saying why:
-/// coded as `err` is, else `card-unreadable`.
-pub fn unreadable_card(id: Option<&str>, err: Error) -> ItemError {
-    let mut entry = ItemError::new(id, &with_code(err, code));
-    entry.code = entry.code.or(Some(ErrorCode::CardUnreadable));
-    entry
-}
-
-/// Ends a command that printed its result: exit 3 when an item failed.
-pub fn partial_when(errors: &[ItemError]) -> anyhow::Result<()> {
-    match errors.is_empty() {
-        true => Ok(()),
-        false => Err(PartialOutcome::default().into()),
-    }
-}
-
-/// Whether `version`, the one a card read reports, is the one `if_match`
-/// names, surrounding double quotes ignored.
-#[cfg(any(feature = "jmap", feature = "msgraph"))]
-pub fn version_matches(version: Option<&str>, if_match: &str) -> bool {
-    let unquote = |etag: &str| etag.trim_matches('"').to_owned();
-    version.map(unquote) == Some(unquote(if_match))
-}
-
-/// The refusal of a write `--if-match` guards, the card `card_id` having
-/// changed on `server` since it was read: `precondition-failed`.
-#[cfg(any(feature = "jmap", feature = "msgraph"))]
-pub fn card_changed(card_id: &str, server: &str) -> Error {
-    let message = format!("Card `{card_id}` changed on {server} since it was read");
-    CodedError::new(ErrorCode::PreconditionFailed, message).into()
-}
-
-/// The failure of the card `card_id` the address book `addressbook_id`
-/// does not hold, `cause` what the backend answered: cardamum's sentence,
-/// as Himalaya words a message not found in its mailbox, the backend's
-/// text in `sources`.
-#[cfg(any(
-    feature = "carddav",
-    feature = "gpeople",
-    feature = "jmap",
-    feature = "msgraph",
-    feature = "vdir"
-))]
-pub fn card_not_found(addressbook_id: &str, card_id: &str, cause: Error) -> Error {
-    let message = format!("Card `{card_id}` not found in address book `{addressbook_id}`");
-    with_code(cause, |_| Some(ErrorCode::CardNotFound)).context(message)
-}
-
-/// The failure to read the card `card_id` the backend holds, `cause` why:
-/// cardamum's sentence naming it, coded as `cause` is or
-/// `card-unreadable`, as a listing codes its entry.
-#[cfg(any(feature = "pimdir", feature = "vdir"))]
-pub fn card_unreadable(addressbook_id: &str, card_id: &str, cause: Error) -> Error {
-    let message = format!("Cannot read card `{card_id}` in address book `{addressbook_id}`");
-    with_code(cause, |_| Some(ErrorCode::CardUnreadable)).context(message)
-}
-
-/// The failure of the address book `id` the backend does not hold, `cause`
-/// what it answered: cardamum's sentence naming it, the backend's text in
-/// `sources`.
-#[cfg(any(
-    feature = "carddav",
-    feature = "gpeople",
-    feature = "jmap",
-    feature = "msgraph"
-))]
-pub fn addressbook_not_found(id: &str, cause: Error) -> Error {
-    with_code(cause, |_| Some(ErrorCode::AddressbookNotFound))
-        .context(format!("Addressbook `{id}` not found"))
-}
-
-/// The failure of a create naming the address book `name` the backend
-/// already holds, `cause` what it answered: cardamum's sentence naming it,
-/// the backend's text in `sources`.
-#[cfg(any(feature = "carddav", feature = "gpeople", feature = "msgraph"))]
-pub fn addressbook_duplicate(name: &str, cause: Error) -> Error {
-    with_code(cause, |_| Some(ErrorCode::AddressbookDuplicate)).context(format!(
-        "Cannot create address book `{name}`: it exists already"
-    ))
-}
-
-#[cfg(test)]
-mod account_tests {
-    use crate::error::*;
-
-    /// Every way of not taking an account carries its own code, read off
-    /// the error pimalaya-config returns as `resolve_account` passes it.
-    #[test]
-    fn an_account_not_taken_is_coded() {
-        let failures = [
-            (
-                AccountError::Missing {
-                    name: "default".into(),
-                    names: vec!["work".into()],
-                },
-                ErrorCode::AccountMissing,
-            ),
-            (AccountError::NoDefault, ErrorCode::AccountDefaultMissing),
-            (
-                AccountError::SeveralDefaults(vec!["a".into(), "b".into()]),
-                ErrorCode::AccountDefaultSeveral,
-            ),
-        ];
-
-        for (err, expected) in failures {
-            let err = Error::from(err);
-            assert_eq!(code(&err), Some(expected));
-            assert_eq!(code_of(&with_code(err, code)), Some(expected));
-        }
-    }
-}
 
 #[cfg(all(test, feature = "pimdir"))]
 mod tests {
@@ -530,7 +257,7 @@ mod tests {
         search::query::PimdirQuery,
     };
 
-    use crate::error::*;
+    use crate::error::code::*;
 
     /// Every relayed code keeps io-pimdir's spelling.
     #[test]
@@ -608,35 +335,5 @@ mod tests {
             let code = ErrorCode::of_pimdir(&err).unwrap_or_else(|| panic!("no code for {err}"));
             assert_eq!(serde_json::to_value(code).unwrap(), err.code(), "{err}");
         }
-    }
-}
-
-#[cfg(all(test, any(feature = "jmap", feature = "msgraph")))]
-mod guard_tests {
-    use pimalaya_cli::error::code_of;
-
-    use crate::error::{ErrorCode, card_changed, version_matches};
-
-    /// `--if-match` names the version a read reports, quoted or not: a
-    /// write it guards goes through on that version alone.
-    #[test]
-    fn an_if_match_names_the_version_read_quoted_or_not() {
-        assert!(version_matches(Some("abc"), "abc"));
-        assert!(version_matches(Some("\"abc\""), "abc"));
-        assert!(version_matches(Some("abc"), "\"abc\""));
-        assert!(!version_matches(Some("abc"), "abd"));
-        assert!(!version_matches(None, "abc"));
-    }
-
-    /// A write refused on a stale `--if-match` is `precondition-failed`,
-    /// naming the card and the server.
-    #[test]
-    fn a_stale_if_match_is_a_failed_precondition() {
-        let err = card_changed("c1", "the JMAP server");
-        assert_eq!(code_of(&err), Some(ErrorCode::PreconditionFailed));
-        assert_eq!(
-            err.to_string(),
-            "Card `c1` changed on the JMAP server since it was read"
-        );
     }
 }

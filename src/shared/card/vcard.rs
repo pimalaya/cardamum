@@ -20,7 +20,7 @@ use vcard::{
     version::VcardVersion,
 };
 
-use crate::{error::ErrorCode, mcp::paths_closed, shared::uuid::uuid_v4};
+use crate::{error::code::ErrorCode, mcp::paths_closed, shared::uuid::uuid_v4};
 
 /// Resolves a vCard source into raw bytes.
 ///
@@ -151,7 +151,7 @@ impl From<CardVersionArg> for VcardVersion {
 mod tests {
     use pimalaya_cli::error::code_of;
 
-    use crate::{error::ErrorCode, shared::card::vcard::read_source};
+    use crate::{error::code::ErrorCode, shared::card::vcard::read_source};
 
     #[test]
     fn a_source_that_is_neither_a_file_nor_a_card_is_refused() {

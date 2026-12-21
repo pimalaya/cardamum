@@ -21,10 +21,10 @@ pub struct CarddavRmcolCommand {
 }
 
 impl CarddavRmcolCommand {
-    pub fn execute(self, printer: &mut impl Printer, mut client: CarddavClient) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, client: CarddavClient) -> Result<()> {
         client
             .app
-            .carddav_addressbook_delete(&mut client.session, &self.addressbook_id)?;
+            .carddav_addressbook_delete(client.session, &self.addressbook_id)?;
 
         printer.out(IdReceipt {
             id: self.addressbook_id,

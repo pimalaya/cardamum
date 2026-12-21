@@ -25,7 +25,7 @@ use pimalaya_cli::{
 use pimalaya_config::command::CommandConfig;
 
 use crate::{
-    error::ErrorCode,
+    error::code::ErrorCode,
     shared::{card::vcard::check, uuid::uuid_v4},
 };
 

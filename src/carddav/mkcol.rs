@@ -30,7 +30,7 @@ pub struct CarddavMkcolCommand {
 }
 
 impl CarddavMkcolCommand {
-    pub fn execute(self, printer: &mut impl Printer, mut client: CarddavClient) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, client: CarddavClient) -> Result<()> {
         let wire = CarddavAddressbook {
             id: self.id.clone(),
             display_name: self.name,
@@ -41,7 +41,7 @@ impl CarddavMkcolCommand {
 
         client
             .app
-            .carddav_addressbook_create(&mut client.session, &wire)?;
+            .carddav_addressbook_create(client.session, &wire)?;
 
         printer.out(IdReceipt {
             id: self.id,

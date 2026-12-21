@@ -42,10 +42,10 @@ pub struct CarddavPropfindCommand {
 }
 
 impl CarddavPropfindCommand {
-    pub fn execute(self, printer: &mut impl Printer, mut client: CarddavClient) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, client: CarddavClient) -> Result<()> {
         match self.addressbook_id {
             None => {
-                let books = client.app.carddav_addressbook_list(&mut client.session)?;
+                let books = client.app.carddav_addressbook_list(client.session)?;
                 printer.out(CarddavPropfindOutput::Addressbooks(
                     CarddavPropfindAddressbooksOutput {
                         rows: books.into_iter().map(AddressbookRow::from).collect(),
@@ -53,7 +53,7 @@ impl CarddavPropfindCommand {
                 ))
             }
             Some(id) => {
-                let enumerated = client.app.carddav_card_enum(&mut client.session, &id)?;
+                let enumerated = client.app.carddav_card_enum(client.session, &id)?;
                 printer.out(CarddavPropfindOutput::Cards(CarddavPropfindCardsOutput {
                     rows: enumerated.refs.into_iter().map(CardRefRow::from).collect(),
                     truncated: enumerated.truncated,

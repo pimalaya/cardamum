@@ -11,14 +11,14 @@ Rulings:
 
 Reference:
 
-- [ ] v1.0.0 built from its tag, kept on disk
+- [x] v1.0.0 built from its tag, kept on disk (2026-12-21)
 - [ ] Git pins added: io-pim, io-pim-backends (without default features), io-pimdir; relock on the heads pushed on 2026-12-21; gates green
 - [ ] Oracle: v1.0.0 against the branch, every difference explained in this folder
 - [ ] Oracle: the missing cases of proposal.md, run on both
 
 Foundation:
 
-- [ ] One `app!` catalogue, a network profile per backend
+- [x] One `app!` catalogue, a network profile per backend (2026-12-21)
 - [ ] `PimError` onto Cardamum's codes, texts and `sources`
 - [ ] Oracle identical
 

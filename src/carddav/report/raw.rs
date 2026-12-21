@@ -24,8 +24,8 @@ use schemars::JsonSchema;
 use serde::Serialize;
 
 use crate::{
-    carddav::client::{CarddavClient, check_addressbook_id},
-    error::ErrorCode,
+    carddav::{check::check_addressbook_id, client::CarddavClient},
+    error::code::ErrorCode,
 };
 
 /// Run a REPORT with an arbitrary XML body against an addressbook.
@@ -57,11 +57,11 @@ impl CarddavReportRawCommand {
     ///
     /// The client runs it as it runs its own requests, resending it once on
     /// a fresh connection when the server closed this one.
-    pub fn execute(self, printer: &mut impl Printer, mut client: CarddavClient) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, client: CarddavClient) -> Result<()> {
         check_addressbook_id(&self.addressbook_id)?;
         let body = read_xml(&self.xml)?;
 
-        let CarddavClient { app, session } = &mut client;
+        let CarddavClient { app, session } = client;
         let home = session
             .addressbook_home_set
             .clone()
@@ -196,8 +196,8 @@ mod tests {
     use pimalaya_cli::error::code_of;
 
     use crate::{
-        carddav::{client::check_addressbook_id, report::raw::EntryRow},
-        error::{ErrorCode, code},
+        carddav::{check::check_addressbook_id, report::raw::EntryRow},
+        error::{code::ErrorCode, report::code},
     };
 
     /// The card the server answers, each line ending in a CRLF.

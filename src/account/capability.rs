@@ -7,6 +7,7 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::Parser;
+use io_pim::capability::PimSupport;
 use pimalaya_cli::{
     capability::{AccountCapability, AccountCapabilityOutput},
     printer::Printer,
@@ -14,13 +15,13 @@ use pimalaya_cli::{
 
 use crate::{
     backend::Backend,
-    capability::{self, Capability, Support},
+    capability::{self, ALL, level},
     cli::resolve_account,
-    shared::client::resolve_backend,
 };
 
 /// What a capability reads when no backend of the account is allowed.
-const NO_BACKEND: Support = Support::None("the account configures no backend `--backend` allows");
+const NO_BACKEND: PimSupport =
+    PimSupport::None("the account configures no backend `--backend` allows");
 
 /// List what the account serves of the unified API.
 ///
@@ -31,9 +32,9 @@ const NO_BACKEND: Support = Support::None("the account configures no backend `--
 /// configuration only. A backend the build leaves out serves nothing:
 /// resolving to one fails coded `backend-not-built`.
 ///
-/// JSON output: `{"account", "capabilities": [{"name", "backend",
-/// "level", "detail"}]}`, `backend` `null` when the account configures
-/// none that `--backend` allows.
+/// JSON output: `{"account", "capabilities": [{"name", "backends",
+/// "level", "detail"}]}`, `backends` naming the one backend resolved,
+/// empty when the account configures none that `--backend` allows.
 #[derive(Debug, Parser)]
 pub struct AccountCapabilityCommand;
 
@@ -46,28 +47,25 @@ impl AccountCapabilityCommand {
         backend: Backend,
     ) -> Result<()> {
         let (_, name, account_config) = resolve_account(config_paths, account_name)?;
-        let backend = resolve_backend(&account_config, backend)?.map(|b| b.to_string());
+        let backend = backend.resolve(&account_config)?;
 
-        let capabilities = Capability::ALL
-            .into_iter()
-            .map(|capability| {
-                let support = match &backend {
-                    Some(backend) => capability::support(backend, capability),
-                    None => NO_BACKEND,
-                };
+        let capabilities = ALL.into_iter().map(|capability| {
+            let support = match backend {
+                Some(backend) => capability::support(backend, capability),
+                None => NO_BACKEND,
+            };
 
-                AccountCapability {
-                    name: capability.name().to_owned(),
-                    backend: backend.clone(),
-                    level: support.level(),
-                    detail: support.detail().map(ToOwned::to_owned),
-                }
-            })
-            .collect();
+            AccountCapability {
+                name: capability.to_string(),
+                backends: Vec::from_iter(backend.map(|backend| backend.to_string())),
+                level: level(support),
+                detail: support.note().map(ToOwned::to_owned),
+            }
+        });
 
         printer.out(AccountCapabilityOutput {
             account: name,
-            capabilities,
+            capabilities: capabilities.collect(),
         })
     }
 }

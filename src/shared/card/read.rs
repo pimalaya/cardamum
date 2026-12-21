@@ -8,12 +8,15 @@ use core::fmt;
 use anyhow::Result;
 use base64_codec::codec::Base64Codec;
 use clap::Parser;
+use io_pim::capability::PimCapability;
 use pimalaya_cli::printer::Printer;
 use schemars::JsonSchema;
 use serde::Serialize;
 
-use crate::capability::Capability;
-use crate::shared::{arg::AddressbookIdArg, card::list::CardRow, client::AddressbookClient};
+use crate::{
+    client::Client,
+    shared::{arg::AddressbookIdArg, card::list::CardRow},
+};
 
 /// Read a card: its row as `card list` prints it, and its raw vCard.
 ///
@@ -37,8 +40,8 @@ pub struct CardReadCommand {
 }
 
 impl CardReadCommand {
-    pub fn execute(self, printer: &mut impl Printer, client: &mut AddressbookClient) -> Result<()> {
-        client.require(&[Capability::CardRead])?;
+    pub fn execute(self, printer: &mut impl Printer, client: &mut Client) -> Result<()> {
+        client.require(&[PimCapability::CardRead])?;
         let addressbook_id = client.account.addressbook_id(self.addressbook.id)?;
         let card = client.get_card(&addressbook_id, &self.card_id)?;
         let contents = CardContents::new(card.contents.clone());

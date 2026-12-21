@@ -18,7 +18,7 @@
 #[cfg(any(feature = "gpeople", feature = "jmap", feature = "msgraph"))]
 use pimalaya_cli::output::Paginated;
 use pimalaya_cli::{
-    account::{AccountCheckOutput, AccountListOutput},
+    account::{AccountCheckEvent, AccountCheckOutput, AccountListOutput},
     capability::AccountCapabilityOutput,
     clap::commands::json_schema::JsonSchemaRegistry,
     error::ErrorReport,
@@ -26,14 +26,7 @@ use pimalaya_cli::{
 };
 use schemars::JsonSchema;
 
-#[cfg(any(
-    feature = "vdir",
-    feature = "pimdir",
-    feature = "carddav",
-    feature = "jmap",
-    feature = "msgraph",
-    feature = "gpeople"
-))]
+#[cfg(bindings)]
 use crate::shared::card::search::CardSearchOutput;
 #[cfg(any(
     feature = "carddav",
@@ -43,15 +36,10 @@ use crate::shared::card::search::CardSearchOutput;
     feature = "vdir"
 ))]
 use crate::shared::receipt::IdReceipt;
-#[cfg(any(
-    feature = "carddav",
-    feature = "gpeople",
-    feature = "jmap",
-    feature = "msgraph"
-))]
+#[cfg(network)]
 use crate::shared::refusal::Refusable;
 use crate::{
-    error::{ErrorCode, ItemError},
+    error::{code::ErrorCode, item::ItemError},
     shared::{
         addressbook::{create::AddressbookCreateOutput, list::AddressbookListOutput},
         card::{
@@ -76,12 +64,7 @@ pub fn registry() -> JsonSchemaRegistry {
         };
     }
 
-    #[cfg(any(
-        feature = "carddav",
-        feature = "gpeople",
-        feature = "jmap",
-        feature = "msgraph"
-    ))]
+    #[cfg(network)]
     macro_rules! refusable {
         ($key:expr, $ty:ty) => {
             registry.insert::<Refusable<$ty>>($key);
@@ -91,18 +74,12 @@ pub fn registry() -> JsonSchemaRegistry {
     insert!("cardamum-account-capability", AccountCapabilityOutput);
     insert!("cardamum-account-list", AccountListOutput);
     insert!("cardamum-account-check", AccountCheckOutput<ErrorCode>);
+    registry.insert_events::<AccountCheckEvent<ErrorCode>>("cardamum-account-check");
     insert!("cardamum-addressbook-list", AddressbookListOutput);
     insert!("cardamum-addressbook-create", AddressbookCreateOutput);
     insert!("cardamum-card-list", CardListOutput);
     insert!("cardamum-card-read", CardReadOutput);
-    #[cfg(any(
-        feature = "vdir",
-        feature = "pimdir",
-        feature = "carddav",
-        feature = "jmap",
-        feature = "msgraph",
-        feature = "gpeople"
-    ))]
+    #[cfg(bindings)]
     insert!("cardamum-card-search", CardSearchOutput);
     // NOTE: a build prints the card, or under `-o` the file written.
     insert!(

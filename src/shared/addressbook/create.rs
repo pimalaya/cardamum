@@ -7,12 +7,12 @@ use core::fmt;
 
 use anyhow::Result;
 use clap::Parser;
+use io_pim::capability::PimCapability;
 use pimalaya_cli::{printer::Printer, sanitize};
 use schemars::JsonSchema;
 use serde::Serialize;
 
-use crate::capability::Capability;
-use crate::shared::client::AddressbookClient;
+use crate::client::Client;
 
 /// Create a new addressbook.
 ///
@@ -43,16 +43,16 @@ pub struct AddressbookCreateCommand {
 }
 
 impl AddressbookCreateCommand {
-    pub fn execute(self, printer: &mut impl Printer, client: &mut AddressbookClient) -> Result<()> {
-        let mut capabilities = vec![Capability::AddressbookCreate];
+    pub fn execute(self, printer: &mut impl Printer, client: &mut Client) -> Result<()> {
+        let mut capabilities = vec![PimCapability::AddressbookCreate];
         if self.id.is_some() {
-            capabilities.push(Capability::AddressbookCreateId);
+            capabilities.push(PimCapability::AddressbookCreateId);
         }
         if self.description.is_some() {
-            capabilities.push(Capability::AddressbookDescription);
+            capabilities.push(PimCapability::AddressbookUpdateDescription);
         }
         if self.color.is_some() {
-            capabilities.push(Capability::AddressbookColor);
+            capabilities.push(PimCapability::AddressbookUpdateColor);
         }
         client.check_new_addressbook(self.id.as_deref().unwrap_or(&self.name))?;
         client.require(&capabilities)?;

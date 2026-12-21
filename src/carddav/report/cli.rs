@@ -7,7 +7,8 @@ use clap::Subcommand;
 use pimalaya_cli::printer::Printer;
 
 use crate::carddav::{
-    client::{CarddavClient, check_addressbook_id, check_card_id},
+    check::{check_addressbook_id, check_card_id},
+    client::CarddavClient,
     report::{
         multiget::CarddavReportMultigetCommand, query::CarddavReportQueryCommand,
         raw::CarddavReportRawCommand, sync::CarddavReportSyncCommand,

@@ -10,8 +10,9 @@
 //! configuration with the welcome, [`cli`] declares the parser and
 //! resolves the account a command runs against, [`config`] parses the
 //! TOML accounts, [`account`] inspects and validates them. Every command
-//! runs over a [`session`], which keeps the unified client across the
-//! commands of a [`repl`] and the tool calls of an [`mcp`] server.
+//! runs over a [`session`], which keeps the account, its secrets and its
+//! two clients across the commands of a [`repl`] and the tool calls of an
+//! [`mcp`] server.
 //!
 //! The command tree splits in three. The unified API (`addressbook`,
 //! `card`) is the cross-protocol surface, serving the union of what the
@@ -30,15 +31,17 @@
 //! (`search`, `count`), and its other operator commands ship as the
 //! separate pimdir binary.
 //!
-//! The unified commands run over [`shared::client`]'s
-//! `AddressbookClient`, one `BackendClient` variant per compiled-in
-//! backend. The global `--backend` flag ([`backend`]) picks it: `auto`
-//! takes the first configured one, a named value bails without it.
+//! Both surfaces run on one shape, a [`client`]: an App and the account's
+//! backends as io-pim endpoints, translated from the configuration by
+//! `config::pim`, each keeping its session once a command opened it. The
+//! unified client holds the one backend the global `--backend` flag
+//! ([`backend`]) picks: `auto` takes the first configured one, a named
+//! value bails without it. The raw client holds them all.
 //!
-//! Each unified method matches the active backend and calls its
-//! per-protocol backend.rs adapter, which maps the shared
-//! [`shared::addressbook`] and [`shared::card`] types onto that protocol
-//! crate's client.
+//! Each unified method (`shared::run`) runs one io-pim capability on that
+//! backend and maps its answer onto the shared [`shared::addressbook`] and
+//! [`shared::card`] types, its failure onto cardamum's codes and words
+//! (`error::pim`). The bindings themselves live in the protocol crates.
 //!
 //! The backends: carddav over io-webdav, jmap over io-jmap, msgraph over
 //! io-msgraph, people over io-gpeople, vdir over io-vdir and pimdir over
@@ -47,11 +50,10 @@
 //! The catalogue: [`app`] declares with io-free's `app!` the std host
 //! modules every coroutine runs on (io-net-std, io-env-std, io-fs-std,
 //! io-process-std, io-random-std): the configuration loader, the secret
-//! commands, vdir and the four network backends. Each of these keeps one
-//! `App` beside the session state its library lends to every command
-//! (`app.carddav_card_list(&mut session, ..)`), connecting with the
-//! profile `config::net` adds when the backend is first used. io-pimdir's
-//! blocking client does its own I/O.
+//! commands and the backends. One `App` runs a whole client, every backend
+//! connecting with a profile of its own, which `config::net` adds when it is
+//! first used; a `carddav` command runs on it with the session of its
+//! endpoint (`app.carddav_card_list(session, ..)`).
 //!
 //! The cross-backend layer is owned here, not by a per-domain
 //! aggregator crate, per the org's aggregator-retirement decision: the
@@ -84,6 +86,7 @@ mod capability;
 #[cfg(feature = "carddav")]
 mod carddav;
 mod cli;
+mod client;
 mod config;
 mod error;
 #[cfg(feature = "gpeople")]
@@ -116,12 +119,7 @@ use pimalaya_cli::{
 use pimalaya_config::toml::ConfigMissingError;
 use simd_cpu::SimdCpu;
 
-use crate::{
-    cli::Cli,
-    config::Config,
-    error::ErrorCode,
-    session::{Session, SessionAccount},
-};
+use crate::{cli::Cli, config::Config, error::code::ErrorCode, session::Session};
 
 fn main() {
     // NOTE: the vCard codecs read the installed CPU token, the portable
@@ -152,24 +150,18 @@ fn main() {
 /// Runs the subcommand, or meets a bare `cardamum`.
 fn execute(cli: Cli, printer: &mut StdoutPrinter) -> Result<()> {
     Logger::try_init(&cli.log)?;
-    let account = SessionAccount {
-        config_paths: &cli.config.paths,
-        name: cli.account.name.as_deref(),
-        backend: cli.backend,
-    };
+    let config_paths = &cli.config.paths;
 
     let Some(cmd) = cli.cmd else {
         let config_missing = || {
-            let config = Config::load(account.config_paths);
+            let config = Config::load(config_paths);
             config.err().filter(|err| err.is::<ConfigMissingError>())
         };
         return meet_bare_invocation(printer, Cli::command(), config_missing);
     };
 
-    let mut session = Session {
-        account,
-        ..Default::default()
-    };
-
-    cmd.execute(printer, &mut session)
+    let mut session = Session::new(config_paths, cli.account.name.as_deref(), cli.backend);
+    let result = cmd.execute(printer, &mut session);
+    session.close();
+    result
 }

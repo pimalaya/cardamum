@@ -313,7 +313,7 @@ fn account_capability_answers_one_row_per_capability() {
     let tool = tool(&answers[0], "account_capability");
     let row = &tool["outputSchema"]["$defs"]["AccountCapability"];
     let required = row["required"].as_array().unwrap();
-    assert!(required.contains(&json!("backend")), "{row}");
+    assert!(required.contains(&json!("backends")), "{row}");
 
     let result = &answers[1]["result"];
     assert_ne!(result["isError"], true, "{result}");
@@ -324,7 +324,7 @@ fn account_capability_answers_one_row_per_capability() {
 
     let rows = output["capabilities"].as_array().unwrap();
     let row = rows.iter().find(|row| row["name"] == "card.list").unwrap();
-    assert_eq!(row["backend"], "vdir");
+    assert_eq!(row["backends"], json!(["vdir"]));
     assert_eq!(row["level"], "full");
 }
 

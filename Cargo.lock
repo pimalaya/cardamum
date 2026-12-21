@@ -144,6 +144,8 @@ dependencies = [
  "io-net",
  "io-net-std",
  "io-oauth",
+ "io-pim",
+ "io-pim-backends",
  "io-pimdir",
  "io-process-std",
  "io-random-std",
@@ -182,6 +184,15 @@ name = "cfg-if"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
+
+[[package]]
+name = "chrono"
+version = "0.4.46"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5431821880927e54cba8ee9780c01a498b96e7ae3e8fc9916bdd85c073c1e8cb"
+dependencies = [
+ "num-traits",
+]
 
 [[package]]
 name = "clap"
@@ -902,6 +913,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "io-pim"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "io-free",
+ "io-process",
+ "io-sasl",
+ "mime-rs",
+ "pimalaya-config",
+ "secrecy",
+]
+
+[[package]]
+name = "io-pim-backends"
+version = "0.1.0"
+dependencies = [
+ "io-free",
+ "io-pim",
+ "io-webdav",
+]
+
+[[package]]
 name = "io-pimdir"
 version = "1.0.0"
 dependencies = [
@@ -955,6 +988,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "io-sasl"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b74074034a8b5a55a08c4effb9d71c64ecea0617865cdcecde04721ffd877075"
+dependencies = [
+ "base64-codec",
+ "hmac",
+ "log",
+ "pbkdf2",
+ "secrecy",
+ "sha2",
+ "thiserror",
+ "unicode-normalization",
+]
+
+[[package]]
 name = "io-socks"
 version = "0.1.0"
 dependencies = [
@@ -998,6 +1047,8 @@ dependencies = [
  "io-free",
  "io-http",
  "io-net",
+ "io-pim",
+ "io-random",
  "log",
  "memchr",
  "secrecy",
@@ -1325,6 +1376,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "pbkdf2"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "112d82ceb8c5bf524d9af484d4e4970c9fd5a0cc15ba14ad93dccd28873b0629"
+dependencies = [
+ "digest",
+ "hmac",
+]
+
+[[package]]
 name = "pem-rfc7468"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1342,8 +1403,6 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 [[package]]
 name = "pimalaya-cli"
 version = "0.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "63165905335de3f0bfaa3d47e9101bcd562e55722a51c5a4bfff0a560f7d135a"
 dependencies = [
  "anyhow",
  "base64-codec",
@@ -2383,11 +2442,3 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
-
-[[patch.unused]]
-name = "io-pim"
-version = "0.1.0"
-
-[[patch.unused]]
-name = "io-pim-backends"
-version = "0.1.0"

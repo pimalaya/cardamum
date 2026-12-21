@@ -24,12 +24,13 @@ use pimalaya_cli::{
 use serde_json::{Value, json};
 
 use crate::{
+    backend::Backend,
     capability,
-    cli::{Cli, Command, resolve_account},
-    error::ErrorCode,
+    cli::{Cli, Command},
+    client::Client,
+    error::code::ErrorCode,
     json_schema,
     session::Session,
-    shared::client::AddressbookClient,
 };
 
 /// What the server tells the agent at initialization.
@@ -70,14 +71,7 @@ const TOOLS: &[McpTool] = &[
     McpTool::write("addressbook", "delete", true),
     McpTool::read("card", "list"),
     McpTool::read("card", "read"),
-    #[cfg(any(
-        feature = "vdir",
-        feature = "pimdir",
-        feature = "carddav",
-        feature = "jmap",
-        feature = "msgraph",
-        feature = "gpeople"
-    ))]
+    #[cfg(bindings)]
     McpTool::read("card", "search"),
     McpTool::write("card", "add", false),
     McpTool::write("card", "update", true),
@@ -111,19 +105,18 @@ pub struct McpCommand {
 impl McpCommand {
     /// Serves JSON-RPC requests off stdin until EOF, answering each on
     /// stdout.
+    ///
+    /// The account loads and its backend is picked first, so a missing
+    /// configuration or account fails the server rather than its first
+    /// call, and the tools listed are the ones that backend serves.
     pub fn execute(self, session: &mut Session) -> Result<()> {
-        let account = session.account;
-
-        // NOTE: resolved once up front, so a missing configuration or
-        // account fails the server rather than its first call, and the
-        // tools listed are the ones the account's backend serves.
-        let (config, name, account_config) = resolve_account(account.config_paths, account.name)?;
-        let client = AddressbookClient::new(config, name, account_config, account.backend)?;
-        let backend = client.backend().to_string();
+        let client = Client::unified(session.source.load()?, session.backend)?;
+        let backend = client.backend;
+        session.unified = Some(client);
 
         PATHS_CLOSED.store(true, Ordering::Relaxed);
 
-        let tools = McpToolSpec::all(self.allow_write, Some(&backend));
+        let tools = McpToolSpec::all(self.allow_write, Some(backend));
         let definitions: Vec<Value> = tools.iter().map(|tool| tool.definition.clone()).collect();
 
         let mut server = McpServer { session, tools };
@@ -177,7 +170,7 @@ impl McpToolSpec {
     ///
     /// With a backend, a tool it does not serve at all is left out, as
     /// the capability tables know without connecting.
-    fn all(allow_write: bool, backend: Option<&str>) -> Vec<Self> {
+    fn all(allow_write: bool, backend: Option<Backend>) -> Vec<Self> {
         let mut cli = Cli::command();
         cli.build();
 
@@ -314,9 +307,10 @@ mod tests {
     }
 
     /// pimdir takes no addressbook write, so a server over it lists none.
+    #[cfg(feature = "pimdir")]
     #[test]
     fn a_tool_the_backend_cannot_serve_is_not_listed() {
-        let tools = names(&McpToolSpec::all(true, Some("pimdir")));
+        let tools = names(&McpToolSpec::all(true, Some(Backend::Pimdir)));
         assert!(
             !tools.iter().any(|name| name.starts_with("addressbook_c")),
             "{tools:?}"

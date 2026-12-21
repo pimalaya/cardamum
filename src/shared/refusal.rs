@@ -19,7 +19,10 @@ use pimalaya_cli::{
 use schemars::JsonSchema;
 use serde::Serialize;
 
-use crate::error::{CodedCause, ErrorCode, code};
+use crate::error::{
+    code::ErrorCode,
+    report::{CodedCause, code},
+};
 
 /// The result of a protocol command the server refused.
 #[derive(Debug, Serialize, JsonSchema)]
@@ -134,7 +137,7 @@ mod tests {
     use serde_json::json;
 
     use crate::{
-        error::{ErrorCode, coded_cause},
+        error::{code::ErrorCode, report::coded_cause},
         shared::refusal::{Reader, Refusal, print},
     };
 

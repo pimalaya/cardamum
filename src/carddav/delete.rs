@@ -8,7 +8,7 @@ use io_webdav::client::WebdavRun;
 use pimalaya_cli::printer::Printer;
 
 use crate::{
-    carddav::client::{CarddavClient, card_refusal},
+    carddav::{client::CarddavClient, error::card_refusal},
     shared::receipt::IdReceipt,
 };
 
@@ -32,11 +32,11 @@ pub struct CarddavDeleteCommand {
 }
 
 impl CarddavDeleteCommand {
-    pub fn execute(self, printer: &mut impl Printer, mut client: CarddavClient) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, client: CarddavClient) -> Result<()> {
         client
             .app
             .carddav_card_delete(
-                &mut client.session,
+                client.session,
                 &self.addressbook_id,
                 &self.card_id,
                 self.if_match.as_deref(),

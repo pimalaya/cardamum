@@ -4,12 +4,12 @@
 
 use anyhow::Result;
 use clap::Parser;
+use io_pim::capability::PimCapability;
 use pimalaya_cli::printer::Printer;
 
-use crate::capability::Capability;
+use crate::client::Client;
 use crate::shared::{
     arg::AddressbookIdArg,
-    client::AddressbookClient,
     receipt::{Write, WriteReceipt},
 };
 
@@ -38,10 +38,10 @@ pub struct CardDeleteCommand {
 }
 
 impl CardDeleteCommand {
-    pub fn execute(self, printer: &mut impl Printer, client: &mut AddressbookClient) -> Result<()> {
-        let mut capabilities = vec![Capability::CardDelete];
+    pub fn execute(self, printer: &mut impl Printer, client: &mut Client) -> Result<()> {
+        let mut capabilities = vec![PimCapability::CardDelete];
         if self.if_match.is_some() {
-            capabilities.push(Capability::CardDeleteIfMatch);
+            capabilities.push(PimCapability::CardDeleteIfMatch);
         }
         client.require(&capabilities)?;
 

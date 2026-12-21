@@ -24,7 +24,7 @@ What a user of v1.0.0 sees change with the move, one line each. The requirements
 
 ### Errors
 
-- A refused connection reads `HTTP send failed: cannot connect`, its cause (`Connection refused (os error 111)`) in `sources`, where it read `connect <address>`: the address is named nowhere.
+- A refused connection reads `HTTP send failed: cannot connect`, then `Network request failed`, `connect <address>` and its cause (`Connection refused (os error 111)`) in `sources`, where it read `connect <address>` first: the address is one level of the chain.
 - A JMAP session read refused with 403 or 429 is coded `permission-denied` or `rate-limited`, where it printed `null`.
 - A 401 from a CardDAV block without `auth`, met by the write that follows a composer, shows under `Cannot edit vCard ..`.
 - A refusal naming a quota beside the invalid vCard is coded `quota-exceeded` and loses the hint on the vCard, which v1 added to any 400 or 403 naming one.

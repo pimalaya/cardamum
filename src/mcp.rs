@@ -297,6 +297,7 @@ mod tests {
                 "addressbook_list",
                 "card_list",
                 "card_read",
+                #[cfg(bindings)]
                 "card_search"
             ]
         );

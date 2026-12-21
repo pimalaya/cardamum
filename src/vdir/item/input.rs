@@ -14,7 +14,7 @@ use clap::{Parser, ValueEnum};
 use io_vdir::item::VdirItemKind;
 use pimalaya_cli::session::check_stdin;
 
-use crate::error::ErrorCode;
+use crate::error::code::ErrorCode;
 
 /// Positional item source shared by `item add` and `item update`.
 #[derive(Debug, Parser)]

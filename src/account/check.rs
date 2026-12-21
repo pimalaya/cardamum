@@ -6,10 +6,18 @@
 //! The backends of one account run on one raw client, so a secret command
 //! two of them name is spawned once.
 
+#[cfg(feature = "vdir")]
+use std::path::Path;
 use std::path::PathBuf;
 
 use anyhow::Result;
+#[cfg(feature = "vdir")]
+use anyhow::bail;
 use clap::Parser;
+#[cfg(any(feature = "msgraph", feature = "gpeople"))]
+use io_pim::{capability::PimCapability, collection::PimCollectionListParams, run::PimRun};
+#[cfg(feature = "pimdir")]
+use io_pimdir::client::pim::PimdirItemDomain;
 #[cfg(network)]
 use pimalaya_cli::account::BackendCheckTls;
 use pimalaya_cli::{
@@ -20,20 +28,25 @@ use pimalaya_cli::{
 #[cfg(network)]
 use pimalaya_config::net::{RustlsCryptoConfig, TlsConfig, TlsProviderConfig};
 
+#[cfg(bindings)]
+use crate::client::Client;
+#[cfg(any(feature = "carddav", feature = "vdir", feature = "pimdir"))]
+use crate::client::endpoint;
+#[cfg(any(feature = "carddav", feature = "pimdir"))]
+use crate::client::opened;
+#[cfg(network)]
+use crate::config::AccountConfig;
+#[cfg(any(feature = "carddav", feature = "msgraph", feature = "gpeople"))]
+use crate::error::pim::report;
+#[cfg(feature = "pimdir")]
+use crate::pimdir::{client::PimdirClient, error::failure};
 use crate::{
     backend::{Backend, not_built, unmatched},
     error::{code::ErrorCode, report::code},
     session::LoadedAccount,
 };
 #[cfg(feature = "carddav")]
-use crate::{
-    carddav::client::CarddavClient,
-    client::{endpoint, opened},
-    config::CarddavConfig,
-    error::pim::report,
-};
-#[cfg(bindings)]
-use crate::{client::Client, config::AccountConfig};
+use crate::{carddav::client::CarddavClient, config::CarddavConfig};
 
 /// Validate the account configuration.
 ///
@@ -87,8 +100,14 @@ impl AccountCheckCommand {
 
         for (i, name) in names.iter().enumerate() {
             let check = match name.parse() {
-                #[cfg(bindings)]
-                Ok(backend) => check_backend(&mut client, &loaded.config, backend),
+                #[cfg(network)]
+                Ok(backend) => {
+                    let mut check = backend_check(name, connect(&mut client, backend));
+                    check.tls = backend_tls(&loaded.config, backend);
+                    check
+                }
+                #[cfg(all(bindings, not(network)))]
+                Ok(backend) => backend_check(name, connect(&mut client, backend)),
                 #[cfg(not(bindings))]
                 Ok(Backend::Auto) => backend_check(name, Ok(())),
                 Err(_) => backend_check(name, Err(not_built(name))),
@@ -121,23 +140,87 @@ impl AccountCheckCommand {
     }
 }
 
-/// Checks `backend`, which `config` declares, on `client`.
+/// Checks `backend` on `client`, proving it answers.
 #[cfg(bindings)]
-fn check_backend(
-    client: &mut Client,
-    config: &AccountConfig,
-    backend: Backend,
-) -> BackendCheck<ErrorCode> {
-    let name = backend.name();
+fn connect(client: &mut Client, backend: Backend) -> Result<()> {
     match backend {
-        Backend::Auto => backend_check(name, Err(unmatched(backend))),
+        Backend::Auto => Err(unmatched(backend)),
         #[cfg(feature = "carddav")]
-        Backend::Carddav => {
-            let mut check = backend_check(name, connect_carddav(client));
-            check.tls = config.carddav.as_ref().and_then(carddav_tls);
-            check
-        }
+        Backend::Carddav => connect_carddav(client),
+        #[cfg(feature = "jmap")]
+        Backend::Jmap => client.open(backend),
+        #[cfg(feature = "msgraph")]
+        Backend::Msgraph => list_addressbooks(client, backend),
+        #[cfg(feature = "gpeople")]
+        Backend::Gpeople => list_addressbooks(client, backend),
+        #[cfg(feature = "pimdir")]
+        Backend::Pimdir => connect_pimdir(client),
+        #[cfg(feature = "vdir")]
+        Backend::Vdir => connect_vdir(client),
     }
+}
+
+/// The TLS `backend` connects with under `config`, none for a local
+/// backend or a cleartext server.
+#[cfg(network)]
+fn backend_tls(config: &AccountConfig, backend: Backend) -> Option<BackendCheckTls> {
+    match backend {
+        #[cfg(feature = "carddav")]
+        Backend::Carddav => config.carddav.as_ref().and_then(carddav_tls),
+        #[cfg(feature = "jmap")]
+        Backend::Jmap => {
+            let jmap = config.jmap.as_ref();
+            let jmap = jmap.filter(|jmap| !is_cleartext(&jmap.server));
+            jmap.map(|jmap| trust(&jmap.tls))
+        }
+        #[cfg(feature = "msgraph")]
+        Backend::Msgraph => config.msgraph.as_ref().map(|msgraph| trust(&msgraph.tls)),
+        #[cfg(feature = "gpeople")]
+        Backend::Gpeople => config.gpeople.as_ref().map(|gpeople| trust(&gpeople.tls)),
+        _ => None,
+    }
+}
+
+/// Checks the vdir home is a directory, a local tree having nothing to
+/// connect to.
+#[cfg(feature = "vdir")]
+fn connect_vdir(client: &mut Client) -> Result<()> {
+    let root = &endpoint!(client, Vdir)?.config.root;
+    if !Path::new(root.as_str()).is_dir() {
+        bail!("Vdir home `{root}` does not exist or is not a directory");
+    }
+
+    Ok(())
+}
+
+/// Opens the pimdir store, reads its collection list and probes a producer.
+///
+/// That exercises the index the unified commands read through and the
+/// staging lock their writes take, a local store having no handshake nor
+/// authentication to check.
+#[cfg(feature = "pimdir")]
+fn connect_pimdir(client: &mut Client) -> Result<()> {
+    client.open(Backend::Pimdir)?;
+
+    let session = opened(endpoint!(client, Pimdir)?)?;
+    let listed = session.list_item_collections(PimdirItemDomain::Contact);
+    listed.map_err(failure)?;
+    PimdirClient { session }.probe()
+}
+
+/// Opens `backend`, whose opening sends nothing, and lists its address
+/// books, proving the token works.
+#[cfg(any(feature = "msgraph", feature = "gpeople"))]
+fn list_addressbooks(client: &mut Client, backend: Backend) -> Result<()> {
+    client.open(backend)?;
+
+    let backends = &mut client.backends.pim;
+    backends.set_override(PimCapability::AddressbookList, backend.name());
+
+    let listed = client
+        .app
+        .addressbook_list(backends, &PimCollectionListParams);
+    listed.map(drop).map_err(report)
 }
 
 /// Resolves the CardDAV context root, then walks the principal and the
@@ -212,8 +295,203 @@ fn trust(tls: &TlsConfig) -> BackendCheckTls {
     }
 }
 
+#[cfg(all(test, feature = "pimdir"))]
+mod pimdir_tests {
+    use std::fs::{self, OpenOptions};
+
+    use anyhow::Result;
+    use io_pimdir::client::PimdirStore;
+    use pimalaya_cli::error::code_of;
+
+    use crate::{
+        account::check::{backend_check, connect_pimdir},
+        backend::Backend,
+        client::Client,
+        config::{AccountConfig, Config, PimdirConfig},
+        error::code::ErrorCode,
+        session::LoadedAccount,
+    };
+
+    /// Checks the store `config` names, as the command does.
+    fn checked(config: &PimdirConfig) -> Result<()> {
+        let account = AccountConfig {
+            pimdir: Some(config.clone()),
+            ..Default::default()
+        };
+        let loaded = LoadedAccount::new(Config::default(), String::from("a"), account);
+        connect_pimdir(&mut Client::unified(&loaded, Backend::Pimdir)?)
+    }
+
+    /// A store a reader opens but whose staging lock a producer cannot
+    /// take fails the check rather than the first write.
+    #[test]
+    fn a_store_no_producer_opens_fails_the_check() {
+        let dir = tempfile::tempdir().unwrap();
+        PimdirStore::open(dir.path())
+            .unwrap()
+            .ensure_collection("book", "text/vcard")
+            .unwrap();
+        let lock = dir.path().join("objects.lock");
+        let _ = fs::remove_file(&lock);
+        fs::create_dir(&lock).unwrap();
+
+        let config = PimdirConfig {
+            root: dir.path().to_path_buf(),
+            account: None,
+        };
+        assert!(checked(&config).is_err());
+    }
+
+    /// The check takes the staging lock through a producer probe, which
+    /// leaves no file in the blob tree.
+    #[test]
+    fn a_check_leaves_no_body_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        PimdirStore::open(dir.path())
+            .unwrap()
+            .ensure_collection("book", "text/vcard")
+            .unwrap();
+
+        let config = PimdirConfig {
+            root: dir.path().to_path_buf(),
+            account: None,
+        };
+        checked(&config).unwrap();
+
+        let objects = dir.path().join("objects");
+        let left: Vec<_> = match fs::read_dir(&objects) {
+            Ok(entries) => entries.map(|entry| entry.unwrap().path()).collect(),
+            Err(_) => Vec::new(),
+        };
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    /// A collector holding the staging lock fails the check at once with
+    /// `store-busy`, rather than leaving it waiting, and the check stages
+    /// nothing into the blob tree.
+    #[test]
+    fn a_held_staging_lock_fails_the_check_as_busy() {
+        let dir = tempfile::tempdir().unwrap();
+        PimdirStore::open(dir.path())
+            .unwrap()
+            .ensure_collection("book", "text/vcard")
+            .unwrap();
+        let collector = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.path().join("objects.lock"))
+            .unwrap();
+        collector.try_lock().unwrap();
+
+        let config = PimdirConfig {
+            root: dir.path().to_path_buf(),
+            account: None,
+        };
+        let err = checked(&config).unwrap_err();
+        assert_eq!(code_of(&err), Some(ErrorCode::StoreBusy), "{err:#}");
+
+        // NOTE: the report carries the code too, as the failure object
+        // of any other command would.
+        let check = backend_check("pimdir", checked(&config));
+        let check = serde_json::to_value(check).unwrap();
+        assert_eq!(check["code"], "store-busy", "{check}");
+
+        drop(collector);
+        let check = backend_check("pimdir", checked(&config));
+        let check = serde_json::to_value(check).unwrap();
+        assert_eq!(check.get("code"), Some(&serde_json::Value::Null), "{check}");
+
+        let objects = dir.path().join("objects");
+        let left: Vec<_> = match fs::read_dir(&objects) {
+            Ok(entries) => entries.map(|entry| entry.unwrap().path()).collect(),
+            Err(_) => Vec::new(),
+        };
+        assert!(left.is_empty(), "{left:?}");
+    }
+}
+
+#[cfg(all(test, feature = "vdir"))]
+mod vdir_tests {
+    use core::{fmt, slice};
+
+    use std::{fs, path::Path};
+
+    use anyhow::Result;
+    use pimalaya_cli::{error::partial_outcome_of, output::Bytes, printer::Printer};
+    use serde::Serialize;
+
+    use crate::{account::check::AccountCheckCommand, backend::Backend};
+
+    /// A printer keeping what it is handed, as text.
+    #[derive(Default)]
+    struct Capture(String);
+
+    impl Printer for Capture {
+        fn out<T: fmt::Display + Serialize>(&mut self, data: T) -> Result<()> {
+            self.0.push_str(&data.to_string());
+            Ok(())
+        }
+
+        fn event<T: fmt::Display + serde::Serialize>(&mut self, _event: T) -> Result<()> {
+            Ok(())
+        }
+
+        fn out_bytes(&mut self, _bytes: Bytes) -> Result<()> {
+            Ok(())
+        }
+
+        fn is_json(&self) -> bool {
+            false
+        }
+    }
+
+    /// A script reads the verdict from the exit code, so a backend that
+    /// fails fails the command, naming it and why.
+    #[test]
+    fn a_failed_backend_fails_the_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        let check = |home: &Path| {
+            fs::write(
+                &config,
+                format!(
+                    "[accounts.test]\ndefault = true\nvdir.root = {:?}\n",
+                    home.display().to_string(),
+                ),
+            )
+            .unwrap();
+            let mut printer = Capture::default();
+            let result = AccountCheckCommand.execute(
+                &mut printer,
+                slice::from_ref(&config),
+                None,
+                Backend::Auto,
+            );
+            (result, printer.0)
+        };
+
+        let (result, out) = check(dir.path());
+        result.unwrap();
+        assert_eq!(out.trim_end(), "1/1 backends of test answered");
+
+        // NOTE: the report still prints, the failure only setting the
+        // partial-outcome exit status.
+        let (result, out) = check(&dir.path().join("missing"));
+        let err = result.unwrap_err();
+        let partial = partial_outcome_of(&err);
+        assert_eq!(partial.map(|partial| partial.status()), Some(3), "{err:#}");
+        let vdir = out.lines().find(|line| line.starts_with("vdir:"));
+        let vdir = vdir.unwrap_or_default();
+        assert!(
+            vdir.contains("FAIL (") && vdir.contains("does not exist"),
+            "{out}"
+        );
+    }
+}
+
 #[cfg(all(test, feature = "carddav"))]
-mod tests {
+mod carddav_tests {
     use std::path::PathBuf;
 
     use pimalaya_config::{net::TlsProviderConfig, secret::Secret};

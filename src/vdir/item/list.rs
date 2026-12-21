@@ -11,7 +11,10 @@ use pimalaya_cli::{columns::Columns, printer::Printer, sanitize};
 use schemars::JsonSchema;
 use serde::Serialize;
 
-use crate::vdir::{client::VdirClient, item::input::kind_str};
+use crate::vdir::{
+    client::{VdirClient, error},
+    item::input::kind_str,
+};
 
 /// List every item in the given collection, of any kind.
 ///
@@ -27,7 +30,7 @@ pub struct VdirItemListCommand {
 impl VdirItemListCommand {
     pub fn execute(self, printer: &mut impl Printer, mut client: VdirClient) -> Result<()> {
         let path = client.collection_path(&self.collection)?;
-        let items = client.app.vdir_item_list_read(&path)?;
+        let items = client.app.vdir_item_list_read(&path).map_err(error)?;
 
         let output = VdirItemListOutput {
             rows: items.into_iter().filter_map(ItemRow::from_item).collect(),

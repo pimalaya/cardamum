@@ -14,6 +14,8 @@
 //! backends the build carries.
 
 use anyhow::Result;
+#[cfg(bindings)]
+use io_pim::capability::PimCapabilities;
 use io_pim::capability::{PimCapability, PimSupport, pim_capability_support};
 use pimalaya_cli::{capability::CapabilityLevel, error::CodedError};
 
@@ -72,10 +74,39 @@ fn declared(backend: Backend) -> &'static [(PimCapability, PimSupport)] {
         Backend::Auto => &[],
         #[cfg(feature = "carddav")]
         Backend::Carddav => {
-            use io_pim::capability::PimCapabilities;
             use io_webdav::pim::carddav::CarddavPimConfig;
 
             CarddavPimConfig::CAPABILITIES
+        }
+        #[cfg(feature = "jmap")]
+        Backend::Jmap => {
+            use io_jmap::pim::JmapPimConfig;
+
+            JmapPimConfig::CAPABILITIES
+        }
+        #[cfg(feature = "msgraph")]
+        Backend::Msgraph => {
+            use io_msgraph::pim::MsgraphPimConfig;
+
+            MsgraphPimConfig::CAPABILITIES
+        }
+        #[cfg(feature = "gpeople")]
+        Backend::Gpeople => {
+            use io_gpeople::pim::GpeoplePimConfig;
+
+            GpeoplePimConfig::CAPABILITIES
+        }
+        #[cfg(feature = "pimdir")]
+        Backend::Pimdir => {
+            use io_pimdir::client::pim::PimdirPimConfig;
+
+            PimdirPimConfig::CAPABILITIES
+        }
+        #[cfg(feature = "vdir")]
+        Backend::Vdir => {
+            use io_vdir::pim::VdirPimConfig;
+
+            VdirPimConfig::CAPABILITIES
         }
     }
 }

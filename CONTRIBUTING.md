@@ -23,20 +23,20 @@ The pimdir derivations (link id, summary, sort key, content hash) are io-pimdir'
 
 Each backend sits behind its own cargo feature, and a network backend needs a TLS provider. The default set is every backend, `rustls-ring` and `vendored`.
 
-| Feature       | What it pulls in                                                     |
-|---------------|----------------------------------------------------------------------|
-| `carddav`     | io-webdav (`client`) on the app catalogue: the CardDAV backend       |
-| `jmap`        | io-jmap (`client`) on the app catalogue, the JSContact codec         |
-| `msgraph`     | io-msgraph (`client`) on the app catalogue: the Graph API            |
-| `gpeople`     | io-gpeople (`client`) on the app catalogue: the People API           |
-| `vdir`        | io-vdir (`client`) on the app catalogue: the vdir home               |
-| `pimdir`      | io-pimdir: the local pimdir store, its own blocking client           |
-| `rustls-ring` | the default TLS provider, on io-net-std alone                        |
-| `rustls-aws`  | Rustls with the aws-lc crypto provider, on io-net-std alone          |
-| `native-tls`  | the platform TLS stack, on io-net-std alone                          |
-| `vendored`    | SQLite and OpenSSL built from source rather than linked              |
+| Feature       | What it pulls in                                                       |
+|---------------|------------------------------------------------------------------------|
+| `carddav`     | io-webdav (`client`, `pim`) on the app catalogue: the CardDAV backend  |
+| `jmap`        | io-jmap (`client`, `pim`) on the app catalogue: the JMAP backend       |
+| `msgraph`     | io-msgraph (`client`, `pim`) on the app catalogue: the Graph API       |
+| `gpeople`     | io-gpeople (`client`, `pim`) on the app catalogue: the People API      |
+| `vdir`        | io-vdir (`client`, `pim`) on the app catalogue: the vdir home          |
+| `pimdir`      | io-pimdir (`client`, `pim`): the pimdir store, its own blocking client |
+| `rustls-ring` | the default TLS provider, on io-net-std alone                          |
+| `rustls-aws`  | Rustls with the aws-lc crypto provider, on io-net-std alone            |
+| `native-tls`  | the platform TLS stack, on io-net-std alone                            |
+| `vendored`    | SQLite and OpenSSL built from source rather than linked                |
 
-Each backend runs its library's commands on an io-free catalogue declared with `app!` (`app.carddav_card_list(session, ..)`) over the std host crate of each domain ([pimalaya/io-net-std](https://github.com/pimalaya/io-net-std) and its siblings io-env-std, io-fs-std, io-process-std and io-random-std): src/app.rs declares the one catalogue, on which the backends, the configuration loading and the secret commands run, its net module, which decides each connection's proxy and TLS, coming with a network feature and its random module with `carddav` and `vdir`. A client (src/client.rs) runs every backend of its account on one `App`, each network one connecting with a profile of its own (src/config/pim.rs, src/config/net.rs). The protocol crates take their `client` and `pim` features.
+A unified command runs on the backend's io-pim binding, a raw one on its library's own commands (`app.carddav_card_list(session, ..)`), both on an io-free catalogue declared with `app!` over the std host crate of each domain ([pimalaya/io-net-std](https://github.com/pimalaya/io-net-std) and its siblings io-env-std, io-fs-std, io-process-std and io-random-std): src/app.rs declares the one catalogue, on which the backends, the configuration loading and the secret commands run, its net module, which decides each connection's proxy and TLS, coming with a network feature and its random module with `carddav` and `vdir`. A client (src/client.rs) runs every backend of its account on one `App`, each network one connecting with a profile of its own (src/config/pim.rs, src/config/net.rs). The protocol crates take their `client` and `pim` features.
 
 The unified client is fully cfg-gated, so a change touching a feature gate or an import is checked against the feature matrix before it lands, the default build hiding what a single-backend build breaks. The CI `features` job runs clippy over every set, each backend alone included; locally:
 

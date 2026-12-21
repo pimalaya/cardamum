@@ -5,39 +5,35 @@
 
 use std::fmt;
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use io_pimdir::{
     client::{
-        reader::PimdirItem,
-        search::{
-            PimdirIndex, PimdirSearchClock, PimdirSearchHit, PimdirSearchMatched,
-            PimdirSearchOptions,
+        pim::{
+            PimdirItemDomain::Contact,
+            item::search::{PimdirItemHit, PimdirItemPage},
         },
+        search::{PimdirSearchClock, PimdirSearchMatched, PimdirSearchOptions},
     },
     search::{
         coverage::{PimdirSearchCoverage, PimdirSearchTemporal},
         plan::PimdirSearchCursor,
-        query::{PimdirQuery, PimdirQueryKind},
+        query::PimdirQuery,
     },
-    summary::{PimdirSummary, contact::PimdirContactSummary},
 };
 use pimalaya_cli::listing::Listing;
 use schemars::JsonSchema;
 use serde::Serialize;
 
 use crate::{
-    error::{self, ItemError},
-    pimdir::{backend::PimdirBackend, client::refusal},
-    shared::{card::list::CardRow, client::unreadable},
+    error::{item::ItemError, pim::item_errors},
+    pimdir::{client::PimdirClient, error::failure},
+    shared::card::{list::CardRow, page},
 };
 
-impl PimdirBackend {
+impl PimdirClient<'_> {
     /// One page of the cards `query` matches in the account, or in the
-    /// address book `addressbook` alone, ordered and paged by `options`.
-    ///
-    /// `skip` pages are first walked through the cursor on the one index
-    /// opened, their hits never read: past the end, the page holds no hit,
-    /// no next page and the coverage of the last page walked.
+    /// address book `addressbook` alone, ordered and paged by `options`,
+    /// past the first `skip` pages.
     ///
     /// A hit the store cannot read is an entry alone, coded as its failure
     /// is or `card-unreadable`, the other hits listed.
@@ -48,50 +44,8 @@ impl PimdirBackend {
         options: &PimdirSearchOptions,
         skip: usize,
     ) -> Result<PimdirCardPage> {
-        let query = self.scope(query, addressbook)?;
-        let index = self.index()?;
-        let mut options = options.clone();
-
-        for _ in 0..skip {
-            let skipped = index
-                .search(&query, &options)
-                .map_err(|err| refusal(err, "Search the pimdir index"))?;
-
-            match skipped.next {
-                Some(next) => options.after = Some(next),
-                None => {
-                    return Ok(PimdirCardPage {
-                        hits: Vec::new(),
-                        next: None,
-                        coverage: PimdirCardCoverage::from(&skipped.coverage),
-                        errors: Vec::new(),
-                    });
-                }
-            }
-        }
-
-        let answer = index
-            .search(&query, &options)
-            .map_err(|err| refusal(err, "Search the pimdir index"))?;
-
-        let mut hits = Vec::with_capacity(answer.hits.len());
-        let mut errors = Vec::new();
-
-        for hit in answer.hits {
-            let id = hit.seq.to_string();
-
-            match self.card_hit(&index, hit, addressbook) {
-                Ok(hit) => hits.push(hit),
-                Err(err) => errors.push(error::unreadable_card(Some(&id), err)),
-            }
-        }
-
-        Ok(PimdirCardPage {
-            hits,
-            next: answer.next,
-            coverage: PimdirCardCoverage::from(&answer.coverage),
-            errors,
-        })
+        let found = self.session.search_cards(query, addressbook, options, skip);
+        found.map(PimdirCardPage::from).map_err(failure)
     }
 
     /// How many cards `query` matches in the account, or in the address
@@ -101,91 +55,13 @@ impl PimdirBackend {
         query: PimdirQuery,
         addressbook: Option<&str>,
     ) -> Result<(u64, PimdirCardCoverage)> {
-        let query = self.scope(query, addressbook)?;
-        let answer = self
-            .index()?
-            .count(&query, &PimdirSearchClock::default())
-            .map_err(|err| refusal(err, "Count in the pimdir index"))?;
+        let clock = PimdirSearchClock::default();
+        let counted = self
+            .session
+            .count_matches(Contact, query, addressbook, &clock)
+            .map_err(failure)?;
 
-        Ok((answer.count, PimdirCardCoverage::from(&answer.coverage)))
-    }
-
-    /// Opens the store's search index for queries alone (io-pimdir
-    /// `PimdirIndex::open_query`): read-only, never created, rebuilt nor
-    /// refreshed.
-    fn index(&self) -> Result<PimdirIndex> {
-        let root = &self.inner.root;
-
-        PimdirIndex::open_query(root).map_err(|err| {
-            let context = format!("Open the pimdir search index of `{}`", root.display());
-            refusal(err, context)
-        })
-    }
-
-    /// `query` scoped to the account's cards, `addressbook` alone when
-    /// given, as io-pimdir scopes a query its coverage reads
-    /// ([`PimdirQuery::scoped`]).
-    fn scope(&self, query: PimdirQuery, addressbook: Option<&str>) -> Result<PimdirQuery> {
-        if let Some(addressbook) = addressbook {
-            self.known_collection(addressbook)?;
-        }
-
-        let account = self.inner.account.as_deref();
-        Ok(query.scoped(Some(PimdirQueryKind::Contact), account, addressbook))
-    }
-
-    /// A hit as `card list` lists a card: read through the index's own
-    /// reader, the queue not folded in, from the address book asked or
-    /// else the first holding it. A card the store cannot read, or whose
-    /// body cannot be read or reads as no vCard, fails, the error not
-    /// naming it, as `card list` makes it an entry. A body gone from the
-    /// blob tree is not hydrated (pimdir GUIDE §14): the hit lists.
-    fn card_hit(
-        &self,
-        index: &PimdirIndex,
-        hit: PimdirSearchHit,
-        addressbook: Option<&str>,
-    ) -> Result<PimdirCardHit> {
-        let asked = hit
-            .placements
-            .iter()
-            .find(|placement| Some(placement.collection.as_str()) == addressbook);
-        let Some(placement) = asked.or(hit.placements.first()) else {
-            bail!("The search index holds the card in no address book");
-        };
-
-        let item = index
-            .reader()
-            .get_item(&placement.collection, hit.seq)
-            .map_err(|err| refusal(err, "Cannot read the card from the store"))?;
-        // NOTE: a card dropped since the index read it keeps the index's title.
-        let item = match item {
-            Some(item) => item,
-            None => PimdirItem {
-                seq: hit.seq,
-                link_id: placement.link_id.clone(),
-                flags: placement.flags.clone(),
-                sort_key: placement.sort_key.clone(),
-                object: None,
-                level: placement.level,
-                summary: Some(PimdirSummary::Contact(PimdirContactSummary {
-                    full_name: hit.title,
-                    ..Default::default()
-                })),
-                retention: None,
-            },
-        };
-        let (card, err) = self.listed_card(&placement.collection, item);
-
-        if let Some(err) = err.or_else(|| unreadable(&card.contents)) {
-            return Err(err);
-        }
-
-        Ok(PimdirCardHit {
-            card: CardRow::from(card),
-            matched: hit.matched.map(PimdirCardMatched::from),
-            snippet: hit.snippet,
-        })
+        Ok((counted.count, PimdirCardCoverage::from(&counted.coverage)))
     }
 }
 
@@ -202,6 +78,17 @@ pub struct PimdirCardPage {
     pub errors: Vec<ItemError>,
 }
 
+impl From<PimdirItemPage> for PimdirCardPage {
+    fn from(found: PimdirItemPage) -> Self {
+        Self {
+            hits: found.hits.into_iter().map(PimdirCardHit::from).collect(),
+            next: found.next,
+            coverage: PimdirCardCoverage::from(&found.coverage),
+            errors: item_errors(found.errors),
+        }
+    }
+}
+
 /// A card the index matched.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -215,6 +102,16 @@ pub struct PimdirCardHit {
     /// A passage of the card naming a query word, `null` without an
     /// indexed body.
     pub snippet: Option<String>,
+}
+
+impl From<PimdirItemHit> for PimdirCardHit {
+    fn from(hit: PimdirItemHit) -> Self {
+        Self {
+            card: CardRow::from(page::card(hit.item)),
+            matched: hit.matched.map(PimdirCardMatched::from),
+            snippet: hit.snippet,
+        }
+    }
 }
 
 /// What a text term matched (pimdir SEARCH §8.2).
@@ -371,9 +268,13 @@ mod tests {
 
     use std::{fs, path::Path};
 
+    use io_pim::capability::PimDomain;
     use io_pimdir::{
         change::PimdirWriteOp,
-        client::{PimdirStore, search::PimdirIndexRefreshOptions},
+        client::{
+            PimdirStore,
+            search::{PimdirIndex, PimdirIndexRefreshOptions},
+        },
         collection::{PimdirCheckpoint, PimdirCollectionId, PimdirScope},
         placement::{
             PimdirBase, PimdirFlags, PimdirHandle, PimdirLevel, PimdirLinkId, PimdirPlacement,
@@ -382,16 +283,15 @@ mod tests {
         property::LABEL,
         search::plan::PimdirSearchSort,
         sql::search::FORMAT_VERSION,
-        summary::{contact, mail::PimdirMailSummary},
+        summary::{PimdirSummary, contact, mail::PimdirMailSummary},
     };
     use pimalaya_cli::error::code_of;
     use serde_json::json;
     use tempfile::TempDir;
 
     use crate::{
-        config::PimdirConfig,
-        error::ErrorCode,
-        pimdir::index::*,
+        error::code::ErrorCode,
+        pimdir::{fixture::Opened, index::*},
         shared::{card::Card, query::parse_query},
     };
 
@@ -436,12 +336,8 @@ mod tests {
             .unwrap();
     }
 
-    fn backend(root: &Path, account: Option<&str>) -> PimdirBackend {
-        PimdirBackend::new(PimdirConfig {
-            root: root.to_path_buf(),
-            account: account.map(String::from),
-        })
-        .unwrap()
+    fn backend(root: &Path, account: Option<&str>) -> Opened {
+        Opened::new(root, account).unwrap()
     }
 
     /// Applies the queue as the store's owner does.
@@ -506,7 +402,7 @@ mod tests {
     /// was never fetched; in `team` Dave; in the inbox a mail whose body
     /// was never fetched. Carol's and Dave's notes and the mail's subject
     /// name the offsite.
-    fn indexed_store() -> (TempDir, PimdirBackend) {
+    fn indexed_store() -> (TempDir, Opened) {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         for book in [BOOK, TEAM] {
@@ -592,18 +488,19 @@ mod tests {
         parse_query(&[text.to_string()], true).unwrap()
     }
 
-    fn page(backend: &PimdirBackend, text: &str, addressbook: Option<&str>) -> PimdirCardPage {
+    fn page(backend: &Opened, text: &str, addressbook: Option<&str>) -> PimdirCardPage {
         let options = PimdirSearchOptions {
             sort: PimdirSearchSort::Title,
             ..Default::default()
         };
         backend
+            .raw()
             .search_cards(query(text), addressbook, &options, 0)
             .unwrap()
     }
 
     /// The display names of the hits of `text`, in name order.
-    fn names(backend: &PimdirBackend, text: &str, addressbook: Option<&str>) -> Vec<String> {
+    fn names(backend: &Opened, text: &str, addressbook: Option<&str>) -> Vec<String> {
         page(backend, text, addressbook)
             .hits
             .into_iter()
@@ -680,14 +577,14 @@ mod tests {
         let (_dir, backend) = indexed_store();
 
         for (text, cards) in [("email:@example.org", 4), ("kind:contact", 5)] {
-            let (count, coverage) = backend.count_cards(query(text), None).unwrap();
+            let (count, coverage) = backend.raw().count_cards(query(text), None).unwrap();
             assert_eq!(count, cards, "{text}");
             assert!(coverage.complete, "{text}: {coverage:?}");
             assert_eq!(coverage.bodiless, 0, "{text}");
             assert_eq!(coverage.to_string(), "", "{text}");
         }
 
-        let (count, coverage) = backend.count_cards(query("has:phone"), None).unwrap();
+        let (count, coverage) = backend.raw().count_cards(query("has:phone"), None).unwrap();
         assert_eq!(count, 1);
         assert!(!coverage.complete, "{coverage:?}");
         assert_eq!(coverage.bodiless, 1);
@@ -741,11 +638,15 @@ mod tests {
         assert_eq!(team.coverage.bodiless, 0);
         assert!(team.coverage.complete, "{:?}", team.coverage);
 
-        let (count, coverage) = backend.count_cards(query("offsite"), Some(BOOK)).unwrap();
+        let (count, coverage) = backend
+            .raw()
+            .count_cards(query("offsite"), Some(BOOK))
+            .unwrap();
         assert_eq!(count, 1);
         assert_eq!(coverage.bodiless, 1);
 
         let err = backend
+            .raw()
             .search_cards(query("offsite"), Some("nope"), &Default::default(), 0)
             .err()
             .unwrap();
@@ -756,7 +657,7 @@ mod tests {
     fn a_search_reads_cards_alone() {
         let (_dir, backend) = indexed_store();
 
-        let (count, _) = backend.count_cards(query("agenda"), None).unwrap();
+        let (count, _) = backend.raw().count_cards(query("agenda"), None).unwrap();
         assert_eq!(count, 0, "a mail is counted");
     }
 
@@ -770,7 +671,8 @@ mod tests {
         synced(root, "imap", Some("mail"), "mail/inbox", "message/rfc822");
 
         let backend = backend(root, None);
-        assert_eq!(backend.inner.account.as_deref(), Some("work"));
+        let account = backend.session().account(PimDomain::Contact);
+        assert_eq!(account.unwrap().as_deref(), Some("work"));
     }
 
     /// A configured account the store holds none of is refused, naming
@@ -784,13 +686,7 @@ mod tests {
             synced(root, "carddav", Some(account), &book, "text/vcard");
         }
 
-        let err = PimdirBackend::new(PimdirConfig {
-            root: root.to_path_buf(),
-            account: Some(String::from("nope")),
-        })
-        .err()
-        .unwrap()
-        .to_string();
+        let err = Opened::new(root, Some("nope")).err().unwrap().to_string();
         assert_eq!(
             err,
             "The pimdir store holds no account `nope` (home, work); fix `pimdir.account`"
@@ -836,7 +732,7 @@ mod tests {
             let argv = [&["search", "-s", "2"], args, &["kind:contact"]].concat();
             let cmd = PimdirSearchCommand::try_parse_from(argv).unwrap();
             let mut printer = CapturePrinter::default();
-            cmd.execute(&mut printer, "a", &Account::default(), &backend)
+            cmd.execute(&mut printer, "a", &Account::default(), &backend.raw())
                 .unwrap();
             printer.into_single().unwrap()
         };
@@ -882,11 +778,11 @@ mod tests {
         let search = |text: &str| {
             let cmd = PimdirSearchCommand::try_parse_from(["search", text]).unwrap();
             let mut printer = CapturePrinter::default();
-            cmd.execute(&mut printer, "a", &Account::default(), &backend)
+            cmd.execute(&mut printer, "a", &Account::default(), &backend.raw())
         };
         let count = |text: &str| {
             let cmd = PimdirCountCommand::try_parse_from(["count", text]).unwrap();
-            cmd.execute(&mut CapturePrinter::default(), &backend)
+            cmd.execute(&mut CapturePrinter::default(), &backend.raw())
         };
 
         for text in ["~alice", "/home", "category:{x}"] {
@@ -1033,6 +929,7 @@ mod tests {
                 ..Default::default()
             };
             let mut ranked: Vec<String> = backend
+                .raw()
                 .search_cards(query(text), None, &options, 0)
                 .unwrap()
                 .hits
@@ -1067,9 +964,11 @@ mod tests {
         );
 
         let first = backend
+            .raw()
             .search_cards(query("kind:contact"), None, &options(None), 0)
             .unwrap();
         let second = backend
+            .raw()
             .search_cards(query("kind:contact"), None, &options(first.next), 0)
             .unwrap();
         assert_eq!(second.hits.len(), 2);
@@ -1078,6 +977,7 @@ mod tests {
             Some("Carol Roux")
         );
         let last = backend
+            .raw()
             .search_cards(query("kind:contact"), None, &options(second.next), 0)
             .unwrap();
         assert_eq!(last.hits.len(), 1);
@@ -1091,7 +991,7 @@ mod tests {
     fn a_hit_whose_body_is_gone_lists_as_usual() {
         let (_dir, backend) = indexed_store();
         let bob = page(&backend, "durand", None).hits[0].card.id.clone();
-        let reader = &backend.inner.reader;
+        let reader = &backend.session().reader;
         let item = reader.get_item(BOOK, bob.parse().unwrap()).unwrap();
         let hash = item.unwrap().object.unwrap();
         fs::remove_file(reader.blobs().path(&hash).unwrap()).unwrap();
@@ -1130,7 +1030,10 @@ mod tests {
 
         drain(dir.path());
         assert!(page(&backend, "paddles", None).hits.is_empty());
-        let (_, coverage) = backend.count_cards(query("kind:contact"), None).unwrap();
+        let (_, coverage) = backend
+            .raw()
+            .count_cards(query("kind:contact"), None)
+            .unwrap();
         assert!(coverage.behind > 0, "{coverage:?}");
         assert!(!coverage.complete);
         let line = coverage.to_string();
@@ -1242,8 +1145,9 @@ mod tests {
 
     /// Asserts a search on `backend` fails with `code`, saying the sync
     /// engine builds the index and advising to delete nothing.
-    fn assert_refused(backend: &PimdirBackend, code: ErrorCode) -> String {
+    fn assert_refused(backend: &Opened, code: ErrorCode) -> String {
         let err = backend
+            .raw()
             .search_cards(query("peanuts"), None, &Default::default(), 0)
             .err()
             .unwrap();

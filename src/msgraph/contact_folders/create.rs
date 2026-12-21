@@ -20,14 +20,14 @@ pub struct MsgraphContactFolderCreateCommand {
 }
 
 impl MsgraphContactFolderCreateCommand {
-    pub fn execute(self, printer: &mut impl Printer, mut client: MsgraphClient) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, client: MsgraphClient) -> Result<()> {
         let folder = MsgraphContactFolder {
             display_name: self.name,
             ..Default::default()
         };
         let created = client
             .app
-            .msgraph_contact_folder_create(&mut client.session, &folder)?
+            .msgraph_contact_folder_create(client.session, &folder)?
             .response;
 
         printer.out(MsgraphContactFolderOutput(created))

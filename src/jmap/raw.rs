@@ -17,7 +17,7 @@ use io_jmap::{
 use serde_json::{Map, Value, json};
 
 use crate::{
-    error::{ErrorCode, ItemError},
+    error::{code::ErrorCode, item::ItemError},
     jmap::client::JmapClient,
 };
 
@@ -62,7 +62,7 @@ pub fn get(client: &mut JmapClient, object: &str, ids: Option<Vec<String>>) -> R
         method_calls: vec![(format!("{object}/get"), args, String::from("c0"))],
         created_ids: None,
     };
-    let response = client.app.jmap_raw(&mut client.state, request)?;
+    let response = client.app.jmap_raw(client.state, request)?;
     list_of(object, response)
 }
 
@@ -113,7 +113,7 @@ mod tests {
     use io_jmap::rfc8620::{error::JmapMethodError, request::JmapResponse};
     use serde_json::{Value, json};
 
-    use crate::{error::ErrorCode, jmap::raw::list_of};
+    use crate::{error::code::ErrorCode, jmap::raw::list_of};
 
     /// The answer `response` to one method, as a server sends it.
     fn answer(response: Value) -> JmapResponse {

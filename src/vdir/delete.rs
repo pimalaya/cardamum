@@ -7,7 +7,10 @@ use clap::Parser;
 use io_vdir::client::VdirRun;
 use pimalaya_cli::printer::Printer;
 
-use crate::{shared::receipt::IdReceipt, vdir::client::VdirClient};
+use crate::{
+    shared::receipt::IdReceipt,
+    vdir::client::{VdirClient, error},
+};
 
 /// Delete the given vdir collection.
 ///
@@ -22,7 +25,7 @@ pub struct VdirCollectionDeleteCommand {
 impl VdirCollectionDeleteCommand {
     pub fn execute(self, printer: &mut impl Printer, mut client: VdirClient) -> Result<()> {
         let path = client.collection_path(&self.id)?;
-        client.app.vdir_collection_delete(&path)?;
+        client.app.vdir_collection_delete(&path).map_err(error)?;
 
         printer.out(IdReceipt {
             id: self.id,

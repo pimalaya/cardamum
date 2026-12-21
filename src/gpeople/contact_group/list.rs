@@ -42,7 +42,7 @@ impl GpeopleContactGroupListCommand {
         }
     }
 
-    pub fn execute(self, printer: &mut impl Printer, mut client: GpeopleClient) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, client: GpeopleClient) -> Result<()> {
         let params = self.params();
         // NOTE: People returns a group's member count only when the mask
         // asks for it, and an absent count renders as 0, which reads as
@@ -54,7 +54,7 @@ impl GpeopleContactGroupListCommand {
         ];
         let page = client
             .app
-            .gpeople_contact_group_list(&mut client.session, &fields, &params)?;
+            .gpeople_contact_group_list(client.session, &fields, &params)?;
 
         printer.out(Paginated {
             inner: GpeopleContactGroupsOutput {

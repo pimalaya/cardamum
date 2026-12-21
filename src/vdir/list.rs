@@ -16,7 +16,7 @@ use pimalaya_cli::{
 use schemars::JsonSchema;
 use serde::Serialize;
 
-use crate::vdir::client::VdirClient;
+use crate::vdir::client::{VdirClient, error};
 
 /// List every collection under the configured vdir root.
 ///
@@ -26,8 +26,11 @@ use crate::vdir::client::VdirClient;
 pub struct VdirCollectionListCommand;
 
 impl VdirCollectionListCommand {
-    pub fn execute(self, printer: &mut impl Printer, mut client: VdirClient) -> Result<()> {
-        let collections = client.app.vdir_collection_list(&client.root)?;
+    pub fn execute(self, printer: &mut impl Printer, client: VdirClient) -> Result<()> {
+        let collections = client
+            .app
+            .vdir_collection_list(&client.session.root)
+            .map_err(error)?;
 
         let output = VdirCollectionListOutput {
             rows: collections.into_iter().map(From::from).collect(),

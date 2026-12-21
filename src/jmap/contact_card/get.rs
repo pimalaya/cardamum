@@ -7,7 +7,7 @@ use clap::Parser;
 use pimalaya_cli::printer::Printer;
 
 use crate::{
-    error::{ErrorCode, partial_when},
+    error::{code::ErrorCode, item::partial_when},
     jmap::{client::JmapClient, raw, render::JmapContactCardsOutput},
 };
 

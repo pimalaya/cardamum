@@ -4,12 +4,12 @@
 //! its coroutines on. The net module comes with a network backend, the
 //! random one with CardDAV and vdir, which name the cards they create.
 //!
-//! A network backend opens its [`App`] over the deadlines of
-//! `crate::config::net`, adds its profile when it connects, and keeps the
-//! `App` beside the session state its library lends to every command, so
-//! that its connections outlive one command.
+//! A client opens one [`App`] for all its backends over the deadlines of
+//! `crate::config::net` and keeps it beside their sessions, so that the
+//! connections outlive one command. Each network backend adds its profile
+//! when a command first reaches it.
 //!
-//! What reaches no network (the configuration loader, vdir) runs on
+//! What reaches no network (the configuration loader) runs on
 //! [`App::local`]. io-pimdir's blocking client does its own I/O.
 
 #[cfg(network)]

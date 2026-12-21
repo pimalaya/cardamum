@@ -36,7 +36,7 @@ pub struct JmapContactCardCopyCommand {
 }
 
 impl JmapContactCardCopyCommand {
-    pub fn execute(self, printer: &mut impl Printer, mut client: JmapClient) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, client: JmapClient) -> Result<()> {
         let address_book_ids: BTreeMap<String, bool> = self
             .to_address_book
             .into_iter()
@@ -57,7 +57,7 @@ impl JmapContactCardCopyCommand {
 
         let out = client
             .app
-            .jmap_contact_card_copy(&mut client.state, self.from_account, cards)?;
+            .jmap_contact_card_copy(client.state, self.from_account, cards)?;
 
         copy_receipt(out).print(printer)
     }

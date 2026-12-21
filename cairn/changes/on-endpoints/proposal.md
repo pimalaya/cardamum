@@ -101,7 +101,7 @@ What local servers cannot show: iCloud ignoring `If-Match` on a delete, Fastmail
 ## Expected visible changes
 
 - The details of `account capability` cut to 50 characters (C3).
-- In a build leaving backends out, `--help` and `account capability` show the compiled ones alone (R5). One test of the tag, `a_unified_leaf_help_names_the_backends_serving_it`, changes with it. The default build is unchanged.
+- In a build leaving backends out, `--help` and `account capability` show the compiled ones alone (R5). One test of the tag, `a_unified_leaf_help_names_the_backends_serving_it`, changes with it. The default build lists the same backends, its `--help` details shortened as those of `account capability` (`card delete`, `addressbook create`).
 - A REPL runs a secret command and connects less often.
 - `account capability` names `backends`, a list, in place of `backend`, and `account check` prints an event per backend before its result, as Himalaya (owner, 2026-12-21). The tests of the tag reading them (capability.rs, account.rs, mcp.rs, exit.rs) follow; the changelog marks both as Himalaya's does. If Himalaya reverts one, so does Cardamum.
 

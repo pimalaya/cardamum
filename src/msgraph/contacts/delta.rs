@@ -64,16 +64,16 @@ pub struct MsgraphContactDeltaCommand {
 }
 
 impl MsgraphContactDeltaCommand {
-    pub fn execute(self, printer: &mut impl Printer, mut client: MsgraphClient) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, client: MsgraphClient) -> Result<()> {
         let link = self.page_token.token.as_ref().or(self.delta_link.as_ref());
         let page = match link {
             Some(link) => client
                 .app
-                .msgraph_contact_delta_from_link(&mut client.session, link)?,
+                .msgraph_contact_delta_from_link(client.session, link)?,
             None => client
                 .app
                 .msgraph_contact_delta(
-                    &mut client.session,
+                    client.session,
                     self.folder.as_deref(),
                     self.select.as_deref(),
                 )

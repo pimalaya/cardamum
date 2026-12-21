@@ -26,12 +26,12 @@ pub struct GpeopleContactGroupUpdateCommand {
 }
 
 impl GpeopleContactGroupUpdateCommand {
-    pub fn execute(self, printer: &mut impl Printer, mut client: GpeopleClient) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, client: GpeopleClient) -> Result<()> {
         let resource_name = format!("contactGroups/{}", self.group_id);
         let current =
             client
                 .app
-                .gpeople_contact_group_get(&mut client.session, &resource_name, None, &[])?;
+                .gpeople_contact_group_get(client.session, &resource_name, None, &[])?;
 
         let group = GpeopleContactGroup {
             resource_name,
@@ -39,10 +39,9 @@ impl GpeopleContactGroupUpdateCommand {
             name: Some(self.name),
             ..Default::default()
         };
-        let updated =
-            client
-                .app
-                .gpeople_contact_group_update(&mut client.session, &group, &[], &[])?;
+        let updated = client
+            .app
+            .gpeople_contact_group_update(client.session, &group, &[], &[])?;
 
         printer.out(GpeopleContactGroupOutput(updated))
     }

@@ -23,10 +23,12 @@
 //! from the body a staged action carries, so a card staged here links and
 //! summarizes exactly as one arriving through a sync.
 
-pub mod backend;
 pub mod cli;
 pub mod client;
 pub mod count;
+pub mod error;
+#[cfg(test)]
+mod fixture;
 pub mod index;
 pub mod queue;
 pub mod search;

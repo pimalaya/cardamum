@@ -9,7 +9,7 @@ use pimalaya_cli::printer::Printer;
 
 use crate::{
     shared::receipt::IdReceipt,
-    vdir::client::{VdirClient, check_item_absent},
+    vdir::client::{VdirClient, error},
 };
 
 /// Copy an item from one collection into another.
@@ -32,8 +32,11 @@ impl VdirItemCopyCommand {
     pub fn execute(self, printer: &mut impl Printer, mut client: VdirClient) -> Result<()> {
         let source = client.collection_path(&self.source)?;
         let target = client.collection_path(&self.target)?;
-        check_item_absent(&mut client, &target, &self.target, &self.id, "copy")?;
-        client.app.vdir_item_copy(&source, &target, &self.id)?;
+        client.check_item_absent(&target, &self.target, &self.id, "copy")?;
+        client
+            .app
+            .vdir_item_copy(&source, &target, &self.id)
+            .map_err(error)?;
 
         printer.out(IdReceipt {
             id: self.id,

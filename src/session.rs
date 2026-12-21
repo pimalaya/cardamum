@@ -7,15 +7,15 @@
 //! raw ones.
 //!
 //! A one-shot run uses a fresh [`Session`]; the [`crate::repl`] and the
-//! [`crate::mcp`] server keep theirs, so the account loads once and each
-//! backend connects once per client.
+//! [`crate::mcp`] server keep theirs, so while the commands succeed the
+//! account loads once and each backend connects once per client.
 //!
 //! A failed unified command drops its client, its connection being
 //! possibly dead or left mid-exchange, and the next one builds it again; a
 //! partial outcome (a listing with `errors`) keeps it, the command having
 //! run to its end. A failed raw command, one the server refused included,
-//! drops the session of its backend alone. Both forget the secrets, which
-//! a refused credential may have outlived.
+//! leaves it alone. Both forget the account, its secrets and the raw
+//! client, so a configuration corrected after a failure is read again.
 //!
 //! The memo lives on the session alone: it is lent to a client for the
 //! time of a command, so a command naming one secret, an account's or a
@@ -67,49 +67,85 @@ impl<'a> Session<'a> {
 
     /// Runs the unified `command` over the kept client, built when the
     /// session holds none, and dropped when the command fails short of a
-    /// partial outcome.
+    /// partial outcome, the account forgotten with it.
     pub fn run_unified(&mut self, command: impl FnOnce(&mut Client) -> Result<()>) -> Result<()> {
-        let mut client = match self.unified.take() {
-            Some(kept) => kept,
-            None => Client::unified(self.source.load()?, self.backend)?,
-        };
+        let result = self.on_unified(command);
 
-        let result = client.lent(&mut self.memo, command);
-
-        match &result {
-            Err(err) if partial_outcome_of(err).is_none() => {
+        if let Err(err) = &result
+            && partial_outcome_of(err).is_none()
+        {
+            if let Some(mut client) = self.unified.take() {
                 client.close();
-                self.memo.clear();
             }
-            _ => self.unified = Some(client),
+            self.forget();
         }
 
         result
     }
 
+    /// Runs the unified `command` over the kept client, built first when
+    /// the session holds none.
+    fn on_unified(&mut self, command: impl FnOnce(&mut Client) -> Result<()>) -> Result<()> {
+        let client = match self.unified.take() {
+            Some(kept) => kept,
+            None => Client::unified(self.source.load()?, self.backend)?,
+        };
+
+        let client = self.unified.insert(client);
+        client.lent(&mut self.memo, command)
+    }
+
     /// Runs the raw `command` over `backend`, its session opened first
-    /// unless a command before it did, and dropped when the command fails,
-    /// the others kept.
+    /// unless a command before it did. `checked` is what the command
+    /// refuses of its own arguments, raised once the account is loaded and
+    /// before anything opens.
+    ///
+    /// A failure drops the raw client whole and forgets the account.
     #[cfg(bindings)]
     pub fn run_raw(
         &mut self,
         backend: Backend,
+        checked: Result<()>,
         command: impl FnOnce(&mut Client) -> Result<()>,
     ) -> Result<()> {
-        let loaded = self.source.load()?;
-        let client = self.raw.get_or_insert_with(|| Client::raw(loaded));
-
-        let result = client.lent(&mut self.memo, |client| {
-            client.open(backend)?;
-            command(client)
-        });
+        let result = self.on_raw(backend, checked, command);
 
         if result.is_err() {
-            client.renew(&loaded.config, backend);
-            self.memo.clear();
+            self.forget();
         }
 
         result
+    }
+
+    /// Runs the raw `command` over `backend` as [`Self::run_raw`] does, a
+    /// failure left to it.
+    #[cfg(bindings)]
+    fn on_raw(
+        &mut self,
+        backend: Backend,
+        checked: Result<()>,
+        command: impl FnOnce(&mut Client) -> Result<()>,
+    ) -> Result<()> {
+        let loaded = self.source.load()?;
+        checked?;
+
+        let client = self.raw.get_or_insert_with(|| Client::raw(loaded));
+        client.lent(&mut self.memo, |client| {
+            client.open(backend)?;
+            command(client)
+        })
+    }
+
+    /// Forgets the account, its secrets and the raw client, so the next
+    /// command reads the configuration again: a failure may come from a
+    /// file corrected since.
+    fn forget(&mut self) {
+        if let Some(mut client) = self.raw.take() {
+            client.close();
+        }
+
+        self.source.loaded = None;
+        self.memo.clear();
     }
 
     /// Closes the sessions the clients keep, a failure logged.
@@ -121,7 +157,7 @@ impl<'a> Session<'a> {
 }
 
 /// The account a session runs against, as the global flags name it,
-/// loaded the first time a command needs it and kept after it.
+/// loaded when a command needs it and kept until one fails.
 pub struct AccountSource<'a> {
     /// The configuration paths, `-c` or the canonical ones.
     pub config_paths: &'a [PathBuf],
@@ -242,9 +278,58 @@ mod tests {
         let mut session = Session::new(&config_paths, None, Backend::Auto);
 
         for _ in 0..2 {
-            let failed = session.run_raw(Backend::Carddav, |_| Ok(()));
+            let failed = session.run_raw(Backend::Carddav, Ok(()), |_| Ok(()));
             let expected = "CardDAV config needs `server` or `home`";
             assert_eq!(failed.unwrap_err().to_string(), expected);
         }
+    }
+
+    /// A failure forgets the account: a file corrected after it is read
+    /// again by the next command, as a script fixing a password in a
+    /// running session expects. The unified client a raw failure left
+    /// alone stays on what it was built from.
+    #[cfg(feature = "carddav")]
+    #[test]
+    fn a_failure_has_the_next_command_read_the_file_again() {
+        use anyhow::{Result, anyhow, ensure};
+        use io_webdav::pim::WebdavPimRoot;
+
+        use crate::client::{Client, endpoint};
+
+        fn on(client: &mut Client, user: &str) -> Result<()> {
+            let endpoint = endpoint!(client, Carddav)?;
+            let home = WebdavPimRoot::Home(format!("http://localhost/{user}/").parse()?);
+            ensure!(endpoint.config.root == home, "{:?}", endpoint.config.root);
+            Ok(())
+        }
+
+        let dir = TempDir::new().unwrap();
+        let config_paths = [dir.path().join("config.toml")];
+        let write = |user: &str| {
+            let config = format!(
+                "[accounts.a]\ndefault = true\ncarddav.home = \"http://localhost/{user}/\"\n"
+            );
+            fs::write(&config_paths[0], config).unwrap();
+        };
+        write("wrong");
+        let mut session = Session::new(&config_paths, None, Backend::Auto);
+
+        session.run_unified(|client| on(client, "wrong")).unwrap();
+        let failed = session.run_raw(Backend::Carddav, Ok(()), |_| Err(anyhow!("401")));
+        assert!(failed.is_err());
+
+        write("right");
+        let raw = session.run_raw(Backend::Carddav, Ok(()), |client| on(client, "right"));
+        raw.unwrap();
+        session.run_unified(|client| on(client, "wrong")).unwrap();
+
+        assert!(session.run_unified(|_| Err(anyhow!("401"))).is_err());
+        session.run_unified(|client| on(client, "right")).unwrap();
+
+        write("moved");
+        assert!(session.run_unified(|_| Err(anyhow!("401"))).is_err());
+        session.run_unified(|client| on(client, "moved")).unwrap();
+        let raw = session.run_raw(Backend::Carddav, Ok(()), |client| on(client, "moved"));
+        raw.unwrap();
     }
 }

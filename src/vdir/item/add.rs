@@ -16,7 +16,7 @@ use schemars::JsonSchema;
 use serde::Serialize;
 
 use crate::vdir::{
-    client::VdirClient,
+    client::{VdirClient, error},
     item::input::{ItemInputArg, ItemKindArg, sniff_kind},
 };
 
@@ -50,7 +50,8 @@ impl VdirItemAddCommand {
         let mode = VdirItemStoreMode::Replace;
         let VdirItemStoreOutput { id, .. } = client
             .app
-            .vdir_item_store(&path, None, kind, contents, mode)?;
+            .vdir_item_store(&path, None, kind, contents, mode)
+            .map_err(error)?;
 
         printer.out(VdirItemAddOutput { id })
     }

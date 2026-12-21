@@ -48,10 +48,10 @@ impl GpeopleConnectionListCommand {
         }
     }
 
-    pub fn execute(self, printer: &mut impl Printer, mut client: GpeopleClient) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, client: GpeopleClient) -> Result<()> {
         let params = self.params();
         let page = client.app.gpeople_connection_list(
-            &mut client.session,
+            client.session,
             GPEOPLE_PERSON_VCARD_FIELDS,
             &params,
         )?;

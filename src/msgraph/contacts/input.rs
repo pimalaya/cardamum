@@ -12,7 +12,7 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use pimalaya_cli::session::check_stdin;
 
-use crate::error::ErrorCode;
+use crate::error::code::ErrorCode;
 
 /// Positional raw Graph-contact JSON source for `create` / `update`.
 #[derive(Debug, Parser)]

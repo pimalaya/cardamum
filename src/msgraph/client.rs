@@ -1,12 +1,12 @@
 //! # Microsoft Graph client
 //!
-//! The catalogue beside io-msgraph's [`MsgraphSession`], built from
-//! the account's `[msgraph]` block: every command runs on the catalogue,
-//! lent the session, which holds the credential and the mailbox owner.
+//! What a `msgraph` command runs on: the App and io-msgraph's
+//! [`MsgraphSession`] of the account's Graph backend, which holds the
+//! credential and the mailbox owner, opened by the session of the run
+//! (`crate::session`) and lent for one command.
 
 use core::error::Error;
 
-use anyhow::{Result, anyhow};
 use io_free::run::Run;
 use io_msgraph::v1::{
     client::MsgraphSession,
@@ -16,50 +16,27 @@ use io_msgraph::v1::{
         path_segment, user_path,
     },
 };
-use pimalaya_config::secret::SecretResolver;
-use secrecy::{ExposeSecret, SecretString};
+use secrecy::SecretString;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use url::Url;
 
 use crate::{
     app::App,
-    config::{
-        AccountConfig, MsgraphConfig,
-        net::{MSGRAPH_PROFILE, base, endpoint_add},
-    },
-    error::{ErrorCode, coded_cause},
+    error::{code::ErrorCode, report::coded_cause},
     shared::refusal::Refusal,
 };
 
 /// The Graph client every command runs against.
-pub struct MsgraphClient {
+pub struct MsgraphClient<'a> {
     /// The catalogue io-msgraph's commands run on.
-    pub app: App<'static>,
+    pub app: &'a mut App<'static>,
     /// The session they are lent: the credential, the contacts owner and
     /// the connections.
-    pub session: MsgraphSession,
+    pub session: &'a mut MsgraphSession,
 }
 
-impl MsgraphClient {
-    /// Opens the client of a `[msgraph]` block, its credentials resolved
-    /// through `resolver` first. The connection opens at the first
-    /// request.
-    pub fn open(config: MsgraphConfig, resolver: &mut SecretResolver) -> Result<Self> {
-        let mut app = App::open(base());
-        let token = app.run(|io| resolver.resolve(io, &config.auth.token))?;
-        let proxy = config.proxy.as_ref();
-        endpoint_add(&mut app, MSGRAPH_PROFILE, &config.tls, proxy, resolver)?;
-
-        let http_auth = SecretString::from(format!("Bearer {}", token.expose_secret()));
-        let mut session = MsgraphSession::new(http_auth);
-        session.profile = MSGRAPH_PROFILE;
-        session.user_id = config.user_id;
-        session.layer.alpn = config.alpn;
-
-        Ok(Self { app, session })
-    }
-
+impl MsgraphClient<'_> {
     /// Sends `request` as written, returning what Graph answered.
     pub fn raw<T: DeserializeOwned>(
         &mut self,
@@ -142,21 +119,6 @@ fn raw_request(
     }
 }
 
-/// Opens the Graph client of the account.
-///
-/// Bails when the account declares no `[msgraph]` block.
-pub fn build_msgraph_client(
-    name: String,
-    mut account_config: AccountConfig,
-) -> Result<MsgraphClient> {
-    let msgraph_config = account_config
-        .msgraph
-        .take()
-        .ok_or_else(|| anyhow!("Microsoft Graph config is missing for account `{name}`"))?;
-
-    MsgraphClient::open(msgraph_config, &mut SecretResolver::new())
-}
-
 /// The code of a Graph refusal in an error chain, as neverest reads it:
 /// Graph's `ErrorQuotaExceeded` or a 507 is `quota-exceeded`, a 429
 /// `rate-limited`, a 403 `permission-denied`.
@@ -205,12 +167,6 @@ pub(crate) fn folder_refusal(err: MsgraphSendError) -> anyhow::Error {
     }
 }
 
-/// Whether Graph refused to create a folder because its parent holds one
-/// of that name already: `ErrorFolderExists`, answered on a 409.
-pub(crate) fn is_folder_taken(err: &MsgraphSendError) -> bool {
-    err.api().is_some_and(|err| err.code == "ErrorFolderExists")
-}
-
 /// Whether a request naming one contact or one folder found none: a 404,
 /// or the 400 Graph answers an id that cannot name one
 /// (`ErrorInvalidIdMalformed`).
@@ -224,15 +180,13 @@ pub(crate) fn is_missing(err: &MsgraphSendError) -> bool {
 mod tests {
     use io_msgraph::v1::send::{MsgraphApiError, MsgraphSendError};
     use pimalaya_cli::output::Paginated;
-    use pimalaya_config::secret::SecretResolver;
     use secrecy::SecretString;
     use serde_json::{Value, json};
 
     use crate::{
-        config::MsgraphConfig,
-        error::{self, ErrorCode},
+        error::{code::ErrorCode, report},
         msgraph::{
-            client::{MsgraphClient, contact_refusal, folder_refusal, raw_request},
+            client::{contact_refusal, folder_refusal, raw_request},
             contact_folders::render::MsgraphContactFoldersOutput,
             contacts::{delta::MsgraphContactDeltaOutput, render::MsgraphContactsOutput},
         },
@@ -255,10 +209,10 @@ mod tests {
         let missing = Some(ErrorCode::CardNotFound);
 
         let err = contact_refusal(refused(404, "ErrorItemNotFound"));
-        assert_eq!(error::code(&err), missing, "{err:#}");
+        assert_eq!(report::code(&err), missing, "{err:#}");
         assert!(format!("{err:#}").contains("Refused"), "{err:#}");
 
-        let code = |status, code| error::code(&contact_refusal(refused(status, code)));
+        let code = |status, code| report::code(&contact_refusal(refused(status, code)));
         assert_eq!(code(400, "ErrorInvalidIdMalformed"), missing);
         assert_eq!(
             code(403, "ErrorAccessDenied"),
@@ -275,12 +229,12 @@ mod tests {
 
         for (status, code) in [(404, "ErrorItemNotFound"), (400, "ErrorInvalidIdMalformed")] {
             let err = folder_refusal(refused(status, code));
-            assert_eq!(error::code(&err), missing, "{code}: {err:#}");
+            assert_eq!(report::code(&err), missing, "{code}: {err:#}");
             assert!(format!("{err:#}").contains("Refused"), "{err:#}");
         }
 
         let err = folder_refusal(refused(403, "ErrorAccessDenied"));
-        assert_eq!(error::code(&err), Some(ErrorCode::PermissionDenied));
+        assert_eq!(report::code(&err), Some(ErrorCode::PermissionDenied));
     }
 
     /// A Graph listing lifts `@odata.nextLink` into `nextPage`, `null` on
@@ -351,20 +305,6 @@ mod tests {
             assert_eq!(send.request.url.path(), path, "{method}");
             let sent: Value = serde_json::from_slice(&send.request.body).unwrap();
             assert_eq!(sent, body, "{method}");
-        }
-    }
-
-    /// A block opens its client offering its ALPN protocols alone, none
-    /// when it names none, without a request.
-    #[test]
-    fn a_block_offers_its_alpn_protocols_alone() {
-        for (alpn, offered) in [("[]", Vec::new()), ("[\"h2\"]", vec![String::from("h2")])] {
-            let block = format!("auth.token.raw = \"token\"\nalpn = {alpn}\n");
-            let config: MsgraphConfig = toml::from_str(&block).unwrap();
-
-            let client = MsgraphClient::open(config, &mut SecretResolver::new()).unwrap();
-
-            assert_eq!(client.session.layer.alpn, offered);
         }
     }
 }

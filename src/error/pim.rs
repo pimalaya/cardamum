@@ -8,6 +8,8 @@ use std::iter;
 
 use anyhow::{Error, anyhow};
 use io_pim::error::{PimError, PimErrorCode};
+#[cfg(feature = "pimdir")]
+use io_pimdir::client::pim::PimdirPimError;
 use pimalaya_cli::error::with_code;
 
 use crate::error::{code::ErrorCode, item::ItemError};
@@ -20,7 +22,16 @@ const CARD_HINT: &str = "cardamum sends the vCard you provide unchanged, and pro
 
 /// The error of a contract's failure: its text over its sources, under
 /// cardamum's code, a refused vCard told what servers ask of one.
-pub fn report(err: PimError) -> Error {
+///
+/// A failure of a pimdir store is given back whole and worded by
+/// `crate::pimdir::error`.
+#[cfg_attr(not(feature = "pimdir"), allow(unused_mut))]
+pub fn report(mut err: PimError) -> Error {
+    #[cfg(feature = "pimdir")]
+    if let Some(failure) = store_failure(&mut err) {
+        return crate::pimdir::error::failure(failure);
+    }
+
     let code = code(err.code);
     let text = match err.code {
         PimErrorCode::CardInvalid => format!("{}. {CARD_HINT}", err.text),
@@ -33,15 +44,35 @@ pub fn report(err: PimError) -> Error {
     with_code(err, move |_| code)
 }
 
-/// Cardamum's item errors of the contract's, under its codes.
+/// The failure of the pimdir store `err` was made of, taken out of it.
+#[cfg(feature = "pimdir")]
+fn store_failure(err: &mut PimError) -> Option<PimdirPimError> {
+    let failure = err.origin.take()?.downcast().ok()?;
+    Some(*failure)
+}
+
+/// Cardamum's item errors of the contract's, under its codes, one of a
+/// pimdir store under the store's own.
 pub fn item_errors(errors: Vec<(Option<String>, PimError)>) -> Vec<ItemError> {
-    let errors = errors.into_iter().map(|(id, err)| ItemError {
+    errors.into_iter().map(item_error).collect()
+}
+
+/// The item error of the item `id`, met as `err`, as [`item_errors`] gives
+/// it.
+#[cfg_attr(not(feature = "pimdir"), allow(unused_mut))]
+pub fn item_error((id, mut err): (Option<String>, PimError)) -> ItemError {
+    #[cfg(feature = "pimdir")]
+    if let Some(failure) = store_failure(&mut err) {
+        let failure = crate::pimdir::error::failure(failure);
+        return crate::error::item::unreadable_card(id.as_deref(), failure);
+    }
+
+    ItemError {
         id,
         code: code(err.code),
         error: err.text,
         sources: err.sources,
-    });
-    errors.collect()
+    }
 }
 
 /// Cardamum's code of a contract code, `None` for those it prints as
@@ -49,7 +80,7 @@ pub fn item_errors(errors: Vec<(Option<String>, PimError)>) -> Vec<ItemError> {
 ///
 /// The codes of mail and calendars are among these: no contact capability
 /// fails with one.
-fn code(code: PimErrorCode) -> Option<ErrorCode> {
+pub fn code(code: PimErrorCode) -> Option<ErrorCode> {
     match code {
         PimErrorCode::Unsupported => Some(ErrorCode::CapabilityMissing),
         PimErrorCode::PermissionDenied => Some(ErrorCode::PermissionDenied),

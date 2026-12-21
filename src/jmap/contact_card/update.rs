@@ -36,7 +36,7 @@ pub struct JmapContactCardUpdateCommand {
 }
 
 impl JmapContactCardUpdateCommand {
-    pub fn execute(self, printer: &mut impl Printer, mut client: JmapClient) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, client: JmapClient) -> Result<()> {
         let patch = self.json.read()?.into_iter().collect();
 
         let update = BTreeMap::from([(self.id.clone(), JmapContactCardPatch(patch))]);
@@ -44,7 +44,7 @@ impl JmapContactCardUpdateCommand {
             update: Some(update),
             ..Default::default()
         };
-        let out = client.app.jmap_contact_card_set(&mut client.state, args)?;
+        let out = client.app.jmap_contact_card_set(client.state, args)?;
 
         if let Some(err) = out.not_updated.into_values().next() {
             return Err(set_error("ContactCard update rejected", &err));

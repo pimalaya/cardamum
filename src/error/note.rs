@@ -7,6 +7,8 @@
 use io_pim::collection::PimNote;
 use log::{debug, warn};
 
+use crate::backend::Backend;
+
 /// The properties the update dropped and the server kept anyway, by name.
 pub fn kept(notes: &[PimNote]) -> Vec<String> {
     let kept = notes.iter().filter_map(|note| match note {
@@ -16,19 +18,31 @@ pub fn kept(notes: &[PimNote]) -> Vec<String> {
     kept.collect()
 }
 
-/// Logs `notes`, those of a write of the card `id` when it is known: a
-/// warning for what the card lost or a queued write does in part, the rest
-/// at debug.
-pub fn log(id: Option<&str>, notes: &[PimNote]) {
-    for warning in warnings(id, notes) {
+/// Logs `notes`, those `backend` gives of a write of the card `id` when it
+/// is known: a warning for what the card lost or a queued write does in
+/// part ([`warns`]), the rest at debug.
+pub fn log(backend: Backend, id: Option<&str>, notes: &[PimNote]) {
+    let (warned, rest): (Vec<_>, Vec<_>) =
+        notes.iter().cloned().partition(|note| warns(backend, note));
+
+    for warning in warnings(id, &warned) {
         warn!("{warning}");
     }
 
-    use PimNote::{Kept, Partial, TooLong};
-    for note in notes {
-        if !matches!(note, Kept(_) | Partial(_) | TooLong(_)) {
+    for note in rest {
+        if !matches!(note, PimNote::Kept(_)) {
             debug!("backend note: {note:?}");
         }
+    }
+}
+
+/// Whether `note` of `backend` is a warning. A property too long for
+/// Microsoft Graph is none, as in cardamum 1.0.0.
+fn warns(backend: Backend, note: &PimNote) -> bool {
+    match note {
+        PimNote::Partial(_) => true,
+        PimNote::TooLong(_) => backend.name() != "msgraph",
+        _ => false,
     }
 }
 
@@ -84,5 +98,15 @@ mod tests {
             ]
         );
         assert!(warnings(Some("c1"), &[]).is_empty());
+    }
+
+    #[cfg(all(feature = "gpeople", feature = "msgraph"))]
+    #[test]
+    fn a_property_too_long_warns_on_every_backend_but_graph() {
+        let long = PimNote::TooLong("PHOTO".into());
+        assert!(warns(Backend::Gpeople, &long));
+        assert!(!warns(Backend::Msgraph, &long));
+        assert!(warns(Backend::Msgraph, &PimNote::Partial("half".into())));
+        assert!(!warns(Backend::Gpeople, &PimNote::Kept("NOTE".into())));
     }
 }

@@ -166,12 +166,10 @@ mod report_tests {
     use serde_json::{Value, json};
 
     use crate::{
-        carddav::{
-            error::unreadable_row,
-            report::{
-                entries::{CarddavCardEntriesOutput, EntryRow},
-                multiget::multiget_row,
-            },
+        carddav::report::{
+            entries::{CarddavCardEntriesOutput, EntryRow},
+            multiget::multiget_row,
+            query::query_row,
         },
         error::item::{ItemError, partial_when},
         shared::card::read::CardContents,
@@ -238,7 +236,7 @@ mod report_tests {
             unread("c3.vcf", None, &[("address-data", 403)]),
             unread("c4.vcf", None, &[]),
         ];
-        let output = CarddavCardEntriesOutput::of(vec![c1()], true, unreadable, unreadable_row);
+        let output = CarddavCardEntriesOutput::of(vec![c1()], true, unreadable, query_row);
         let (json, status) = run(output);
 
         assert_eq!(json["cards"][0]["id"], "c1.vcf");

@@ -45,7 +45,7 @@ impl MsgraphContactFolderListCommand {
 
                 client
                     .app
-                    .msgraph_contact_folder_list(&mut client.session, &params)?
+                    .msgraph_contact_folder_list(client.session, &params)?
             }
         }
         .response;

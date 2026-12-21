@@ -22,9 +22,9 @@ pub struct JmapAddressBookChangesCommand {
 }
 
 impl JmapAddressBookChangesCommand {
-    pub fn execute(self, printer: &mut impl Printer, mut client: JmapClient) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, client: JmapClient) -> Result<()> {
         let out = client.app.jmap_address_book_changes(
-            &mut client.state,
+            client.state,
             self.since_state,
             JmapAddressBookChangesOptions::default(),
         )?;

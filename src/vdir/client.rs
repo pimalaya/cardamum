@@ -1,161 +1,114 @@
 //! # Vdir client
 //!
-//! The catalogue beside the root of the store, resolving collection
-//! names to their paths under it.
+//! What a `vdir` command runs on: the App and io-vdir's
+//! [`VdirPimSession`] of the account's vdir backend, opened by the session
+//! of the run (`crate::session`) and lent for one command. It resolves the
+//! collection names to their paths under the home, and refuses what a
+//! command would overwrite.
 
-use core::error::Error;
+use std::fs;
 
-use std::{
-    fs,
-    path::{Component, Path},
-};
-
-use anyhow::{Result, anyhow};
+use anyhow::{Error, Result};
+use io_free::run::Run;
 use io_vdir::{
     client::{VdirRun, error::VdirClientError},
-    item::{
-        copy::VdirItemCopyError, delete::VdirItemDeleteError, get::VdirItemGetError,
-        locate::VdirItemLocateError, r#move::VdirItemMoveError,
-    },
-    path::VdirPath,
+    item::locate::VdirItemLocateError,
+    path::{VdirPath, is_dir_name},
+    pim::{VdirPimDomain, VdirPimSession},
 };
 use pimalaya_cli::error::CodedError;
 
 use crate::{
     app::App,
-    config::{AccountConfig, VdirConfig},
-    error::ErrorCode,
+    error::{code::ErrorCode, pim::report},
 };
 
-/// The vdir client a command runs against.
-pub struct VdirClient {
+/// The vdir client every command runs against.
+pub struct VdirClient<'a> {
     /// The catalogue io-vdir's commands run on.
-    pub app: App<'static>,
-    /// The directory the collections are listed under.
-    pub root: VdirPath,
+    pub app: &'a mut App<'static>,
+    /// The session they are lent: the home directory.
+    pub session: &'a VdirPimSession,
 }
 
-impl VdirClient {
-    /// Opens the client rooted at the configured home directory. Nothing
-    /// is read yet.
-    pub fn new(config: VdirConfig) -> Self {
-        Self {
-            app: App::local(),
-            root: VdirPath::from(config.root),
-        }
-    }
-
+impl VdirClient<'_> {
     /// Resolves a collection name to its path under the vdir root.
     ///
     /// A name the root holds no directory of is rejected here, io-vdir
     /// would otherwise surface a raw OS error, or remove whatever a name
     /// that is not one directory name reaches.
-    pub fn collection_path(&self, name: &str) -> Result<VdirPath> {
-        collection_dir(&self.root, name).ok_or_else(|| {
+    pub fn collection_path(&mut self, name: &str) -> Result<VdirPath> {
+        let path = self.collection_dir(name)?;
+        path.ok_or_else(|| {
             let message = format!("Collection `{name}` not found");
             CodedError::new(ErrorCode::AddressbookNotFound, message).into()
         })
     }
-}
 
-/// The directory of the collection `id` under `root`, when `id` is one
-/// directory name naming a directory that exists.
-pub(crate) fn collection_dir(root: &VdirPath, id: &str) -> Option<VdirPath> {
-    let path = root.join(id);
-    (is_dir_name(id) && Path::new(path.as_str()).is_dir()).then_some(path)
-}
-
-/// Refuses to create the collection `id` when `root` already holds it,
-/// coded `addressbook-duplicate`: io-vdir creates its directory over an
-/// existing one and rewrites its metadata files.
-pub(crate) fn check_collection_absent(root: &VdirPath, id: &str) -> Result<()> {
-    match collection_dir(root, id) {
-        Some(_) => {
-            let message = format!("Cannot create address book `{id}`: it exists already");
-            Err(CodedError::new(ErrorCode::AddressbookDuplicate, message).into())
+    /// Refuses to create the collection `id` when the root already holds
+    /// it, coded `addressbook-duplicate`: io-vdir creates its directory
+    /// over an existing one and rewrites its metadata files.
+    pub fn check_collection_absent(&mut self, id: &str) -> Result<()> {
+        match self.collection_dir(id)? {
+            Some(_) => {
+                let message = format!("Cannot create address book `{id}`: it exists already");
+                Err(CodedError::new(ErrorCode::AddressbookDuplicate, message).into())
+            }
+            None => Ok(()),
         }
-        None => Ok(()),
-    }
-}
-
-/// Refuses to rename the collection `id` to `new_id` when `root` holds
-/// `new_id` already, coded `addressbook-duplicate`: the rename would fail
-/// on a full directory with the raw OS error, and replace an empty one.
-/// A `new_id` that is not one directory name is left to io-vdir.
-pub(crate) fn check_rename_target_absent(root: &VdirPath, id: &str, new_id: &str) -> Result<()> {
-    let target = root.join(new_id);
-
-    if is_dir_name(new_id) && fs::symlink_metadata(target.as_str()).is_ok() {
-        let message = format!("Cannot rename collection `{id}` to `{new_id}`: it exists already");
-        return Err(CodedError::new(ErrorCode::AddressbookDuplicate, message).into());
     }
 
-    Ok(())
-}
+    /// Refuses to rename the collection `id` to `new_id` when the root
+    /// holds `new_id` already, coded `addressbook-duplicate`: the rename
+    /// would fail on a full directory with the raw OS error, and replace
+    /// an empty one. A `new_id` that is not one directory name is left to
+    /// io-vdir.
+    pub fn check_rename_target_absent(&self, id: &str, new_id: &str) -> Result<()> {
+        let target = self.session.root.join(new_id);
 
-/// Refuses to move or copy the item `id` into `target` when `target`
-/// holds an item of that id already, coded `item-duplicate`: io-vdir
-/// replaces the target's file, and its card would be lost.
-pub(crate) fn check_item_absent(
-    client: &mut VdirClient,
-    target: &VdirPath,
-    target_name: &str,
-    id: &str,
-    verb: &str,
-) -> Result<()> {
-    match client.app.vdir_item_locate(target, id) {
-        Ok(_) => {
-            let message = format!(
-                "Cannot {verb} item `{id}` into `{target_name}`: it holds an item of that id already"
-            );
-            Err(CodedError::new(ErrorCode::ItemDuplicate, message).into())
+        if is_dir_name(new_id) && fs::symlink_metadata(target.as_str()).is_ok() {
+            let message =
+                format!("Cannot rename collection `{id}` to `{new_id}`: it exists already");
+            return Err(CodedError::new(ErrorCode::AddressbookDuplicate, message).into());
         }
-        Err(VdirClientError::ItemLocate(VdirItemLocateError::NotFound(_))) => Ok(()),
-        Err(err) => Err(err.into()),
+
+        Ok(())
     }
-}
 
-/// Whether `id` is one directory name:a single normal path component
-/// that is the whole of `id`, so neither empty, `.` nor `..`, and holding
-/// no separator, a trailing one included.
-pub(crate) fn is_dir_name(id: &str) -> bool {
-    let mut components = Path::new(id).components();
-
-    match (components.next(), components.next()) {
-        (Some(Component::Normal(name)), None) => name == id,
-        _ => false,
-    }
-}
-
-/// Opens the vdir client of the account.
-///
-/// Bails when the account declares no `[vdir]` block.
-pub fn build_vdir_client(name: String, mut account_config: AccountConfig) -> Result<VdirClient> {
-    let vdir_config = account_config
-        .vdir
-        .take()
-        .ok_or_else(|| anyhow!("Vdir config is missing for account `{name}`"))?;
-    Ok(VdirClient::new(vdir_config))
-}
-
-/// The code of a vdir failure in an error chain: an item io-vdir did not
-/// find in its collection is `card-not-found`, cardamum's items being
-/// cards, and so is an id no item of a collection can have (`a/b`), as
-/// CardDAV and calendula code it.
-pub(crate) fn missing_code(cause: &(dyn Error + 'static)) -> Option<ErrorCode> {
-    let locate = match cause.downcast_ref::<VdirClientError>()? {
-        VdirClientError::ItemLocate(err)
-        | VdirClientError::ItemGet(VdirItemGetError::Locate(err))
-        | VdirClientError::ItemDelete(VdirItemDeleteError::Locate(err))
-        | VdirClientError::ItemCopy(VdirItemCopyError::Locate(err))
-        | VdirClientError::ItemMove(VdirItemMoveError::Locate(err)) => err,
-        _ => return None,
-    };
-
-    match locate {
-        VdirItemLocateError::NotFound(_) | VdirItemLocateError::InvalidId(_) => {
-            Some(ErrorCode::CardNotFound)
+    /// Refuses to move or copy the item `id` into `target` when `target`
+    /// holds an item of that id already, coded `item-duplicate`: io-vdir
+    /// replaces the target's file, and its card would be lost.
+    pub fn check_item_absent(
+        &mut self,
+        target: &VdirPath,
+        target_name: &str,
+        id: &str,
+        verb: &str,
+    ) -> Result<()> {
+        match self.app.vdir_item_locate(target, id) {
+            Ok(_) => {
+                let message = format!(
+                    "Cannot {verb} item `{id}` into `{target_name}`: it holds an item of that id already"
+                );
+                Err(CodedError::new(ErrorCode::ItemDuplicate, message).into())
+            }
+            Err(VdirClientError::ItemLocate(VdirItemLocateError::NotFound(_))) => Ok(()),
+            Err(err) => Err(error(err)),
         }
-        _ => None,
     }
+
+    /// The directory of the collection `id`, when `id` is one directory
+    /// name naming a directory that exists.
+    fn collection_dir(&mut self, id: &str) -> Result<Option<VdirPath>> {
+        let session = self.session;
+        let dir = self.app.run(|io| session.collection_dir(io, id));
+        Ok(dir?)
+    }
+}
+
+/// The failure of a command, coded as the unified ones': an item io-vdir
+/// did not find in its collection is `card-not-found`, cardamum's items
+/// being cards, and so is an id no item of a collection can have (`a/b`).
+pub fn error(err: VdirClientError) -> Error {
+    report(VdirPimDomain::Contact.error(err))
 }

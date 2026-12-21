@@ -28,7 +28,7 @@ use pimalaya_cli::sanitize;
 use serde::Serialize;
 
 use crate::{
-    error::{ErrorCode, ItemError},
+    error::{code::ErrorCode, item::ItemError},
     shared::refusal::Refusal,
 };
 
@@ -340,7 +340,7 @@ impl JmapSetError for JmapContactCardCopyItemError {
 
 #[cfg(test)]
 mod tests {
-    use crate::{error::code, jmap::error::*};
+    use crate::{error::report::code, jmap::error::*};
 
     #[test]
     fn renders_the_type_the_properties_and_the_description() {

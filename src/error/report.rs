@@ -49,8 +49,6 @@ fn typed_code(err: &Error) -> Option<ErrorCode> {
         crate::gpeople::client::refusal_code,
         #[cfg(feature = "msgraph")]
         crate::msgraph::client::refusal_code,
-        #[cfg(feature = "vdir")]
-        crate::vdir::client::missing_code,
     ];
 
     err.chain()

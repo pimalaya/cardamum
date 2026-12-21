@@ -27,9 +27,9 @@ pub struct GpeopleOtherContactSearchCommand {
 }
 
 impl GpeopleOtherContactSearchCommand {
-    pub fn execute(self, printer: &mut impl Printer, mut client: GpeopleClient) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, client: GpeopleClient) -> Result<()> {
         let response = client.app.gpeople_other_contact_search(
-            &mut client.session,
+            client.session,
             &self.query,
             OTHER_CONTACT_FIELDS,
             self.page_size,

@@ -16,16 +16,16 @@ all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
-default = ["rustls-ring", "carddav", "vendored"]
+default = ["rustls-ring", "carddav", "jmap", "msgraph", "gpeople", "vdir", "pimdir", "vendored"]
 native-tls = ["io-net-std?/native-tls"]
 rustls-aws = ["io-net-std?/rustls-aws"]
 rustls-ring = ["io-net-std?/rustls-ring"]
 carddav = ["dep:io-webdav", "io-pim-backends/carddav", "io-webdav/pim", "dep:io-http", "dep:io-net", "dep:io-net-std", "dep:io-random-std", "pimalaya-config/net-std", "dep:io-pimdir", "dep:ariadne", "io-pimdir/contact"]
-jmap = ["dep:io-jmap", "dep:io-http", "dep:io-net", "dep:io-net-std", "pimalaya-config/net-std", "dep:blake3", "vcard-rs/jscontact", "dep:io-pimdir", "dep:ariadne", "io-pimdir/contact"]
-msgraph = ["dep:io-msgraph", "dep:io-http", "dep:io-net", "dep:io-net-std", "pimalaya-config/net-std", "io-msgraph/vcard", "dep:io-pimdir", "dep:ariadne", "io-pimdir/contact"]
-gpeople = ["dep:io-gpeople", "dep:io-http", "dep:io-net", "dep:io-net-std", "pimalaya-config/net-std", "io-gpeople/vcard", "dep:io-pimdir", "dep:ariadne", "io-pimdir/contact"]
-vdir = ["dep:io-vdir", "dep:io-random-std", "dep:io-pimdir", "dep:ariadne", "io-pimdir/contact"]
-pimdir = ["dep:io-pimdir", "dep:ariadne", "io-pimdir/client", "io-pimdir/contact", "io-pimdir/search"]
+jmap = ["dep:io-jmap", "io-pim-backends/jmap", "io-jmap/pim", "io-jmap/vcard", "dep:io-http", "dep:io-net", "dep:io-net-std", "pimalaya-config/net-std", "dep:io-pimdir", "dep:ariadne", "io-pimdir/contact"]
+msgraph = ["dep:io-msgraph", "io-pim-backends/msgraph", "io-msgraph/pim", "io-msgraph/vcard", "dep:io-http", "dep:io-net", "dep:io-net-std", "pimalaya-config/net-std", "dep:io-pimdir", "dep:ariadne", "io-pimdir/contact"]
+gpeople = ["dep:io-gpeople", "io-pim-backends/gpeople", "io-gpeople/pim", "dep:io-http", "dep:io-net", "dep:io-net-std", "pimalaya-config/net-std", "dep:io-pimdir", "dep:ariadne", "io-pimdir/contact"]
+vdir = ["dep:io-vdir", "io-pim-backends/vdir", "io-vdir/pim", "dep:io-random-std", "dep:io-pimdir", "dep:ariadne", "io-pimdir/contact"]
+pimdir = ["dep:io-pimdir", "io-pim-backends/pimdir", "dep:ariadne", "io-pimdir/client", "io-pimdir/pim", "io-pimdir/contact", "io-pimdir/search"]
 vendored = ["io-net-std?/vendored", "io-pimdir?/vendored"]
 
 [profile.release]
@@ -50,7 +50,6 @@ toml = { version = "1.1", default-features = false, features = ["parse", "serde"
 anyhow = { version = "1", default-features = false, features = ["std"] }
 ariadne = { version = "0.6", default-features = false, optional = true }
 base64-codec = { version = "0.1", default-features = false, features = ["alloc"] }
-blake3 = { version = "1", default-features = false, optional = true }
 clap = { version = "4.4", default-features = false, features = ["derive", "error-context", "help", "std", "suggestions", "usage"] }
 getrandom = { version = "0.4", default-features = false }
 idna_adapter = { version = "=1.0.0", default-features = false }

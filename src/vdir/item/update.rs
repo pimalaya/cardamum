@@ -10,7 +10,10 @@ use pimalaya_cli::printer::Printer;
 
 use crate::{
     shared::receipt::IdReceipt,
-    vdir::{client::VdirClient, item::input::ItemInputArg},
+    vdir::{
+        client::{VdirClient, error},
+        item::input::ItemInputArg,
+    },
 };
 
 /// Overwrite the bytes of an existing item.
@@ -32,13 +35,18 @@ pub struct VdirItemUpdateCommand {
 impl VdirItemUpdateCommand {
     pub fn execute(self, printer: &mut impl Printer, mut client: VdirClient) -> Result<()> {
         let path = client.collection_path(&self.collection)?;
-        let kind = client.app.vdir_item_get(&path, &self.id)?.kind;
+        let kind = client
+            .app
+            .vdir_item_get(&path, &self.id)
+            .map_err(error)?
+            .kind;
         let contents = self.input.read()?;
 
         let mode = VdirItemStoreMode::Replace;
         client
             .app
-            .vdir_item_store(&path, Some(&self.id), kind, contents, mode)?;
+            .vdir_item_store(&path, Some(&self.id), kind, contents, mode)
+            .map_err(error)?;
 
         printer.out(IdReceipt {
             id: self.id,

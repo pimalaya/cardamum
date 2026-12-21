@@ -9,6 +9,8 @@ use anyhow::{Result, anyhow};
 use clap::{Parser, ValueEnum};
 use io_webdav::{
     client::WebdavRun,
+    pim::carddav::CarddavPimConfig,
+    rfc4918::typed::WebdavUnreadableEntry,
     rfc6352::{
         card::list::CarddavCardListOptions,
         filter::{
@@ -20,10 +22,11 @@ use io_webdav::{
 use pimalaya_cli::printer::Printer;
 
 use crate::{
-    carddav::{
-        client::CarddavClient, error::unreadable_row, report::entries::CarddavCardEntriesOutput,
+    carddav::{client::CarddavClient, report::entries::CarddavCardEntriesOutput},
+    error::{
+        item::{ItemError, partial_when},
+        pim::item_error,
     },
-    error::item::partial_when,
 };
 
 /// Query the cards of an addressbook (RFC 6352 §8.6).
@@ -80,8 +83,7 @@ impl CarddavReportQueryCommand {
             .app
             .carddav_card_list(client.session, &self.addressbook_id, &opts)?;
 
-        let output =
-            CarddavCardEntriesOutput::of(ok.cards, ok.truncated, ok.unreadable, unreadable_row);
+        let output = CarddavCardEntriesOutput::of(ok.cards, ok.truncated, ok.unreadable, query_row);
 
         printer.out(&output)?;
         partial_when(&output.errors)
@@ -137,6 +139,12 @@ impl CarddavReportQueryCommand {
             props,
         })
     }
+}
+
+/// The entry of a card the server answered without its data, as `card
+/// list` gives it.
+pub(crate) fn query_row(row: WebdavUnreadableEntry) -> ItemError {
+    item_error(CarddavPimConfig::unreadable_error(row))
 }
 
 fn prop_filter(name: &str, cond: CarddavPropCond) -> CarddavPropFilter {

@@ -1,64 +1,26 @@
 //! # JMAP client
 //!
-//! The catalogue beside io-jmap's [`JmapClientState`], built from
-//! the account's `[jmap]` block, the session already discovered: every
-//! command runs on the catalogue, lent the state.
+//! What a `jmap` command runs on: the App and io-jmap's
+//! [`JmapClientState`] of the account's JMAP backend, its session read
+//! already, opened by the session of the run (`crate::session`) and lent
+//! for one command.
 
-use anyhow::{Result, anyhow, bail};
-use io_jmap::client::{JmapClientState, JmapRun};
-use pimalaya_config::secret::SecretResolver;
+use anyhow::{Result, bail};
+use io_jmap::client::JmapClientState;
 use url::Url;
 
 use crate::{
     app::App,
-    config::{
-        AccountConfig, JmapConfig,
-        net::{JMAP_PROFILE, base, endpoint_add},
-        parse_server, parse_url,
-    },
-    jmap::backend::jmap_http_auth,
+    config::{parse_server, parse_url},
 };
 
-/// A JMAP client with a live session.
-pub struct JmapClient {
+/// The JMAP client every command runs against.
+pub struct JmapClient<'a> {
     /// The catalogue io-jmap's commands run on.
-    pub app: App<'static>,
+    pub app: &'a mut App<'static>,
     /// The state they are lent: the credential, the session and the
     /// connections.
-    pub state: JmapClientState,
-}
-
-impl JmapClient {
-    /// Opens the client of a `[jmap]` block, its credentials resolved
-    /// through `resolver` first, and reads its session: at the block's
-    /// `server`, a base URL for `/.well-known/jmap` discovery or a direct
-    /// session endpoint.
-    pub fn open(config: JmapConfig, resolver: &mut SecretResolver) -> Result<Self> {
-        let mut app = App::open(base());
-        let http_auth = jmap_http_auth(config.auth, &mut app, resolver)?;
-        let url = parse_jmap_server(&config.server)?;
-        let proxy = config.proxy.as_ref();
-        endpoint_add(&mut app, JMAP_PROFILE, &config.tls, proxy, resolver)?;
-
-        let mut state = JmapClientState::new(http_auth);
-        state.profile = JMAP_PROFILE;
-        state.http.alpn = config.alpn;
-        app.jmap_session_get(&mut state, &url)?;
-
-        Ok(Self { app, state })
-    }
-}
-
-/// Opens the JMAP client and fetches its session.
-///
-/// Bails when the account declares no `[jmap]` block.
-pub fn build_jmap_client(name: String, mut account_config: AccountConfig) -> Result<JmapClient> {
-    let jmap_config = account_config
-        .jmap
-        .take()
-        .ok_or_else(|| anyhow!("JMAP config is missing for account `{name}`"))?;
-
-    JmapClient::open(jmap_config, &mut SecretResolver::new())
+    pub state: &'a mut JmapClientState,
 }
 
 /// The URL of the `jmap.server` key: a bare authority over `https`, the

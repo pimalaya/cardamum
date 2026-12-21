@@ -23,10 +23,10 @@ pub struct MsgraphContactFolderDeleteCommand {
 }
 
 impl MsgraphContactFolderDeleteCommand {
-    pub fn execute(self, printer: &mut impl Printer, mut client: MsgraphClient) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, client: MsgraphClient) -> Result<()> {
         client
             .app
-            .msgraph_contact_folder_delete(&mut client.session, &self.folder_id)
+            .msgraph_contact_folder_delete(client.session, &self.folder_id)
             .map_err(folder_refusal)?;
 
         printer.out(IdReceipt {

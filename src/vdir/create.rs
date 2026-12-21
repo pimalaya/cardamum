@@ -5,12 +5,12 @@
 
 use anyhow::{Result, bail};
 use clap::Parser;
-use io_vdir::{client::VdirRun, collection::VdirCollection};
+use io_vdir::{client::VdirRun, collection::VdirCollection, path::is_dir_name};
 use pimalaya_cli::printer::Printer;
 
 use crate::{
     shared::receipt::IdReceipt,
-    vdir::client::{VdirClient, check_collection_absent, is_dir_name},
+    vdir::client::{VdirClient, error},
 };
 
 /// Create a new vdir collection under the configured root.
@@ -44,9 +44,9 @@ impl VdirCollectionCreateCommand {
             bail!("Collection id `{}` is not one directory name", self.id);
         }
 
-        check_collection_absent(&client.root, &self.id)?;
+        client.check_collection_absent(&self.id)?;
 
-        let path = client.root.join(&self.id);
+        let path = client.session.root.join(&self.id);
         let collection = VdirCollection {
             path,
             display_name: Some(self.display_name.unwrap_or_else(|| self.id.clone())),
@@ -54,7 +54,10 @@ impl VdirCollectionCreateCommand {
             color: self.color,
         };
 
-        client.app.vdir_collection_create(&collection)?;
+        client
+            .app
+            .vdir_collection_create(&collection)
+            .map_err(error)?;
 
         printer.out(IdReceipt {
             id: self.id,
@@ -68,18 +71,21 @@ mod tests {
     use std::fs;
 
     use clap::Parser;
+    use io_vdir::{path::VdirPath, pim::VdirPimSession};
     use pimalaya_cli::printer::CapturePrinter;
     use serde_json::json;
 
-    use crate::vdir::create::VdirCollectionCreateCommand;
-    use crate::{config::VdirConfig, vdir::client::VdirClient};
+    use crate::{
+        app::App,
+        vdir::{client::VdirClient, create::VdirCollectionCreateCommand},
+    };
 
     /// `-n` writes the display name apart from the id, as calendula's
     /// `vdir create` does; without it the id stays the display name.
     #[test]
     fn the_display_name_is_its_own_flag() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().display().to_string();
+        let root = VdirPath::from(dir.path().display().to_string());
         let displayname = |id: &str| fs::read_to_string(dir.path().join(id).join("displayname"));
 
         for (argv, id, name) in [
@@ -96,7 +102,11 @@ mod tests {
             (&["create", "bare"][..], "bare", "bare"),
         ] {
             let cmd = VdirCollectionCreateCommand::try_parse_from(argv).unwrap();
-            let client = VdirClient::new(VdirConfig { root: root.clone() });
+            let session = VdirPimSession { root: root.clone() };
+            let client = VdirClient {
+                app: &mut App::local(),
+                session: &session,
+            };
             let mut printer = CapturePrinter::default();
             cmd.execute(&mut printer, client).unwrap();
 

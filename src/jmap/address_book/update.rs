@@ -36,7 +36,7 @@ pub struct JmapAddressBookUpdateCommand {
 }
 
 impl JmapAddressBookUpdateCommand {
-    pub fn execute(self, printer: &mut impl Printer, mut client: JmapClient) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, client: JmapClient) -> Result<()> {
         let update = BTreeMap::from([(
             self.id.clone(),
             JmapAddressBookUpdate {
@@ -49,7 +49,7 @@ impl JmapAddressBookUpdateCommand {
             update: Some(update),
             ..Default::default()
         };
-        let out = client.app.jmap_address_book_set(&mut client.state, args)?;
+        let out = client.app.jmap_address_book_set(client.state, args)?;
 
         printer.out(updated_receipt(self.id, out)?)
     }

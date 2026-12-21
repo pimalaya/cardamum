@@ -33,14 +33,14 @@ pub struct GpeopleContactGroupMembersCommand {
 }
 
 impl GpeopleContactGroupMembersCommand {
-    pub fn execute(self, printer: &mut impl Printer, mut client: GpeopleClient) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, client: GpeopleClient) -> Result<()> {
         if self.add.is_empty() && self.remove.is_empty() {
             bail!("Pass at least one --add or --remove person resource name");
         }
 
         let resource_name = format!("contactGroups/{}", self.group_id);
         let modified = client.app.gpeople_contact_group_member_modify(
-            &mut client.session,
+            client.session,
             &resource_name,
             &self.add,
             &self.remove,

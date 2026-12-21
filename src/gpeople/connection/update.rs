@@ -35,7 +35,7 @@ pub struct GpeopleConnectionUpdateCommand {
 }
 
 impl GpeopleConnectionUpdateCommand {
-    pub fn execute(self, printer: &mut impl Printer, mut client: GpeopleClient) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, client: GpeopleClient) -> Result<()> {
         let value = self.json.read()?;
         let fields = update_fields_from_json(&value);
         let mut person: GpeoplePerson =
@@ -47,7 +47,7 @@ impl GpeopleConnectionUpdateCommand {
             person.etag = client
                 .app
                 .gpeople_person_get(
-                    &mut client.session,
+                    client.session,
                     &resource_name,
                     GPEOPLE_PERSON_VCARD_FIELDS,
                     &[],
@@ -61,7 +61,7 @@ impl GpeopleConnectionUpdateCommand {
         let updated = client
             .app
             .gpeople_contact_update(
-                &mut client.session,
+                client.session,
                 &person,
                 &fields,
                 GPEOPLE_PERSON_VCARD_FIELDS,

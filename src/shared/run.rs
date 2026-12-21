@@ -22,7 +22,7 @@ use io_pim::{
 };
 use pimalaya_cli::error::CodedError;
 
-#[cfg(feature = "carddav")]
+#[cfg(any(feature = "carddav", feature = "pimdir"))]
 use crate::backend::Backend;
 #[cfg(bindings)]
 use crate::shared::card::search::{CardSearch, CardSearchPage, matched_page};
@@ -60,14 +60,19 @@ impl Client {
     }
 
     /// Runs `run` on the App and the backend once it is ready
-    /// ([`Client::ready`]), its error reported.
+    /// ([`Client::ready`]), its error reported, what the backend did before
+    /// it logged.
     fn run<T>(
         &mut self,
         run: impl FnOnce(&mut App<'static>, &mut PimBackends<AccountBackend>) -> pim::Result<T>,
     ) -> Result<T> {
         #[cfg(bindings)]
         self.ready(self.backend)?;
-        run(&mut self.app, &mut self.backends.pim).map_err(report)
+
+        run(&mut self.app, &mut self.backends.pim).map_err(|err| {
+            note::log(self.backend, None, err.notes());
+            report(err)
+        })
     }
 
     /// Refuses, before anything connects, an address book id the backend
@@ -152,7 +157,7 @@ impl Client {
             color,
         };
         let created = self.run(|app, backends| app.addressbook_create(backends, &params))?;
-        note::log(None, &created.notes);
+        note::log(self.backend, None, &created.notes);
         Ok(created.id)
     }
 
@@ -197,18 +202,26 @@ impl Client {
             take,
         };
         let listed = self.run(|app, backends| app.card_list(backends, &params))?;
-        note::log(None, &listed.notes);
+        note::log(self.backend, None, &listed.notes);
         Ok(CardPage::from(listed))
     }
 
-    /// The page of cards `search` hits, matched by cardamum over every
-    /// card of its scope.
+    /// The page of cards `search` hits, by the search of the backend that
+    /// has one, else matched by cardamum over every card of its scope.
     ///
     /// The backend opens first, so one that cannot be reached fails as
     /// such, whatever the query.
     #[cfg(bindings)]
     pub fn search_cards(&mut self, search: &CardSearch) -> Result<CardSearchPage> {
         self.open(self.backend)?;
+
+        #[cfg(feature = "pimdir")]
+        if self.backend == Backend::Pimdir {
+            let params = search.params();
+            let found = self.run(|app, backends| app.card_search(backends, &params))?;
+            return Ok(CardSearchPage::from(found));
+        }
+
         matched_page(self, search)
     }
 
@@ -221,7 +234,7 @@ impl Client {
             id: card_id,
         };
         let read = self.run(|app, backends| app.card_get(backends, &params))?;
-        note::log(Some(card_id), &read.notes);
+        note::log(self.backend, Some(card_id), &read.notes);
         Ok(page::card(read.item))
     }
 
@@ -234,7 +247,7 @@ impl Client {
             contents,
         };
         let added = self.run(|app, backends| app.card_add(backends, &params))?;
-        note::log(Some(&added.id), &added.notes);
+        note::log(self.backend, Some(&added.id), &added.notes);
         Ok(added.id)
     }
 
@@ -261,7 +274,7 @@ impl Client {
             read,
         };
         let updated = self.run(|app, backends| app.card_update(backends, &params))?;
-        note::log(Some(card_id), &updated.notes);
+        note::log(self.backend, Some(card_id), &updated.notes);
         Ok(CardUpdateOutcome {
             kept_properties: note::kept(&updated.notes),
         })
@@ -283,7 +296,7 @@ impl Client {
             if_match,
         };
         let deleted = self.run(|app, backends| app.card_delete(backends, &params))?;
-        note::log(Some(card_id), &deleted.notes);
+        note::log(self.backend, Some(card_id), &deleted.notes);
         Ok(())
     }
 }

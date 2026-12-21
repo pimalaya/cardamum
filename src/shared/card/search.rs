@@ -9,6 +9,11 @@ use std::fmt;
 use anyhow::Result;
 use clap::{Parser, ValueEnum};
 use io_pim::capability::PimCapability;
+#[cfg(feature = "pimdir")]
+use io_pim::{
+    collection::{PimItemHits, PimItemSearchParams},
+    contact::{PimCardSearchParams, PimCardSearchSort},
+};
 use io_pimdir::search::{
     card::PimdirCard,
     fold,
@@ -24,8 +29,6 @@ use pimalaya_cli::{
 use schemars::JsonSchema;
 use serde::Serialize;
 
-#[cfg(feature = "pimdir")]
-use crate::pimdir::{backend::PimdirBackend, search::search_page};
 use crate::{
     backend::Backend,
     client::Client,
@@ -38,6 +41,8 @@ use crate::{
         query::parse_query,
     },
 };
+#[cfg(feature = "pimdir")]
+use crate::{error::pim::item_errors, shared::card::page};
 
 /// Search the account's cards with the pimdir query language.
 ///
@@ -162,6 +167,26 @@ pub struct CardSearch {
     pub token: Option<String>,
 }
 
+#[cfg(feature = "pimdir")]
+impl CardSearch {
+    /// The search as io-pim's capability takes it.
+    pub fn params(&self) -> PimCardSearchParams<'_> {
+        PimCardSearchParams {
+            search: PimItemSearchParams {
+                query: &self.words,
+                collection: self.addressbook.as_deref(),
+                size: Some(self.limit),
+                page: self.page,
+                token: self.token.as_deref(),
+            },
+            sort: match self.sort {
+                CardSearchSort::Title => PimCardSearchSort::Title,
+                CardSearchSort::Relevance => PimCardSearchSort::Relevance,
+            },
+        }
+    }
+}
+
 /// One page of hits, as a backend answers it.
 #[derive(Debug, Default)]
 pub struct CardSearchPage {
@@ -175,6 +200,20 @@ pub struct CardSearchPage {
     pub complete: bool,
     /// The error of each card that could not be read.
     pub errors: Vec<ItemError>,
+}
+
+#[cfg(feature = "pimdir")]
+impl From<PimItemHits> for CardSearchPage {
+    fn from(found: PimItemHits) -> Self {
+        let cards = found.items.into_iter().map(page::card);
+        Self {
+            cards: cards.map(CardRow::from).collect(),
+            page: found.page.map(|page| page as u64),
+            next_page: found.next,
+            complete: found.complete,
+            errors: item_errors(found.errors),
+        }
+    }
 }
 
 /// The refusal of a term only a pimdir store answers, on a backend
@@ -389,36 +428,6 @@ impl fmt::Display for CardSearchOutput {
 
         write!(f, "{listing}")
     }
-}
-
-/// The page of `search` the pimdir store's index answers, as `pimdir
-/// search` pages it: its token is the index's cursor, and `complete` its
-/// coverage verdict.
-#[cfg(feature = "pimdir")]
-pub fn pimdir_page(backend: &PimdirBackend, search: &CardSearch) -> Result<CardSearchPage> {
-    use io_pimdir::search::plan::{PimdirSearchCursor, PimdirSearchSort};
-
-    let sort = match search.sort {
-        CardSearchSort::Title => PimdirSearchSort::Title,
-        CardSearchSort::Relevance => PimdirSearchSort::Relevance,
-    };
-    let (found, page) = search_page(
-        backend,
-        search.query.clone(),
-        search.addressbook.as_deref(),
-        sort,
-        search.limit,
-        search.page,
-        search.token.as_deref(),
-    )?;
-
-    Ok(CardSearchPage {
-        cards: found.hits.into_iter().map(|hit| hit.card).collect(),
-        page,
-        next_page: found.next.as_ref().map(PimdirSearchCursor::token),
-        complete: found.coverage.complete,
-        errors: found.errors,
-    })
 }
 
 #[cfg(test)]

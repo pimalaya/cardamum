@@ -20,14 +20,14 @@ pub struct GpeopleContactGroupCreateCommand {
 }
 
 impl GpeopleContactGroupCreateCommand {
-    pub fn execute(self, printer: &mut impl Printer, mut client: GpeopleClient) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, client: GpeopleClient) -> Result<()> {
         let group = GpeopleContactGroup {
             name: Some(self.name),
             ..Default::default()
         };
         let created = client
             .app
-            .gpeople_contact_group_create(&mut client.session, &group, &[])?;
+            .gpeople_contact_group_create(client.session, &group, &[])?;
 
         printer.out(GpeopleContactGroupOutput(created))
     }

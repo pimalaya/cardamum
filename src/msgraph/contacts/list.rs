@@ -66,7 +66,7 @@ impl MsgraphContactListCommand {
 
                 client
                     .app
-                    .msgraph_contact_list(&mut client.session, self.folder.as_deref(), &params)
+                    .msgraph_contact_list(client.session, self.folder.as_deref(), &params)
                     .map_err(folder_refusal)?
             }
         }

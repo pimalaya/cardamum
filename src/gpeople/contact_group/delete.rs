@@ -26,10 +26,10 @@ pub struct GpeopleContactGroupDeleteCommand {
 }
 
 impl GpeopleContactGroupDeleteCommand {
-    pub fn execute(self, printer: &mut impl Printer, mut client: GpeopleClient) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, client: GpeopleClient) -> Result<()> {
         let resource_name = format!("contactGroups/{}", self.group_id);
         client.app.gpeople_contact_group_delete(
-            &mut client.session,
+            client.session,
             &resource_name,
             self.delete_contacts,
         )?;

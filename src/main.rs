@@ -64,10 +64,10 @@
 //! do not. For those three the shared card contents is a synthesized
 //! vCard, re-projected on the way back.
 //!
-//! JMAP converts through vcard-rs's JSContact codec in src/jmap/project.rs.
-//! Graph and People project field by field with a provider-side stash for
-//! the properties that have no slot, through the `vcard` features of
-//! io-msgraph and io-gpeople, which Neverest shares.
+//! JMAP converts through vcard-rs's JSContact codec, Graph and People
+//! project field by field with a provider-side stash for the properties
+//! that have no slot, each through the `vcard` feature of its library
+//! (io-jmap, io-msgraph, io-gpeople), which Neverest shares.
 //!
 //! Output follows the Pimalaya rule: data and errors go to stdout
 //! through the printer, `--json` switching every command to JSON, and

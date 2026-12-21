@@ -22,9 +22,9 @@ pub struct JmapContactCardChangesCommand {
 }
 
 impl JmapContactCardChangesCommand {
-    pub fn execute(self, printer: &mut impl Printer, mut client: JmapClient) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, client: JmapClient) -> Result<()> {
         let out = client.app.jmap_contact_card_changes(
-            &mut client.state,
+            client.state,
             self.since_state,
             JmapContactCardChangesOptions::default(),
         )?;

@@ -23,10 +23,10 @@ pub struct MsgraphContactDeleteCommand {
 }
 
 impl MsgraphContactDeleteCommand {
-    pub fn execute(self, printer: &mut impl Printer, mut client: MsgraphClient) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, client: MsgraphClient) -> Result<()> {
         client
             .app
-            .msgraph_contact_delete(&mut client.session, &self.contact_id)
+            .msgraph_contact_delete(client.session, &self.contact_id)
             .map_err(contact_refusal)?;
 
         printer.out(IdReceipt {

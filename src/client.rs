@@ -21,6 +21,8 @@ use anyhow::Result;
 use anyhow::anyhow;
 #[cfg(bindings)]
 use io_free::run::Run;
+#[cfg(feature = "pimdir")]
+use io_pim::capability::PimDomain;
 use io_pim::{endpoint::PimMemo, run::PimRun};
 #[cfg(bindings)]
 use io_pim::{
@@ -29,6 +31,10 @@ use io_pim::{
 };
 use log::debug;
 
+#[cfg(bindings)]
+use crate::error::pim::report;
+#[cfg(feature = "pimdir")]
+use crate::pimdir::error::failure;
 use crate::{
     account::context::Account,
     app::App,
@@ -36,8 +42,6 @@ use crate::{
     config::pim::AccountBackends,
     session::LoadedAccount,
 };
-#[cfg(bindings)]
-use crate::{config::AccountConfig, error::pim::report};
 
 /// The endpoint of the `$kind` backend of the client `$client`, an error
 /// when the account has no such block.
@@ -61,6 +65,16 @@ pub fn missing(name: &str, backend: Backend) -> anyhow::Error {
         Backend::Auto => "Backend",
         #[cfg(feature = "carddav")]
         Backend::Carddav => "CardDAV",
+        #[cfg(feature = "jmap")]
+        Backend::Jmap => "JMAP",
+        #[cfg(feature = "msgraph")]
+        Backend::Msgraph => "Microsoft Graph",
+        #[cfg(feature = "gpeople")]
+        Backend::Gpeople => "Google People",
+        #[cfg(feature = "pimdir")]
+        Backend::Pimdir => "Pimdir",
+        #[cfg(feature = "vdir")]
+        Backend::Vdir => "Vdir",
     };
     anyhow!("{label} config is missing for account `{name}`")
 }
@@ -135,7 +149,7 @@ impl Client {
     /// secret resolved, its network profile added to the App, the error of
     /// its block raised.
     ///
-    /// The backend is to be built again after a failure, as the session
+    /// The client is to be built again after a failure, as the session
     /// does.
     #[cfg(bindings)]
     pub fn ready(&mut self, backend: Backend) -> Result<()> {
@@ -161,7 +175,8 @@ impl Client {
     }
 
     /// Opens the session of `backend` unless it is, an error when the
-    /// account has no such block.
+    /// account has no such block, or when a pimdir store holds several
+    /// accounts of contacts and the block names none.
     #[cfg(bindings)]
     pub fn open(&mut self, backend: Backend) -> Result<()> {
         if self.backends.pim.get(backend.name()).is_none() {
@@ -172,29 +187,21 @@ impl Client {
 
         let mut memo = core::mem::take(self.backends.pim.memo_mut());
         let endpoint = self.backends.pim.get_mut(backend.name());
-        let opened = endpoint.map_or(Ok(()), |endpoint| {
+        let result = endpoint.map_or(Ok(()), |endpoint| {
             self.app
                 .run(|io| PimEndpointSessionLocal::open(endpoint, io, &mut memo))
         });
         *self.backends.pim.memo_mut() = memo;
 
-        opened.map_err(report)
-    }
+        result.map_err(report)?;
 
-    /// Closes the session of `backend` and builds it again from `config`,
-    /// after a raw command failed on it.
-    #[cfg(bindings)]
-    pub fn renew(&mut self, config: &AccountConfig, backend: Backend) {
-        if let Some(endpoint) = self.backends.pim.get_mut(backend.name()) {
-            let closed = self
-                .app
-                .run(|io| PimEndpointSessionLocal::close(endpoint, io));
-            if let Err(err) = closed {
-                debug!("cannot close the {backend} session: {err}");
-            }
-
-            self.backends.push(config, backend);
+        #[cfg(feature = "pimdir")]
+        if backend == Backend::Pimdir {
+            let session = opened(endpoint!(self, Pimdir)?)?;
+            session.account(PimDomain::Contact).map_err(failure)?;
         }
+
+        Ok(())
     }
 
     /// Closes the sessions, a failure logged; the next command opens them

@@ -30,7 +30,7 @@ pub struct JmapRequestCommand {
 }
 
 impl JmapRequestCommand {
-    pub fn execute(self, printer: &mut impl Printer, mut client: JmapClient) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, client: JmapClient) -> Result<()> {
         let map = self.json.read()?;
 
         let using = match map.get("using") {
@@ -54,7 +54,7 @@ impl JmapRequestCommand {
             method_calls,
             created_ids: None,
         };
-        let response = client.app.jmap_raw(&mut client.state, request)?;
+        let response = client.app.jmap_raw(client.state, request)?;
 
         let value = json!({
             "methodResponses": response.method_responses,

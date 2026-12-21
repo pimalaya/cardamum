@@ -1,60 +1,41 @@
 //! # People client
 //!
-//! The catalogue beside io-gpeople's [`GpeopleSession`], built from
-//! the account's `[gpeople]` block: every command runs on the catalogue,
-//! lent the session, which holds the credential.
+//! What a `gpeople` command runs on: the App and io-gpeople's
+//! [`GpeopleSession`] of the account's People backend, which holds the
+//! credential, opened by the session of the run (`crate::session`) and
+//! lent for one command.
 
 use core::error::Error;
 
-use anyhow::{Result, anyhow};
 use io_free::run::Run;
-use io_gpeople::v1::{
-    client::GpeopleSession,
-    send::{GPEOPLE_API_BASE, GpeopleApiError, GpeopleSendError, gpeople_request, gpeople_send},
+use io_gpeople::{
+    pim::GpeoplePimConfig,
+    v1::{
+        client::GpeopleSession,
+        send::{GPEOPLE_API_BASE, GpeopleSendError, gpeople_request, gpeople_send},
+    },
 };
 use io_http::rfc9110::request::HttpRequest;
-use pimalaya_config::secret::SecretResolver;
-use secrecy::{ExposeSecret, SecretString};
+use io_net::connect::NetProfile;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use url::Url;
 
 use crate::{
     app::App,
-    config::{
-        AccountConfig, GpeopleConfig,
-        net::{GPEOPLE_PROFILE, base, endpoint_add},
-    },
-    error::{ErrorCode, coded_cause},
+    error::{code::ErrorCode, pim, report::coded_cause},
     shared::refusal::Refusal,
 };
 
 /// The People client every command runs against.
-pub struct GpeopleClient {
+pub struct GpeopleClient<'a> {
     /// The catalogue io-gpeople's commands run on.
-    pub app: App<'static>,
+    pub app: &'a mut App<'static>,
     /// The session they are lent: the credential and the connections.
-    pub session: GpeopleSession,
+    pub session: &'a mut GpeopleSession,
 }
 
-impl GpeopleClient {
-    /// Opens the client of a `[gpeople]` block, its credentials resolved
-    /// through `resolver` first. The connection opens at the first
-    /// request.
-    pub fn open(config: GpeopleConfig, resolver: &mut SecretResolver) -> Result<Self> {
-        let mut app = App::open(base());
-        let token = app.run(|io| resolver.resolve(io, &config.auth.token))?;
-        let proxy = config.proxy.as_ref();
-        endpoint_add(&mut app, GPEOPLE_PROFILE, &config.tls, proxy, resolver)?;
-
-        let http_auth = SecretString::from(format!("Bearer {}", token.expose_secret()));
-        let mut session = GpeopleSession::new(http_auth);
-        session.profile = GPEOPLE_PROFILE;
-        session.layer.alpn = config.alpn;
-
-        Ok(Self { app, session })
-    }
-
+impl GpeopleClient<'_> {
     /// Sends `request` as written, returning what People answered.
     pub fn raw<T: DeserializeOwned>(
         &mut self,
@@ -99,27 +80,16 @@ fn raw_url(collection: &str, id: &str, pairs: &[(&str, String)]) -> Result<Url, 
     Ok(url)
 }
 
-/// Opens the People client of the account.
-///
-/// Bails when the account has no `[gpeople]` block.
-pub fn build_gpeople_client(
-    name: String,
-    mut account_config: AccountConfig,
-) -> Result<GpeopleClient> {
-    let gpeople_config = account_config
-        .gpeople
-        .take()
-        .ok_or_else(|| anyhow!("Google People config is missing for account `{name}`"))?;
-
-    GpeopleClient::open(gpeople_config, &mut SecretResolver::new())
-}
-
-/// The code of a People refusal in an error chain ([`google_code`]).
+/// The code of a People refusal in an error chain, the one io-gpeople's
+/// binding gives a refused capability.
 pub(crate) fn refusal_code(cause: &(dyn Error + 'static)) -> Option<ErrorCode> {
-    match cause.downcast_ref::<GpeopleSendError>()? {
-        GpeopleSendError::Api(err) => google_code(err),
-        _ => None,
-    }
+    let err = cause.downcast_ref::<GpeopleSendError>()?.api()?;
+    let err = GpeopleSendError::Api(Box::new(err.clone()));
+    let config = GpeoplePimConfig {
+        alpn: Vec::new(),
+        profile: NetProfile::default(),
+    };
+    pim::code(config.error(err).code)
 }
 
 /// The refusal of a People error in a chain, for the `gpeople` commands:
@@ -148,95 +118,9 @@ pub(crate) fn person_refusal(err: GpeopleSendError) -> anyhow::Error {
     }
 }
 
-/// Whether People refused to create a contact group because the user
-/// holds one of that name already: the 409 contactGroups.create answers a
-/// duplicate name.
-pub(crate) fn is_group_taken(err: &GpeopleSendError) -> bool {
-    err.status() == Some(409)
-}
-
 /// Whether a person request found no person: 404, or 410 for one gone.
 pub(crate) fn is_missing(err: &GpeopleSendError) -> bool {
     matches!(err.status(), Some(404 | 410))
-}
-
-/// The code of a Google refusal, neverest's (its src/throttle.rs): a 429,
-/// or a 403 naming a rate limit or a quota, is `rate-limited`; any other
-/// 403 `permission-denied`. A 412, or a `FAILED_PRECONDITION` naming no
-/// expired sync token, is `precondition-failed`: People answers the
-/// stale `etag` of an update so (400 `FAILED_PRECONDITION`).
-fn google_code(err: &GpeopleApiError) -> Option<ErrorCode> {
-    match err.status {
-        429 => Some(ErrorCode::RateLimited),
-        403 if names_rate_limit(err) => Some(ErrorCode::RateLimited),
-        403 => Some(ErrorCode::PermissionDenied),
-        412 => Some(ErrorCode::PreconditionFailed),
-        _ if names_stale_version(err) => Some(ErrorCode::PreconditionFailed),
-        _ => None,
-    }
-}
-
-/// Whether a Google refusal says the version a write carries is stale:
-/// `FAILED_PRECONDITION` or the `failedPrecondition` reason, unless it
-/// names an expired sync token, refused the same way.
-fn names_stale_version(err: &GpeopleApiError) -> bool {
-    let failed = err.google_status.as_deref() == Some("FAILED_PRECONDITION")
-        || err
-            .reasons
-            .iter()
-            .any(|reason| reason == "failedPrecondition");
-    let expired = err
-        .detail_reasons
-        .iter()
-        .any(|reason| reason == "EXPIRED_SYNC_TOKEN")
-        || squeeze(&err.message).contains("synctoken");
-
-    failed && !expired
-}
-
-/// Whether a Google refusal names a rate limit or a quota, by reason or
-/// by message: the 403 neverest's `google_refusal` reads as a daily
-/// quota, a per-minute one or a burst.
-fn names_rate_limit(err: &GpeopleApiError) -> bool {
-    let has_reason = |reason: &str| {
-        err.reasons
-            .iter()
-            .chain(&err.detail_reasons)
-            .any(|r| r == reason)
-    };
-
-    let mut text = err.message.clone();
-    for reason in err.reasons.iter().chain(&err.detail_reasons) {
-        text.push(' ');
-        text.push_str(reason);
-    }
-    let squeezed = squeeze(&text);
-
-    let daily = has_reason("dailyLimitExceeded")
-        || ((squeezed.contains("dailylimit") || squeezed.contains("perday"))
-            && !squeezed.contains("unauthenticated"));
-    let minute = squeezed.contains("perminute") || squeezed.contains("per100seconds");
-    let rate = err.google_status.as_deref() == Some("RESOURCE_EXHAUSTED")
-        || [
-            "rateLimitExceeded",
-            "userRateLimitExceeded",
-            "quotaExceeded",
-            "RATE_LIMIT_EXCEEDED",
-        ]
-        .into_iter()
-        .any(has_reason)
-        || squeezed.contains("ratelimitexceeded")
-        || squeezed.contains("quotaexceeded");
-
-    daily || minute || rate
-}
-
-/// The ASCII letters and digits of a text, lowercased.
-fn squeeze(text: &str) -> String {
-    text.chars()
-        .filter(char::is_ascii_alphanumeric)
-        .map(|c| c.to_ascii_lowercase())
-        .collect()
 }
 
 #[cfg(test)]
@@ -244,14 +128,12 @@ mod tests {
     use clap::Parser;
     use io_gpeople::v1::send::{GpeopleApiError, GpeopleSendError};
     use pimalaya_cli::output::Paginated;
-    use pimalaya_config::secret::SecretResolver;
     use serde_json::{Value, json};
 
     use crate::{
-        config::GpeopleConfig,
-        error::{self, ErrorCode},
+        error::{code::ErrorCode, report},
         gpeople::{
-            client::{GpeopleClient, person_refusal, raw_url},
+            client::{person_refusal, raw_url},
             connection::list::GpeopleConnectionListCommand,
             contact_group::list::GpeopleContactGroupListCommand,
             other_contact::list::GpeopleOtherContactListCommand,
@@ -275,11 +157,11 @@ mod tests {
         let found = "Requested entity was not found.";
 
         let err = person_refusal(refused(404, found));
-        assert_eq!(error::code(&err), Some(ErrorCode::CardNotFound), "{err:#}");
+        assert_eq!(report::code(&err), Some(ErrorCode::CardNotFound), "{err:#}");
         assert!(format!("{err:#}").contains(found), "{err:#}");
 
         let err = person_refusal(refused(403, "denied"));
-        assert_eq!(error::code(&err), Some(ErrorCode::PermissionDenied));
+        assert_eq!(report::code(&err), Some(ErrorCode::PermissionDenied));
     }
 
     /// A People listing lifts `nextPageToken` into `nextPage`, `null` on
@@ -345,20 +227,6 @@ mod tests {
 
         for id in ["", ".", ".."] {
             assert!(raw_url("people", id, &[]).is_err(), "{id:?}");
-        }
-    }
-
-    /// A block opens its client offering its ALPN protocols alone, none
-    /// when it names none, without a request.
-    #[test]
-    fn a_block_offers_its_alpn_protocols_alone() {
-        for (alpn, offered) in [("[]", Vec::new()), ("[\"h2\"]", vec![String::from("h2")])] {
-            let block = format!("auth.token.raw = \"token\"\nalpn = {alpn}\n");
-            let config: GpeopleConfig = toml::from_str(&block).unwrap();
-
-            let client = GpeopleClient::open(config, &mut SecretResolver::new()).unwrap();
-
-            assert_eq!(client.session.layer.alpn, offered);
         }
     }
 }

@@ -27,13 +27,13 @@ pub struct GpeopleConnectionCreateCommand {
 }
 
 impl GpeopleConnectionCreateCommand {
-    pub fn execute(self, printer: &mut impl Printer, mut client: GpeopleClient) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, client: GpeopleClient) -> Result<()> {
         let value = self.json.read()?;
         let person: GpeoplePerson =
             serde_json::from_value(value).context("Invalid People person JSON")?;
 
         let created = client.app.gpeople_contact_create(
-            &mut client.session,
+            client.session,
             &person,
             GPEOPLE_PERSON_VCARD_FIELDS,
             &[],

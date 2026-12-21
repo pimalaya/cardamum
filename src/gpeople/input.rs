@@ -15,7 +15,7 @@ use io_gpeople::v1::rest::people::GpeoplePersonField;
 use pimalaya_cli::session::check_stdin;
 use serde_json::Value;
 
-use crate::error::ErrorCode;
+use crate::error::code::ErrorCode;
 
 /// Positional raw People person JSON source, read by `connections
 /// create` and `connections update`.

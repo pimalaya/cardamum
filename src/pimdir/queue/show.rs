@@ -15,7 +15,7 @@ use schemars::JsonSchema;
 use serde::Serialize;
 
 use crate::pimdir::{
-    backend::{PimdirBackend, uncancellable},
+    client::{PimdirClient, uncancellable},
     queue::list::PimdirQueueRow,
 };
 
@@ -51,20 +51,20 @@ pub struct PimdirQueueShowCommand {
 
 impl PimdirQueueShowCommand {
     /// Looks the row up in the account's queue and receipts.
-    pub fn execute(self, printer: &mut impl Printer, backend: &PimdirBackend) -> Result<()> {
-        let handle = backend.named(&self.id)?;
+    pub fn execute(self, printer: &mut impl Printer, client: &PimdirClient) -> Result<()> {
+        let handle = client.named(&self.id)?;
 
-        let output = match backend.queue_row(&self.id)? {
+        let output = match client.queue_row(&self.id)? {
             PimdirActionStatus::Pending { collection, .. } => {
-                let row = backend.listed_row(&handle, &collection)?;
+                let row = client.listed_row(&handle, &collection)?;
                 PimdirQueueShowOutput::listed(row, PimdirQueueState::Pending)
             }
             PimdirActionStatus::Parked { collection, .. } => {
-                let row = backend.listed_row(&handle, &collection)?;
+                let row = client.listed_row(&handle, &collection)?;
                 PimdirQueueShowOutput::listed(row, PimdirQueueState::Parked)
             }
             PimdirActionStatus::Unconfirmed { collection, .. } => {
-                let row = backend.listed_row(&handle, &collection)?;
+                let row = client.listed_row(&handle, &collection)?;
                 PimdirQueueShowOutput::listed(row, PimdirQueueState::Unconfirmed)
             }
             PimdirActionStatus::Applied {
@@ -74,7 +74,7 @@ impl PimdirQueueShowCommand {
                 refusals,
             } => {
                 let full_name = match (&collection, seq) {
-                    (Some(collection), Some(seq)) => backend.full_name(collection, seq)?,
+                    (Some(collection), Some(seq)) => client.full_name(collection, seq)?,
                     _ => None,
                 };
 

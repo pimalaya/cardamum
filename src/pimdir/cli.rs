@@ -11,7 +11,7 @@ use pimalaya_cli::printer::Printer;
 use crate::{
     account::context::Account,
     pimdir::{
-        backend::PimdirBackend, count::PimdirCountCommand, queue::cli::PimdirQueueCommand,
+        client::PimdirClient, count::PimdirCountCommand, queue::cli::PimdirQueueCommand,
         search::PimdirSearchCommand, status::PimdirStatusCommand,
     },
 };
@@ -45,13 +45,13 @@ impl PimdirCommand {
         printer: &mut impl Printer,
         name: &str,
         account: &Account,
-        backend: PimdirBackend,
+        client: PimdirClient,
     ) -> Result<()> {
         match self {
-            Self::Status(cmd) => cmd.execute(printer, backend),
-            Self::Queue(cmd) => cmd.execute(printer, name, &backend),
-            Self::Search(cmd) => cmd.execute(printer, name, account, &backend),
-            Self::Count(cmd) => cmd.execute(printer, &backend),
+            Self::Status(cmd) => cmd.execute(printer, client),
+            Self::Queue(cmd) => cmd.execute(printer, name, &client),
+            Self::Search(cmd) => cmd.execute(printer, name, account, &client),
+            Self::Count(cmd) => cmd.execute(printer, &client),
         }
     }
 }

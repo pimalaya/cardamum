@@ -24,9 +24,9 @@ pub struct GpeopleConnectionSearchCommand {
 }
 
 impl GpeopleConnectionSearchCommand {
-    pub fn execute(self, printer: &mut impl Printer, mut client: GpeopleClient) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, client: GpeopleClient) -> Result<()> {
         let response = client.app.gpeople_contact_search(
-            &mut client.session,
+            client.session,
             &self.query,
             GPEOPLE_PERSON_VCARD_FIELDS,
             self.page_size,

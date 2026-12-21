@@ -23,11 +23,11 @@ pub struct GpeopleConnectionDeleteCommand {
 }
 
 impl GpeopleConnectionDeleteCommand {
-    pub fn execute(self, printer: &mut impl Printer, mut client: GpeopleClient) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, client: GpeopleClient) -> Result<()> {
         let resource_name = format!("people/{}", self.person_id);
         client
             .app
-            .gpeople_contact_delete(&mut client.session, &resource_name)
+            .gpeople_contact_delete(client.session, &resource_name)
             .map_err(person_refusal)?;
 
         printer.out(IdReceipt {

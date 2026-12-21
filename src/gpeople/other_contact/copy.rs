@@ -25,9 +25,9 @@ pub struct GpeopleOtherContactCopyCommand {
 }
 
 impl GpeopleOtherContactCopyCommand {
-    pub fn execute(self, printer: &mut impl Printer, mut client: GpeopleClient) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, client: GpeopleClient) -> Result<()> {
         let person = client.app.gpeople_other_contact_copy(
-            &mut client.session,
+            client.session,
             &self.resource_name,
             OTHER_CONTACT_COPY_FIELDS,
             GPEOPLE_PERSON_VCARD_FIELDS,

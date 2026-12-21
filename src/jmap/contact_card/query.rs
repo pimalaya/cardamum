@@ -12,7 +12,7 @@ use io_jmap::{
 use pimalaya_cli::{clap::args::PageTokenArg, output::Paginated, printer::Printer};
 
 use crate::{
-    error::page_token_invalid,
+    error::code::page_token_invalid,
     jmap::{client::JmapClient, render::JmapContactCardsOutput},
 };
 
@@ -40,11 +40,9 @@ pub struct JmapContactCardQueryCommand {
 }
 
 impl JmapContactCardQueryCommand {
-    pub fn execute(self, printer: &mut impl Printer, mut client: JmapClient) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, client: JmapClient) -> Result<()> {
         let opts = self.options()?;
-        let out = client
-            .app
-            .jmap_contact_card_query(&mut client.state, opts)?;
+        let out = client.app.jmap_contact_card_query(client.state, opts)?;
 
         let listed = (out.cards.len() + out.not_found.len()) as u64;
         let next_page = next_page(out.position, listed, out.total, self.limit);

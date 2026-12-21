@@ -33,7 +33,7 @@ pub struct JmapAddressBookCreateCommand {
 }
 
 impl JmapAddressBookCreateCommand {
-    pub fn execute(self, printer: &mut impl Printer, mut client: JmapClient) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, client: JmapClient) -> Result<()> {
         let create = BTreeMap::from([(
             "c0".to_string(),
             JmapAddressBookCreate {
@@ -46,7 +46,7 @@ impl JmapAddressBookCreateCommand {
             create: Some(create),
             ..Default::default()
         };
-        let out = client.app.jmap_address_book_set(&mut client.state, args)?;
+        let out = client.app.jmap_address_book_set(client.state, args)?;
 
         printer.out(IdReceipt {
             id: created_id(out)?,

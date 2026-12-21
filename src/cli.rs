@@ -26,16 +26,18 @@ use pimalaya_config::toml::{ConfigMissingError, TomlConfig};
 
 #[cfg(feature = "carddav")]
 use crate::carddav::{cli::CarddavCommand, client::CarddavClient};
-#[cfg(feature = "carddav")]
+#[cfg(bindings)]
 use crate::client::{endpoint, opened};
 #[cfg(feature = "gpeople")]
-use crate::gpeople::{cli::GpeopleCommand, client::build_gpeople_client};
+use crate::gpeople::{cli::GpeopleCommand, client::GpeopleClient};
 #[cfg(feature = "jmap")]
-use crate::jmap::{cli::JmapCommand, client::build_jmap_client};
+use crate::jmap::{cli::JmapCommand, client::JmapClient};
 #[cfg(feature = "msgraph")]
-use crate::msgraph::{cli::MsgraphCommand, client::build_msgraph_client};
+use crate::msgraph::{cli::MsgraphCommand, client::MsgraphClient};
+#[cfg(feature = "pimdir")]
+use crate::pimdir::{cli::PimdirCommand, client::PimdirClient};
 #[cfg(feature = "vdir")]
-use crate::vdir::{cli::VdirCommand, client::build_vdir_client};
+use crate::vdir::{cli::VdirCommand, client::VdirClient};
 use crate::{
     account::cli::AccountCommand,
     backend::{self, Backend},
@@ -46,11 +48,6 @@ use crate::{
     repl::ReplCommand,
     session::Session,
     shared::{addressbook::cli::AddressbookCommand, card::cli::CardCommand},
-};
-#[cfg(feature = "pimdir")]
-use crate::{
-    account::context::Account,
-    pimdir::{backend::PimdirBackend, cli::PimdirCommand},
 };
 
 /// The sample configuration as a raw file, for `curl` to fetch.
@@ -190,47 +187,41 @@ impl Command {
             Self::Card(cmd) => cmd.execute(printer, session),
 
             #[cfg(feature = "carddav")]
-            Self::Carddav(cmd) => {
-                session.source.load()?;
-                cmd.check()?;
-                session.run_raw(Backend::Carddav, |client| {
-                    let session = opened(endpoint!(client, Carddav)?)?;
-                    let app = &mut client.app;
-                    cmd.execute(printer, CarddavClient { app, session })
-                })
-            }
+            Self::Carddav(cmd) => session.run_raw(Backend::Carddav, cmd.check(), |client| {
+                let session = opened(endpoint!(client, Carddav)?)?;
+                let app = &mut client.app;
+                cmd.execute(printer, CarddavClient { app, session })
+            }),
             #[cfg(feature = "jmap")]
-            Self::Jmap(cmd) => {
-                let (_, name, account_config) = resolve_account(config_paths, account_name)?;
-                let client = build_jmap_client(name, account_config)?;
-                cmd.execute(printer, client)
-            }
+            Self::Jmap(cmd) => session.run_raw(Backend::Jmap, Ok(()), |client| {
+                let state = opened(endpoint!(client, Jmap)?)?;
+                let app = &mut client.app;
+                cmd.execute(printer, JmapClient { app, state })
+            }),
             #[cfg(feature = "msgraph")]
-            Self::Msgraph(cmd) => {
-                let (_, name, account_config) = resolve_account(config_paths, account_name)?;
-                let client = build_msgraph_client(name, account_config)?;
-                cmd.execute(printer, client)
-            }
+            Self::Msgraph(cmd) => session.run_raw(Backend::Msgraph, Ok(()), |client| {
+                let session = opened(endpoint!(client, Msgraph)?)?;
+                let app = &mut client.app;
+                cmd.execute(printer, MsgraphClient { app, session })
+            }),
             #[cfg(feature = "gpeople")]
-            Self::Gpeople(cmd) => {
-                let (_, name, account_config) = resolve_account(config_paths, account_name)?;
-                let client = build_gpeople_client(name, account_config)?;
-                cmd.execute(printer, client)
-            }
+            Self::Gpeople(cmd) => session.run_raw(Backend::Gpeople, Ok(()), |client| {
+                let session = opened(endpoint!(client, Gpeople)?)?;
+                let app = &mut client.app;
+                cmd.execute(printer, GpeopleClient { app, session })
+            }),
             #[cfg(feature = "pimdir")]
-            Self::Pimdir(cmd) => {
-                let (config, name, mut account_config) =
-                    resolve_account(config_paths, account_name)?;
-                let backend = PimdirBackend::build(name.clone(), &mut account_config)?;
-                let account = Account::from(config).merge(Account::from(account_config));
-                cmd.execute(printer, &name, &account, backend)
-            }
+            Self::Pimdir(cmd) => session.run_raw(Backend::Pimdir, Ok(()), |client| {
+                let session = opened(endpoint!(client, Pimdir)?)?;
+                let pimdir = PimdirClient { session };
+                cmd.execute(printer, &client.name, &client.account, pimdir)
+            }),
             #[cfg(feature = "vdir")]
-            Self::Vdir(cmd) => {
-                let (_, name, account_config) = resolve_account(config_paths, account_name)?;
-                let client = build_vdir_client(name, account_config)?;
-                cmd.execute(printer, client)
-            }
+            Self::Vdir(cmd) => session.run_raw(Backend::Vdir, Ok(()), |client| {
+                let session = opened(endpoint!(client, Vdir)?)?;
+                let app = &mut client.app;
+                cmd.execute(printer, VdirClient { app, session })
+            }),
 
             Self::Account(cmd) => cmd.execute(printer, config_paths, account_name, session.backend),
             Self::Repl(cmd) => cmd.execute(&*printer, session),

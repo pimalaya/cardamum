@@ -17,23 +17,45 @@
 use anyhow::Error;
 #[cfg(feature = "carddav")]
 use anyhow::anyhow;
+#[cfg(feature = "gpeople")]
+use io_gpeople::pim::GpeoplePimConfig;
+#[cfg(feature = "jmap")]
+use io_jmap::pim::{JmapPimAuth, JmapPimConfig};
+#[cfg(feature = "msgraph")]
+use io_msgraph::pim::MsgraphPimConfig;
 #[cfg(network)]
 use io_net::connect::NetProfile;
 use io_pim::backends::PimBackends;
-#[cfg(any(feature = "carddav", not(bindings)))]
 use io_pim::endpoint::PimEndpoint;
 #[cfg(not(bindings))]
 use io_pim::endpoint::PimNone;
+#[cfg(feature = "pimdir")]
+use io_pimdir::client::pim::PimdirPimConfig;
+#[cfg(feature = "vdir")]
+use io_vdir::{path::VdirPath, pim::VdirPimConfig};
 #[cfg(feature = "carddav")]
 use io_webdav::pim::{WebdavPimAuth, WebdavPimRoot, carddav::CarddavPimConfig};
 #[cfg(network)]
 use pimalaya_config::net::{ProxyConfig, TlsConfig};
 #[cfg(bindings)]
 use pimalaya_config::secret::Secret;
+#[cfg(feature = "jmap")]
+use url::Url;
 
 #[cfg(feature = "carddav")]
 use crate::config::{CarddavAuthConfig, CarddavConfig};
 use crate::{backend::Backend, config::AccountConfig};
+#[cfg(feature = "jmap")]
+use crate::{
+    config::{JmapAuthConfig, JmapConfig},
+    jmap::client::parse_jmap_server,
+};
+
+/// The process name each staged action records (pimdir STORAGE §15.1).
+///
+/// Diagnostic only: it says who asked, never who applies.
+#[cfg(feature = "pimdir")]
+const PRODUCER: &str = "cardamum";
 
 /// A backend of an account: a variant per binding the build compiles.
 #[cfg(bindings)]
@@ -56,6 +78,19 @@ pub struct PimNetTables {
     pub proxy: Option<ProxyConfig>,
 }
 
+#[cfg(network)]
+impl PimNetTables {
+    /// The tables `tls` and `proxy` of `backend`, under the profile its
+    /// place among the kinds numbers.
+    fn new(backend: Backend, tls: &TlsConfig, proxy: Option<&ProxyConfig>) -> Self {
+        Self {
+            profile: NetProfile(backend as u32),
+            tls: tls.clone(),
+            proxy: proxy.cloned(),
+        }
+    }
+}
+
 /// What a backend waits for before it opens, each done once, in order.
 #[cfg(bindings)]
 #[derive(Default)]
@@ -76,10 +111,6 @@ pub struct AccountBackends {
     /// What each backend not reached yet waits for.
     #[cfg(bindings)]
     pub pending: Vec<(Backend, PimPending)>,
-    /// How many profiles were numbered, a backend built again getting a
-    /// new one.
-    #[cfg(network)]
-    profiles: u32,
 }
 
 impl AccountBackends {
@@ -89,8 +120,6 @@ impl AccountBackends {
             pim: PimBackends::new(),
             #[cfg(bindings)]
             pending: Vec::new(),
-            #[cfg(network)]
-            profiles: 0,
         };
 
         for backend in Backend::COMPILED {
@@ -102,18 +131,44 @@ impl AccountBackends {
         account
     }
 
-    /// Adds the backend of the `backend` block, under its name, in place
-    /// of the one built before; nothing without a block.
+    /// Adds the backend of the `backend` block, under its name; nothing
+    /// without a block.
     #[cfg_attr(not(bindings), allow(unused_variables))]
-    pub fn push(&mut self, config: &AccountConfig, backend: Backend) {
+    fn push(&mut self, config: &AccountConfig, backend: Backend) {
         match backend {
             Backend::Auto => {}
+            #[cfg(feature = "vdir")]
+            Backend::Vdir => {
+                let Some(vdir) = &config.vdir else {
+                    return;
+                };
+                let root = VdirPath::from(vdir.root.clone());
+                let endpoint = PimEndpoint::new(VdirPimConfig { root }, None);
+                let pending = PimPending::default();
+                self.bind(backend, AccountBackend::Vdir(endpoint), pending);
+            }
+            #[cfg(feature = "pimdir")]
+            Backend::Pimdir => {
+                let Some(pimdir) = &config.pimdir else {
+                    return;
+                };
+                let binding = PimdirPimConfig {
+                    root: pimdir.root.clone(),
+                    account: pimdir.account.clone(),
+                    producer: String::from(PRODUCER),
+                    outbox: None,
+                    copy: false,
+                };
+                let endpoint = PimEndpoint::new(binding, None);
+                let pending = PimPending::default();
+                self.bind(backend, AccountBackend::Pimdir(endpoint), pending);
+            }
             #[cfg(feature = "carddav")]
             Backend::Carddav => {
                 let Some(carddav) = &config.carddav else {
                     return;
                 };
-                let net = self.net(&carddav.tls, carddav.proxy.as_ref());
+                let net = PimNetTables::new(backend, &carddav.tls, carddav.proxy.as_ref());
                 let (binding, secret, broken) = carddav_config(carddav, net.profile);
                 let endpoint = PimEndpoint::new(binding, secret.clone());
                 let pending = PimPending {
@@ -123,6 +178,60 @@ impl AccountBackends {
                 };
                 self.bind(backend, AccountBackend::Carddav(endpoint), pending);
             }
+            #[cfg(feature = "jmap")]
+            Backend::Jmap => {
+                let Some(jmap) = &config.jmap else {
+                    return;
+                };
+                let net = PimNetTables::new(backend, &jmap.tls, jmap.proxy.as_ref());
+                let (binding, secret, broken) = jmap_config(jmap, net.profile);
+                let endpoint = PimEndpoint::new(binding, Some(secret.clone()));
+                let pending = PimPending {
+                    secret: Some(secret),
+                    net: Some(net),
+                    broken,
+                };
+                self.bind(backend, AccountBackend::Jmap(endpoint), pending);
+            }
+            #[cfg(feature = "msgraph")]
+            Backend::Msgraph => {
+                let Some(msgraph) = &config.msgraph else {
+                    return;
+                };
+                let net = PimNetTables::new(backend, &msgraph.tls, msgraph.proxy.as_ref());
+                let binding = MsgraphPimConfig {
+                    user_id: msgraph.user_id.clone(),
+                    alpn: msgraph.alpn.clone(),
+                    profile: net.profile,
+                };
+                let secret = Some(msgraph.auth.token.clone());
+                let endpoint = PimEndpoint::new(binding, secret.clone());
+                let pending = PimPending {
+                    secret,
+                    net: Some(net),
+                    broken: None,
+                };
+                self.bind(backend, AccountBackend::Msgraph(endpoint), pending);
+            }
+            #[cfg(feature = "gpeople")]
+            Backend::Gpeople => {
+                let Some(gpeople) = &config.gpeople else {
+                    return;
+                };
+                let net = PimNetTables::new(backend, &gpeople.tls, gpeople.proxy.as_ref());
+                let binding = GpeoplePimConfig {
+                    alpn: gpeople.alpn.clone(),
+                    profile: net.profile,
+                };
+                let secret = Some(gpeople.auth.token.clone());
+                let endpoint = PimEndpoint::new(binding, secret.clone());
+                let pending = PimPending {
+                    secret,
+                    net: Some(net),
+                    broken: None,
+                };
+                self.bind(backend, AccountBackend::Gpeople(endpoint), pending);
+            }
         }
     }
 
@@ -130,20 +239,7 @@ impl AccountBackends {
     #[cfg(bindings)]
     fn bind(&mut self, backend: Backend, binding: AccountBackend, pending: PimPending) {
         self.pim.push(backend.name(), binding);
-        self.pending.retain(|(known, _)| *known != backend);
         self.pending.push((backend, pending));
-    }
-
-    /// The network tables `tls` and `proxy` under the next profile.
-    #[cfg(network)]
-    fn net(&mut self, tls: &TlsConfig, proxy: Option<&ProxyConfig>) -> PimNetTables {
-        let profile = NetProfile(self.profiles);
-        self.profiles += 1;
-        PimNetTables {
-            profile,
-            tls: tls.clone(),
-            proxy: proxy.cloned(),
-        }
     }
 }
 
@@ -179,6 +275,37 @@ fn carddav_config(
         auth,
         profile,
         warn: |warning| log::warn!("{warning}"),
+    };
+    (binding, secret, broken)
+}
+
+/// The binding of a `jmap` block connecting with `profile`, the secret of
+/// its credential, and its error when its `server` is no address, a
+/// loopback one then standing for it.
+#[cfg(feature = "jmap")]
+fn jmap_config(config: &JmapConfig, profile: NetProfile) -> (JmapPimConfig, Secret, Option<Error>) {
+    let (auth, secret) = match config.auth.clone() {
+        JmapAuthConfig::Header(header) => (JmapPimAuth::Header, header),
+        JmapAuthConfig::Bearer { token } => (JmapPimAuth::Bearer, token),
+        JmapAuthConfig::Basic { username, password } => (JmapPimAuth::Basic { username }, password),
+    };
+
+    let (server, broken) = match parse_jmap_server(&config.server) {
+        Ok(server) => (server, None),
+        Err(err) => {
+            let server = Url::parse("https://localhost/").expect("a valid URL");
+            (server, Some(err))
+        }
+    };
+
+    let binding = JmapPimConfig {
+        server,
+        alpn: config.alpn.clone(),
+        auth,
+        identity_id: None,
+        drafts_mailbox_id: None,
+        sent_mailbox_id: None,
+        profile,
     };
     (binding, secret, broken)
 }
@@ -222,23 +349,5 @@ mod tests {
         let (_, broken) = root("[accounts.a]\ncarddav.auth = \"none\"\n");
         let expected = "CardDAV config needs `server` or `home`";
         assert_eq!(broken.as_deref(), Some(expected));
-    }
-
-    /// A backend built again takes a profile of its own, the net module
-    /// refusing one added before.
-    #[test]
-    fn a_backend_built_again_takes_a_new_profile() {
-        let toml = "[accounts.a]\ncarddav.home = \"http://localhost/a/\"\n";
-        let mut config: Config = toml::from_str(toml).unwrap();
-        let (_, account) = config.take_account(Some("a")).unwrap();
-
-        let mut backends = AccountBackends::of(&account, Backend::Carddav);
-        backends.push(&account, Backend::Carddav);
-
-        let [(_, pending)] = &backends.pending[..] else {
-            panic!("not one backend");
-        };
-        assert_eq!(pending.net.as_ref().unwrap().profile, NetProfile(1));
-        assert_eq!(backends.pim.iter().count(), 1);
     }
 }

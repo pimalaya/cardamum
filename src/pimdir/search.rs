@@ -26,9 +26,12 @@ use serde::Serialize;
 use crate::{
     account::context::Account,
     backend::Backend,
-    error::{ItemError, page_token_invalid, partial_when},
+    error::{
+        code::page_token_invalid,
+        item::{ItemError, partial_when},
+    },
     pimdir::{
-        backend::PimdirBackend,
+        client::PimdirClient,
         index::{PimdirCardCoverage, PimdirCardHit, PimdirCardPage},
     },
     shared::query::parse_query,
@@ -97,7 +100,7 @@ impl PimdirSearchCommand {
         printer: &mut impl Printer,
         name: &str,
         account: &Account,
-        backend: &PimdirBackend,
+        client: &PimdirClient,
     ) -> Result<()> {
         let words = self.query.join(" ");
         let query = parse_query(&self.query, printer.is_json())?;
@@ -108,8 +111,7 @@ impl PimdirSearchCommand {
         let token = self.page_token.token.as_deref();
         let addressbook = self.addressbook.as_deref();
         let sort = self.sort.into();
-        let (found, page) =
-            search_page(backend, query, addressbook, sort, limit, self.page, token)?;
+        let (found, page) = search_page(client, query, addressbook, sort, limit, self.page, token)?;
 
         let output = PimdirSearchOutput {
             place: PimdirSearchPlace {
@@ -136,8 +138,8 @@ impl PimdirSearchCommand {
 /// so a card arriving or leaving in between neither repeats nor hides
 /// another. A page past the end lists nothing. Answers the page number
 /// too, `None` for a page a token reached.
-pub fn search_page(
-    backend: &PimdirBackend,
+fn search_page(
+    client: &PimdirClient,
     query: PimdirQuery,
     addressbook: Option<&str>,
     sort: PimdirSearchSort,
@@ -165,7 +167,7 @@ pub fn search_page(
         }
     };
 
-    let found = backend.search_cards(query, addressbook, &options, skip)?;
+    let found = client.search_cards(query, addressbook, &options, skip)?;
     Ok((found, page))
 }
 
@@ -276,7 +278,7 @@ pub struct PimdirSearchPlace {
 #[cfg(test)]
 mod tests {
     use crate::{
-        error::{ErrorCode, ItemError},
+        error::{code::ErrorCode, item::ItemError},
         pimdir::{
             index::{PimdirCardCoverage, PimdirCardHit, PimdirCardMatched},
             search::{PimdirSearchOutput, PimdirSearchPlace},

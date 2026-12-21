@@ -47,13 +47,12 @@ impl GpeopleOtherContactListCommand {
         }
     }
 
-    pub fn execute(self, printer: &mut impl Printer, mut client: GpeopleClient) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, client: GpeopleClient) -> Result<()> {
         let params = self.params();
-        let page = client.app.gpeople_other_contact_list(
-            &mut client.session,
-            OTHER_CONTACT_FIELDS,
-            &params,
-        )?;
+        let page =
+            client
+                .app
+                .gpeople_other_contact_list(client.session, OTHER_CONTACT_FIELDS, &params)?;
 
         printer.out(Paginated {
             inner: GpeoplePersonsOutput {

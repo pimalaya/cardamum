@@ -14,7 +14,7 @@ use clap::Parser;
 use pimalaya_cli::session::check_stdin;
 use serde_json::{Map, Value};
 
-use crate::error::ErrorCode;
+use crate::error::code::ErrorCode;
 
 /// Positional raw JSON source of a command taking a JSON body.
 #[derive(Debug, Parser)]

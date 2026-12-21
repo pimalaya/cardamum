@@ -10,7 +10,7 @@ use pimalaya_cli::{columns::Columns, fields::Fields, printer::Printer, sanitize}
 use schemars::JsonSchema;
 use serde::Serialize;
 
-use crate::pimdir::backend::PimdirBackend;
+use crate::pimdir::client::PimdirClient;
 
 /// Report what the local pimdir store holds.
 ///
@@ -38,8 +38,8 @@ use crate::pimdir::backend::PimdirBackend;
 pub struct PimdirStatusCommand;
 
 impl PimdirStatusCommand {
-    pub fn execute(self, printer: &mut impl Printer, mut backend: PimdirBackend) -> Result<()> {
-        printer.out(backend.status()?)
+    pub fn execute(self, printer: &mut impl Printer, client: PimdirClient) -> Result<()> {
+        printer.out(client.status()?)
     }
 }
 

@@ -54,7 +54,7 @@ impl MsgraphContactFolderChildFoldersCommand {
 
                 client
                     .app
-                    .msgraph_contact_child_folder_list(&mut client.session, &folder_id, &params)
+                    .msgraph_contact_child_folder_list(client.session, &folder_id, &params)
                     .map_err(folder_refusal)?
             }
         }

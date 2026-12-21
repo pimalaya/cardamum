@@ -26,13 +26,13 @@ pub struct JmapAddressBookDestroyCommand {
 }
 
 impl JmapAddressBookDestroyCommand {
-    pub fn execute(self, printer: &mut impl Printer, mut client: JmapClient) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, client: JmapClient) -> Result<()> {
         let args = JmapAddressBookSetArgs {
             destroy: Some(vec![self.id.clone()]),
             on_destroy_remove_contents: Some(self.remove_contents),
             ..Default::default()
         };
-        let out = client.app.jmap_address_book_set(&mut client.state, args)?;
+        let out = client.app.jmap_address_book_set(client.state, args)?;
 
         if let Some(err) = out.not_destroyed.into_values().next() {
             return Err(set_error("AddressBook destroy rejected", &err));

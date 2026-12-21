@@ -26,14 +26,14 @@ pub struct MsgraphContactFolderRenameCommand {
 }
 
 impl MsgraphContactFolderRenameCommand {
-    pub fn execute(self, printer: &mut impl Printer, mut client: MsgraphClient) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, client: MsgraphClient) -> Result<()> {
         let folder = MsgraphContactFolder {
             display_name: self.name,
             ..Default::default()
         };
         let updated = client
             .app
-            .msgraph_contact_folder_update(&mut client.session, &self.folder_id, &folder)
+            .msgraph_contact_folder_update(client.session, &self.folder_id, &folder)
             .map_err(folder_refusal)?
             .response;
 

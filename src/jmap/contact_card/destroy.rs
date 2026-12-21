@@ -23,12 +23,12 @@ pub struct JmapContactCardDestroyCommand {
 }
 
 impl JmapContactCardDestroyCommand {
-    pub fn execute(self, printer: &mut impl Printer, mut client: JmapClient) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, client: JmapClient) -> Result<()> {
         let args = JmapContactCardSetArgs {
             destroy: Some(vec![self.id.clone()]),
             ..Default::default()
         };
-        let out = client.app.jmap_contact_card_set(&mut client.state, args)?;
+        let out = client.app.jmap_contact_card_set(client.state, args)?;
 
         if let Some(err) = out.not_destroyed.into_values().next() {
             return Err(set_error("ContactCard destroy rejected", &err));

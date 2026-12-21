@@ -10,7 +10,8 @@ use pimalaya_cli::printer::Printer;
 
 use crate::{
     carddav::{
-        client::CarddavClient, error::unreadable_row, report::entries::CarddavCardEntriesOutput,
+        client::CarddavClient,
+        report::{entries::CarddavCardEntriesOutput, query::query_row},
     },
     error::{
         code::ErrorCode,
@@ -64,6 +65,6 @@ pub(crate) fn multiget_row(row: WebdavUnreadableEntry) -> ItemError {
             error: format!("The server holds no such card, status {status}"),
             sources: row.failures.iter().map(ToString::to_string).collect(),
         },
-        _ => unreadable_row(row),
+        _ => query_row(row),
     }
 }

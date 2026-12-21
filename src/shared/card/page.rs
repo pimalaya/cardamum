@@ -173,7 +173,8 @@ mod tests {
     }
 
     /// A card whose body is not local lists under what its store knows of
-    /// it, its text escaped, and still reads as a vCard.
+    /// it, its text escaped, and still reads as a vCard. A body that is
+    /// there and empty is no preview.
     #[test]
     fn a_card_without_its_body_previews_its_summary() {
         let mut pending = item("1", "");
@@ -188,6 +189,10 @@ mod tests {
         let expected = "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:u1\r\nFN:Doe\\, Jane\r\n\
                         EMAIL:jane@example.org\r\nEND:VCARD\r\n";
         assert_eq!(String::from_utf8(previewed.contents).unwrap(), expected);
+
+        let mut empty = pending.clone();
+        empty.contents = Some(Vec::new());
+        assert!(card(empty).contents.is_empty());
 
         pending.summary = None;
         assert!(unreadable(&card(pending).contents).is_none());

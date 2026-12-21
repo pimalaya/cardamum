@@ -12,8 +12,9 @@ use core::{error, fmt};
 use anyhow::Error;
 use io_jmap::{
     client::error::JmapClientError,
+    pim::JmapPimConfig,
     rfc8620::{
-        error::{JmapMethodError, JmapRequestError},
+        error::{JmapMethodError, JmapRequestError, JmapSetItemError},
         send::JmapSendError,
     },
     rfc9610::{
@@ -28,37 +29,53 @@ use pimalaya_cli::sanitize;
 use serde::Serialize;
 
 use crate::{
-    error::{code::ErrorCode, item::ItemError},
+    error::{code::ErrorCode, item::ItemError, pim},
     shared::refusal::Refusal,
 };
 
-/// The parts of a JMAP set error worth showing.
-pub trait JmapSetError {
-    /// The error type as JMAP spells it, e.g. `invalidProperties`.
-    fn type_name(&self) -> &str;
-    /// The optional human-readable detail the server sent along.
-    fn description(&self) -> Option<&str>;
-    /// The property names at fault, empty outside `invalidProperties`.
-    fn properties(&self) -> &[String];
-    /// The code of a `notFound`, naming what the set found missing.
-    fn not_found(&self) -> ErrorCode;
+/// The refusal of a write on one object, a `notFound` read by what the
+/// set writes.
+pub trait JmapSetError: JmapSetItemError {
+    /// The code of a `notFound`.
+    const NOT_FOUND: ErrorCode;
 
-    /// The code of the error, read from its type (RFC 8620 §5.3): none
-    /// for a type no caller acts on, its type kept in the message.
-    fn code(&self) -> Option<ErrorCode> {
+    /// The error type as JMAP spells it, `unknown` when the server named
+    /// none.
+    fn kind(&self) -> &str {
         match self.type_name() {
-            "forbidden" => Some(ErrorCode::PermissionDenied),
-            "notFound" => Some(self.not_found()),
-            "overQuota" => Some(ErrorCode::QuotaExceeded),
-            "rateLimit" => Some(ErrorCode::RateLimited),
-            _ => None,
+            "" => "unknown",
+            kind => kind,
+        }
+    }
+
+    /// The code of the error: `notFound` the object's, any other the one
+    /// io-jmap's binding gives its type.
+    fn code(&self) -> Option<ErrorCode>
+    where
+        Self: Sized,
+    {
+        match self.type_name() {
+            "notFound" => Some(Self::NOT_FOUND),
+            _ => pim::code(JmapPimConfig::set_error_code(self)),
         }
     }
 }
 
+impl JmapSetError for JmapAddressBookSetItemError {
+    const NOT_FOUND: ErrorCode = ErrorCode::AddressbookNotFound;
+}
+
+impl JmapSetError for JmapContactCardSetItemError {
+    const NOT_FOUND: ErrorCode = ErrorCode::CardNotFound;
+}
+
+impl JmapSetError for JmapContactCardCopyItemError {
+    const NOT_FOUND: ErrorCode = ErrorCode::CardNotFound;
+}
+
 /// Renders a set error as the suffix of a rejection message.
 pub fn format_set_error<E: JmapSetError>(err: &E) -> String {
-    let mut msg = format!(": {}", err.type_name());
+    let mut msg = format!(": {}", err.kind());
 
     if !err.properties().is_empty() {
         msg.push_str(" (`");
@@ -87,7 +104,7 @@ pub fn set_error<E: JmapSetError>(prefix: &str, err: &E) -> Error {
 pub fn set_error_message<E: JmapSetError>(message: String, err: &E) -> Error {
     JmapSetRefusal {
         message,
-        type_name: err.type_name().to_owned(),
+        type_name: err.kind().to_owned(),
         description: err.description().map(ToOwned::to_owned),
         code: err.code(),
     }
@@ -226,115 +243,7 @@ pub fn item_error<E: JmapSetError>(id: &str, err: &E) -> ItemError {
         id: Some(id.to_owned()),
         code: err.code(),
         error: format!("JMAP server refused the write{}", format_set_error(err)),
-        sources: vec![sanitize::text(err.type_name()).into_owned()],
-    }
-}
-
-impl JmapSetError for JmapAddressBookSetItemError {
-    fn not_found(&self) -> ErrorCode {
-        ErrorCode::AddressbookNotFound
-    }
-
-    fn type_name(&self) -> &str {
-        match self {
-            Self::AddressBookHasContents { .. } => "addressBookHasContents",
-            Self::Forbidden { .. } => "forbidden",
-            Self::NotFound { .. } => "notFound",
-            Self::InvalidPatch { .. } => "invalidPatch",
-            Self::WillDestroy { .. } => "willDestroy",
-            Self::InvalidProperties { .. } => "invalidProperties",
-            Self::Other { type_name, .. } if type_name.is_empty() => "unknown",
-            Self::Other { type_name, .. } => type_name,
-        }
-    }
-
-    fn description(&self) -> Option<&str> {
-        match self {
-            Self::AddressBookHasContents { description }
-            | Self::Forbidden { description }
-            | Self::NotFound { description }
-            | Self::InvalidPatch { description }
-            | Self::WillDestroy { description }
-            | Self::InvalidProperties { description, .. }
-            | Self::Other { description, .. } => description.as_deref(),
-        }
-    }
-
-    fn properties(&self) -> &[String] {
-        match self {
-            Self::InvalidProperties { properties, .. } => properties,
-            _ => &[],
-        }
-    }
-}
-
-impl JmapSetError for JmapContactCardSetItemError {
-    fn not_found(&self) -> ErrorCode {
-        ErrorCode::CardNotFound
-    }
-
-    fn type_name(&self) -> &str {
-        match self {
-            Self::BlobNotFound { .. } => "blobNotFound",
-            Self::Forbidden { .. } => "forbidden",
-            Self::NotFound { .. } => "notFound",
-            Self::InvalidPatch { .. } => "invalidPatch",
-            Self::WillDestroy { .. } => "willDestroy",
-            Self::InvalidProperties { .. } => "invalidProperties",
-            Self::Other { type_name, .. } if type_name.is_empty() => "unknown",
-            Self::Other { type_name, .. } => type_name,
-        }
-    }
-
-    fn description(&self) -> Option<&str> {
-        match self {
-            Self::BlobNotFound { description }
-            | Self::Forbidden { description }
-            | Self::NotFound { description }
-            | Self::InvalidPatch { description }
-            | Self::WillDestroy { description }
-            | Self::InvalidProperties { description, .. }
-            | Self::Other { description, .. } => description.as_deref(),
-        }
-    }
-
-    fn properties(&self) -> &[String] {
-        match self {
-            Self::InvalidProperties { properties, .. } => properties,
-            _ => &[],
-        }
-    }
-}
-
-impl JmapSetError for JmapContactCardCopyItemError {
-    fn not_found(&self) -> ErrorCode {
-        ErrorCode::CardNotFound
-    }
-
-    fn type_name(&self) -> &str {
-        match self {
-            Self::AlreadyExists { .. } => "alreadyExists",
-            Self::NotFound { .. } => "notFound",
-            Self::InvalidProperties { .. } => "invalidProperties",
-            Self::Other { type_name, .. } if type_name.is_empty() => "unknown",
-            Self::Other { type_name, .. } => type_name,
-        }
-    }
-
-    fn description(&self) -> Option<&str> {
-        match self {
-            Self::AlreadyExists { description, .. }
-            | Self::NotFound { description }
-            | Self::InvalidProperties { description, .. }
-            | Self::Other { description, .. } => description.as_deref(),
-        }
-    }
-
-    fn properties(&self) -> &[String] {
-        match self {
-            Self::InvalidProperties { properties, .. } => properties,
-            _ => &[],
-        }
+        sources: vec![sanitize::text(err.kind()).into_owned()],
     }
 }
 
@@ -360,6 +269,10 @@ mod tests {
         let err = JmapContactCardSetItemError::NotFound { description: None };
 
         assert_eq!(format_set_error(&err), ": notFound");
+
+        let err: JmapContactCardSetItemError =
+            serde_json::from_value(serde_json::json!({"type": ""})).unwrap();
+        assert_eq!(format_set_error(&err), ": unknown");
     }
 
     /// The code a refused write of a card fails with, `answer` its SetError

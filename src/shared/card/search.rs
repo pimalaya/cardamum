@@ -37,6 +37,7 @@ use crate::{
         item::{ItemError, partial_when},
     },
     shared::{
+        addressbook::Addressbook,
         card::{Card, list::CardRow},
         query::parse_query,
     },
@@ -268,20 +269,7 @@ pub fn matched_page(client: &mut Client, search: &CardSearch) -> Result<CardSear
     };
 
     let books = client.list_addressbooks()?;
-    let scope: Vec<String> = match &search.addressbook {
-        Some(id) => {
-            if !books.iter().any(|book| &book.id == id) {
-                let held: Vec<&str> = books.iter().map(|book| book.id.as_str()).collect();
-                let message = format!(
-                    "Address book `{id}` not found; the account holds: {}",
-                    held.join(", ")
-                );
-                return Err(CodedError::new(ErrorCode::AddressbookNotFound, message).into());
-            }
-            vec![id.clone()]
-        }
-        None => books.into_iter().map(|book| book.id).collect(),
-    };
+    let scope = scope(search, books)?;
 
     let mut cards = Vec::new();
     let mut errors = Vec::new();
@@ -293,6 +281,26 @@ pub fn matched_page(client: &mut Client, search: &CardSearch) -> Result<CardSear
     }
 
     match_page(search, page, cards, errors)
+}
+
+/// The ids of the address books `search` reads among `books`, those of the
+/// account: the one it names, refused when the account holds none, else
+/// every one, as listed.
+fn scope(search: &CardSearch, books: Vec<Addressbook>) -> Result<Vec<String>> {
+    let Some(id) = &search.addressbook else {
+        return Ok(books.into_iter().map(|book| book.id).collect());
+    };
+
+    if !books.iter().any(|book| &book.id == id) {
+        let held: Vec<&str> = books.iter().map(|book| book.id.as_str()).collect();
+        let message = format!(
+            "Address book `{id}` not found; the account holds: {}",
+            held.join(", ")
+        );
+        return Err(CodedError::new(ErrorCode::AddressbookNotFound, message).into());
+    }
+
+    Ok(vec![id.clone()])
 }
 
 /// The page `page` of `search` over `cards`, the cards of its scope, with
@@ -434,9 +442,15 @@ impl fmt::Display for CardSearchOutput {
 mod tests {
     use io_pimdir::search::query::PimdirQuery;
 
-    use crate::shared::card::{
-        Card,
-        search::{CardSearch, CardSearchSort, match_page},
+    use crate::{
+        error::{code::ErrorCode, report},
+        shared::{
+            addressbook::Addressbook,
+            card::{
+                Card,
+                search::{CardSearch, CardSearchSort, match_page, scope},
+            },
+        },
     };
 
     /// A search of `query` over every address book of the account.
@@ -461,6 +475,39 @@ mod tests {
             etag: None,
             contents: vcard.into_bytes(),
         }
+    }
+
+    /// The address books `ids`, as an account lists them.
+    fn books(ids: &[&str]) -> Vec<Addressbook> {
+        let book = |id: &&str| Addressbook {
+            id: String::from(*id),
+            name: String::from(*id),
+            description: None,
+            color: None,
+            default: false,
+        };
+        ids.iter().map(book).collect()
+    }
+
+    /// The folders Graph lists of every depth are all searched, in their
+    /// order, the one `-k` names alone, and one it does not hold is
+    /// refused.
+    #[test]
+    fn a_search_reads_every_address_book_listed_or_the_one_named() {
+        let folders = ["contacts", "AAMkW", "AAMkP"];
+        let mut search = search("elodie");
+        assert_eq!(scope(&search, books(&folders)).unwrap(), folders);
+
+        search.addressbook = Some(String::from("AAMkP"));
+        assert_eq!(scope(&search, books(&folders)).unwrap(), ["AAMkP"]);
+
+        search.addressbook = Some(String::from("nope"));
+        let err = scope(&search, books(&folders)).unwrap_err();
+        assert_eq!(report::code(&err), Some(ErrorCode::AddressbookNotFound));
+        assert_eq!(
+            err.to_string(),
+            "Address book `nope` not found; the account holds: contacts, AAMkW, AAMkP"
+        );
     }
 
     /// A search matches every card of its scope as an index would: a

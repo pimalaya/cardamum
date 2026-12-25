@@ -36,6 +36,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ### Fixed
 
+- Fixed a JMAP request the server refuses with a 507 having no error code: it is `quota-exceeded`.
 - Fixed a proxy URL's username and password being sent percent-encoded, so `al%40ice` now authenticates as `al@ice`.
 
 ### Security

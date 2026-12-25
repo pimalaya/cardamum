@@ -97,7 +97,10 @@ pub fn code(code: PimErrorCode) -> Option<ErrorCode> {
         PimErrorCode::ItemDuplicate => Some(ErrorCode::ItemDuplicate),
         PimErrorCode::BodyPending => Some(ErrorCode::BodyPending),
         PimErrorCode::PageTokenInvalid => Some(ErrorCode::PageTokenInvalid),
-        PimErrorCode::Secret | PimErrorCode::Session | PimErrorCode::Backend => None,
+        PimErrorCode::Secret
+        | PimErrorCode::Session
+        | PimErrorCode::Disconnected
+        | PimErrorCode::Backend => None,
         PimErrorCode::MailboxUnreadable
         | PimErrorCode::MailboxNotFound
         | PimErrorCode::MailboxDuplicate

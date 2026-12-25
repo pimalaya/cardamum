@@ -561,9 +561,14 @@ mod credentialed {
 
     /// Adds a card to `book`, reads it, renames it, reads the new name back,
     /// then deletes it, after which a read of it is `card-not-found`.
-    fn card_round_trip(config: &Path, book: &str) {
+    ///
+    /// Its name is written with each of `flags`.
+    fn card_round_trip(config: &Path, book: &str, flags: &[&str]) {
         let name = scratch_name("card");
-        let add = ["--json", "card", "add", "-k", book, "--full-name", &name];
+        let named = |name| flags.iter().flat_map(move |flag| [*flag, name]);
+
+        let mut add = vec!["--json", "card", "add", "-k", book];
+        add.extend(named(&name));
         let added = json(&cardamum(config, token(), &add), 0);
         let id = added["id"].as_str().unwrap().to_owned();
 
@@ -572,16 +577,8 @@ mod credentialed {
         assert_eq!(card["fullName"], name.as_str(), "{card}");
 
         let renamed = format!("{name}-renamed");
-        let update = [
-            "--json",
-            "card",
-            "update",
-            "-k",
-            book,
-            &id,
-            "--full-name",
-            &renamed,
-        ];
+        let mut update = vec!["--json", "card", "update", "-k", book, &id];
+        update.extend(named(&renamed));
         json(&cardamum(config, token(), &update), 0);
         let card = json(&cardamum(config, token(), &read), 0);
         assert_eq!(card["fullName"], renamed.as_str(), "{card}");
@@ -601,7 +598,7 @@ mod credentialed {
         let created = json(&cardamum(config, token(), &create), 0);
         let id = created["id"].as_str().unwrap().to_owned();
 
-        card_round_trip(config, &id);
+        card_round_trip(config, &id, &["--full-name"]);
 
         let delete = ["--json", "addressbook", "delete", &id];
         json(&cardamum(config, token(), &delete), 0);
@@ -615,7 +612,7 @@ mod credentialed {
     fn people_card_write() {
         let dir = TempDir::new().unwrap();
         let config = write_people_account(dir.path());
-        card_round_trip(&config, PEOPLE_BOOK);
+        card_round_trip(&config, PEOPLE_BOOK, &["--full-name"]);
     }
 
     #[test]
@@ -626,11 +623,13 @@ mod credentialed {
         addressbook_round_trip(&config);
     }
 
+    /// Google refuses over CardDAV a card without `N`, which vCard 4.0
+    /// leaves optional, and answers the `FN` it makes of it.
     #[test]
     #[ignore = "requires Google credentials and --ignored"]
     fn carddav_card_write() {
         let dir = TempDir::new().unwrap();
         let config = write_carddav_account(dir.path(), Some(&subject()));
-        card_round_trip(&config, CARDDAV_BOOK);
+        card_round_trip(&config, CARDDAV_BOOK, &["--full-name", "--family-name"]);
     }
 }

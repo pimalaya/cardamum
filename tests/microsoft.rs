@@ -514,8 +514,10 @@ mod credentialed {
     }
 
     /// Creates a throwaway address book, runs [`card_round_trip`] in it,
-    /// then deletes it, after which a listing of it is
-    /// `addressbook-not-found`.
+    /// then deletes it, after which it is listed no more.
+    ///
+    /// Graph moves a folder deleted to Deleted Items, where its id still
+    /// answers.
     fn addressbook_round_trip(config: &Path) {
         let name = scratch_name("book");
         let create = ["--json", "addressbook", "create", &name];
@@ -524,11 +526,16 @@ mod credentialed {
 
         card_round_trip(config, &id);
 
+        let listed = |id: &str| {
+            let list = ["--json", "addressbook", "list"];
+            let books = json(&cardamum(config, token(), &list), 0);
+            books.to_string().contains(id)
+        };
+        assert!(listed(&id), "{id}");
+
         let delete = ["--json", "addressbook", "delete", &id];
         json(&cardamum(config, token(), &delete), 0);
-        let list = ["--json", "card", "list", "-k", &id];
-        let gone = json(&cardamum(config, token(), &list), 1);
-        assert_eq!(gone["code"], "addressbook-not-found", "{gone}");
+        assert!(!listed(&id), "{id}");
     }
 
     #[test]

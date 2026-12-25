@@ -370,6 +370,7 @@ mod credentialed {
         path::Path,
         process,
         sync::{Arc, OnceLock},
+        thread,
         time::{Duration, SystemTime, UNIX_EPOCH},
     };
 
@@ -591,7 +592,7 @@ mod credentialed {
 
     /// Creates a throwaway address book, runs [`card_round_trip`] in it,
     /// then deletes it, after which a listing of it is
-    /// `addressbook-not-found`.
+    /// `addressbook-not-found`, Google serving it a moment longer at times.
     fn addressbook_round_trip(config: &Path) {
         let name = scratch_name("book");
         let create = ["--json", "addressbook", "create", &name];
@@ -603,7 +604,15 @@ mod credentialed {
         let delete = ["--json", "addressbook", "delete", &id];
         json(&cardamum(config, token(), &delete), 0);
         let list = ["--json", "card", "list", "-k", &id];
-        let gone = json(&cardamum(config, token(), &list), 1);
+        let mut out = cardamum(config, token(), &list);
+        for _ in 0..30 {
+            if out.status.code() != Some(0) {
+                break;
+            }
+            thread::sleep(Duration::from_secs(1));
+            out = cardamum(config, token(), &list);
+        }
+        let gone = json(&out, 1);
         assert_eq!(gone["code"], "addressbook-not-found", "{gone}");
     }
 

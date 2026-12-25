@@ -92,11 +92,29 @@ mod common {
         error
     }
 
+    /// The report of a `--json` `account check` run, failing unless it exited
+    /// with `code` after one `backend-checked` event a backend.
+    pub fn check_report(out: &Output, code: i32) -> Value {
+        assert_eq!(out.status.code(), Some(code), "{}", failure(out));
+        let lines = serde_json::Deserializer::from_slice(&out.stdout).into_iter();
+        let mut lines: Vec<Value> = lines.map(Result::unwrap).collect();
+        let report = lines.pop().unwrap();
+
+        let backends = report["accounts"][0]["backends"].as_array().unwrap();
+        assert_eq!(lines.len(), backends.len(), "{lines:?}");
+        for (event, backend) in lines.iter().zip(backends) {
+            assert_eq!(event["event"], "backend-checked", "{event}");
+            assert_eq!(event["backend"], backend["backend"], "{event}");
+            assert_eq!(event["code"], backend["code"], "{event}");
+        }
+        report
+    }
+
     /// The report a `--json` `account check` run printed, failing unless it
     /// exited with 3, the partial outcome, and names `backend` as failed for
     /// `refusal`.
     pub fn json_check_failure(out: &Output, backend: &str, refusal: &str) -> Value {
-        let report = json(out, 3);
+        let report = check_report(out, 3);
         let backends = report["accounts"][0]["backends"].as_array().unwrap();
         let check = backends.iter().find(|check| check["backend"] == backend);
         let check = check.unwrap_or_else(|| panic!("{backend} not checked: {report}"));

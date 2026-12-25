@@ -19,7 +19,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - Changed JMAP to send each request to the origin the session names for it (`apiUrl`, `uploadUrl`, `downloadUrl`, RFC 8620 section 2), keeping one connection per origin, and to refuse a session read over `https` naming another scheme.
 - Changed Microsoft Graph, Google People and a CardDAV `home` to connect at their first request rather than when their client is built, so in a REPL or MCP session an offline account fails its first command instead of the session's start.
 - Changed the redirects a CardDAV discovery or a JMAP session discovery reads to 301, 302, 303, 307 and 308 alone, and the refused CardDAV redirect to read `WebDAV server returned unexpected redirect to <url>`.
-- Changed the errors of the backend libraries to read as their chain, one level per message, the causes in `sources`, and a vdir filesystem failure to read `Vdir filesystem request on <path> failed`, its cause in io-fs's words (`Permission denied on path` for `Permission denied (os error 13)`). A refused connection reads `HTTP send failed: cannot connect`, then `connect <address>` (or `connect socks5 proxy <address>`, `connect http proxy <address>`) further down the chain, where it began with that address. Exit statuses are unchanged, and codes but three: a JMAP session read refused with 403 or 429 is coded `permission-denied` or `rate-limited`, a pimdir store whose address books cannot be listed the code of its SQLite failure, each `null` before, and a CardDAV refusal naming a quota beside the invalid vCard `quota-exceeded`.
+- Changed the errors of the backend libraries to read as their chain, one level per message, the causes in `sources`, and a vdir filesystem failure to read `Vdir filesystem request on <path> failed`, its cause in io-fs's words (`Permission denied on path` for `Permission denied (os error 13)`). A refused connection reads `HTTP send failed: cannot connect`, then `connect <address>` (or `connect socks5 proxy <address>`, `connect http proxy <address>`) further down the chain, where it began with that address. Exit statuses are unchanged, and codes but three: a JMAP session read refused with 403, 429 or 507 is coded `permission-denied`, `rate-limited` or `quota-exceeded`, a pimdir store whose address books cannot be listed the code of its SQLite failure, each `null` before, and a CardDAV refusal naming a quota beside the invalid vCard `quota-exceeded`.
 - Changed the ALPN identifiers of each HTTP backend to be offered under native-tls too, where only rustls offered them.
 - Changed the vdir backend to flush each file it writes and its directory before reporting the write done, staging it on a temporary file named at random that is never replaced.
 - Changed the `rustls-ring`, `rustls-aws`, `native-tls` and `vendored` features to enable io-net-std's alone, the io-* crates declaring no TLS feature any more, and only when a network backend is built: a build without one builds no network host.
@@ -37,7 +37,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 ### Fixed
 
 - Fixed a JMAP request the server refuses with a 507 having no error code: it is `quota-exceeded`.
-- Fixed a proxy URL's username and password being sent percent-encoded, so `al%40ice` now authenticates as `al@ice`.
+- Fixed a proxy URL's username and password being sent percent-encoded, so `al%40ice` now authenticates as `al@ice`, and `http://proxy:80` reaching port 8080 where it names port 80.
 
 ### Security
 

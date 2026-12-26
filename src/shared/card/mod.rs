@@ -11,16 +11,10 @@ pub mod composer;
 pub mod delete;
 pub mod fields;
 pub mod list;
+pub mod page;
 pub mod project;
 pub mod read;
-#[cfg(any(
-    feature = "vdir",
-    feature = "pimdir",
-    feature = "carddav",
-    feature = "jmap",
-    feature = "msgraph",
-    feature = "gpeople"
-))]
+#[cfg(bindings)]
 pub mod search;
 pub mod update;
 pub mod vcard;

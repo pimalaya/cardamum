@@ -7,6 +7,10 @@
 //! A projection is read-only and lossy by design. The vCard stays the
 //! record, `card read` printing it whole.
 
+use core::str;
+
+use std::borrow::Cow;
+
 use schemars::JsonSchema;
 use serde::Serialize;
 use vcard::{
@@ -47,7 +51,7 @@ impl CardFields {
     pub fn project(contents: &[u8]) -> Self {
         // NOTE: the parser reads bytes that are not UTF-8 lossily, and a
         // field never carries a lossy decode.
-        if std::str::from_utf8(contents).is_err() {
+        if str::from_utf8(contents).is_err() {
             return Self::default();
         }
 
@@ -171,7 +175,7 @@ fn read_text(prop: &VcardProp<'_>, transcoded: Option<&str>) -> Option<String> {
 /// A structured property (`N`, `ORG`) read as its components, each a list
 /// of values, from its transcoded text when it has one.
 fn read_components(prop: &VcardProp<'_>, transcoded: Option<&str>) -> Option<Vec<Vec<String>>> {
-    let owned = |parts: &[std::borrow::Cow<'_, str>]| {
+    let owned = |parts: &[Cow<'_, str>]| {
         parts
             .iter()
             .map(|part| part.to_string())
@@ -214,7 +218,7 @@ fn text(value: &VcardValue<'_>) -> Option<String> {
 mod tests {
     use serde_json::json;
 
-    use super::*;
+    use crate::shared::card::project::*;
 
     #[test]
     fn the_common_fields_project_with_their_escapes_and_folds_resolved() {

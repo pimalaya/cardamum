@@ -9,7 +9,7 @@ use ariadne::{Config, Label, Report, ReportKind, Source};
 use io_pimdir::search::query::{PimdirQuery, PimdirQueryError, PimdirQueryErrorCode};
 use pimalaya_cli::error::CodedError;
 
-use crate::error::ErrorCode;
+use crate::error::code::ErrorCode;
 
 /// Parses the words of a query, joined by spaces, as the pimdir SEARCH
 /// query language (§8.3).

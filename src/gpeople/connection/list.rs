@@ -5,8 +5,11 @@
 
 use anyhow::Result;
 use clap::Parser;
-use io_gpeople::v1::rest::people::{
-    connections::list::GpeopleConnectionsListParams, vcard::GPEOPLE_PERSON_VCARD_FIELDS,
+use io_gpeople::v1::{
+    client::GpeopleRun,
+    rest::people::{
+        connections::list::GpeopleConnectionListParams, vcard::GPEOPLE_PERSON_VCARD_FIELDS,
+    },
 };
 use pimalaya_cli::{clap::args::PageTokenArg, output::Paginated, printer::Printer};
 
@@ -34,17 +37,24 @@ pub struct GpeopleConnectionListCommand {
 }
 
 impl GpeopleConnectionListCommand {
-    pub fn execute(self, printer: &mut impl Printer, mut client: GpeopleClient) -> Result<()> {
-        let params = GpeopleConnectionsListParams {
+    /// The parameters of the page of connections the flags ask.
+    pub(crate) fn params(&self) -> GpeopleConnectionListParams<'_> {
+        GpeopleConnectionListParams {
             page_size: self.page_size,
             page_token: self.page_token.token.as_deref(),
             sync_token: self.sync_token.as_deref(),
             request_sync_token: true,
             ..Default::default()
-        };
-        let page = client
-            .connections_list(GPEOPLE_PERSON_VCARD_FIELDS, &params)?
-            .response;
+        }
+    }
+
+    pub fn execute(self, printer: &mut impl Printer, client: GpeopleClient) -> Result<()> {
+        let params = self.params();
+        let page = client.app.gpeople_connection_list(
+            client.session,
+            GPEOPLE_PERSON_VCARD_FIELDS,
+            &params,
+        )?;
 
         printer.out(Paginated {
             inner: GpeoplePersonsOutput {

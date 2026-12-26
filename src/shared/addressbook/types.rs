@@ -3,6 +3,7 @@
 //! The addressbook shape shared across every backend, and the partial
 //! update applied to it.
 
+use io_pim::collection::PimCollection;
 use serde::{Deserialize, Serialize};
 
 /// A collection of cards.
@@ -28,6 +29,18 @@ pub struct Addressbook {
     /// §14); `false` where the backend does not say (CardDAV, vdir).
     #[serde(default)]
     pub default: bool,
+}
+
+impl From<PimCollection> for Addressbook {
+    fn from(collection: PimCollection) -> Self {
+        Self {
+            id: collection.id,
+            name: collection.name,
+            description: collection.description,
+            color: collection.color,
+            default: collection.default,
+        }
+    }
 }
 
 /// Partial update applied to an [`Addressbook`].

@@ -13,7 +13,7 @@ use schemars::JsonSchema;
 use serde::Serialize;
 
 use crate::{
-    error::{ItemError, partial_when},
+    error::item::{ItemError, partial_when},
     jmap::error::{JmapSetError, item_error},
 };
 

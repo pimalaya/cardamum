@@ -6,12 +6,13 @@ use core::fmt;
 
 use anyhow::Result;
 use clap::Parser;
+use io_webdav::client::WebdavRun;
 use pimalaya_cli::{output::Bytes, printer::Printer};
 use schemars::JsonSchema;
 use serde::Serialize;
 
 use crate::{
-    carddav::client::{CarddavClient, card_refusal},
+    carddav::{client::CarddavClient, error::card_refusal},
     shared::card::read::{CardContents, CardEncoding},
 };
 
@@ -31,9 +32,10 @@ pub struct CarddavGetCommand {
 }
 
 impl CarddavGetCommand {
-    pub fn execute(self, printer: &mut impl Printer, mut client: CarddavClient) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, client: CarddavClient) -> Result<()> {
         let body = client
-            .read_card(&self.addressbook_id, &self.card_id)
+            .app
+            .carddav_card_read(client.session, &self.addressbook_id, &self.card_id)
             .map_err(card_refusal)?;
 
         let contents = CardContents::new(body.data);
@@ -77,57 +79,23 @@ impl fmt::Display for CarddavGetOutput {
 
 #[cfg(test)]
 mod tests {
-    use clap::Parser;
-    use io_webdav::{client::WebdavClientStd, rfc4918::WebdavAuth};
-    use pimalaya_cli::printer::CapturePrinter;
-    use serde_json::Value;
-    use url::Url;
-
-    use super::CarddavGetCommand;
-    use crate::{carddav::client::CarddavClient, script::Script};
-
-    /// The JSON `carddav get book c1.vcf` prints over a server answering
-    /// the card `body`.
-    fn get(body: &[u8]) -> Value {
-        let head = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/vcard\r\nETag: \"e1\"\r\n\
-             Content-Length: {}\r\n\r\n",
-            body.len()
-        );
-        let (script, _) = Script::new([[head.as_bytes(), body].concat()]);
-        let base = Url::parse("https://dav.example.org/").unwrap();
-        let home = base.join("/dav/").unwrap();
-        let inner =
-            WebdavClientStd::from_parts(script, WebdavAuth::None, base, None, None, Some(home));
-
-        let cmd = CarddavGetCommand::try_parse_from(["get", "book", "c1.vcf"]).unwrap();
-        let mut printer = CapturePrinter::default();
-        cmd.execute(&mut printer, CarddavClient::new(inner))
-            .unwrap();
-        printer.into_single().unwrap()
-    }
+    use crate::{carddav::get::CarddavGetOutput, shared::card::read::CardContents};
 
     /// The vCard travels beside `encoding`, as every vCard string does
     /// (pimalaya-cli output.md, "Bytes are never raw under JSON").
     #[test]
     fn a_card_reads_beside_its_encoding() {
         let card = "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Ada\r\nEND:VCARD\r\n";
-        let json = get(card.as_bytes());
+        let output = CarddavGetOutput {
+            id: String::from("c1.vcf"),
+            etag: Some(String::from("e1")),
+            contents: CardContents::new(card.as_bytes().to_vec()),
+        };
+        let json = serde_json::to_value(&output).unwrap();
 
         assert_eq!(json["id"], "c1.vcf", "{json}");
         assert_eq!(json["etag"], "e1", "{json}");
         assert_eq!(json["contents"], card, "{json}");
         assert_eq!(json["encoding"], "utf-8", "{json}");
-    }
-
-    /// A card whose bytes are not UTF-8 reads as their base64, where the
-    /// command failed.
-    #[test]
-    fn a_card_that_is_not_utf8_reads_as_base64() {
-        let json = get(b"BEGIN:VCARD\r\nFN:Ad\xe9\r\nEND:VCARD\r\n");
-
-        let encoded = "QkVHSU46VkNBUkQNCkZOOkFk6Q0KRU5EOlZDQVJEDQo=";
-        assert_eq!(json["contents"], encoded, "{json}");
-        assert_eq!(json["encoding"], "base64", "{json}");
     }
 }

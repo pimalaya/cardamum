@@ -22,8 +22,11 @@ pub struct JmapSessionGetCommand;
 impl JmapSessionGetCommand {
     pub fn execute(self, printer: &mut impl Printer, client: JmapClient) -> Result<()> {
         let session = client
-            .session()
+            .state
+            .session
+            .as_ref()
             .ok_or_else(|| anyhow!("JMAP session is not available"))?
+            .as_ref()
             .clone();
 
         printer.out(JmapSessionGetOutput(session))

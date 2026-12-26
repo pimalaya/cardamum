@@ -7,11 +7,12 @@ use core::fmt;
 
 use anyhow::{Result, bail};
 use clap::Parser;
+use io_pim::capability::PimCapability;
 use pimalaya_cli::{printer::Printer, sanitize};
 use schemars::JsonSchema;
 use serde::Serialize;
 
-use crate::capability::Capability;
+use crate::client::Client;
 use crate::shared::{
     arg::{AddressbookIdArg, CardComposerArgs},
     card::{
@@ -19,7 +20,6 @@ use crate::shared::{
         fields::CardFieldsArgs,
         vcard::{CardVersionArg, blank_card, ensure_valid, read_source},
     },
-    client::AddressbookClient,
 };
 
 /// Append a vCard to the given addressbook.
@@ -59,8 +59,8 @@ pub struct CardAddCommand {
 }
 
 impl CardAddCommand {
-    pub fn execute(self, printer: &mut impl Printer, client: &mut AddressbookClient) -> Result<()> {
-        client.require(&[Capability::CardAdd])?;
+    pub fn execute(self, printer: &mut impl Printer, client: &mut Client) -> Result<()> {
+        client.require(&[PimCapability::CardAdd])?;
         if self.vcard.is_none() && self.fields.is_empty() && !self.composer.interactive {
             bail!("Nothing to create; give a vCard, a field flag, or -i to compose one");
         }
@@ -83,7 +83,7 @@ impl CardAddCommand {
             }
 
             let queued = client.queues_writes();
-            let id = client.create_card(&addressbook_id, seeded)?;
+            let id = client.create_card(&addressbook_id, &seeded)?;
             return printer.out(CardAddOutput::Created(CardAddedOutput { id, queued }));
         }
 
@@ -98,7 +98,7 @@ impl CardAddCommand {
             return printer.out(CardAddOutput::Abandoned {});
         };
 
-        let created = client.create_card(&addressbook_id, draft.contents.clone());
+        let created = client.create_card(&addressbook_id, &draft.contents);
         let id = draft.finish(created)?;
         let queued = client.queues_writes();
 

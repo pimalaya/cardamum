@@ -4,7 +4,7 @@
 
 use anyhow::Result;
 use clap::Parser;
-use io_gpeople::v1::{query::to_field_mask, rest::people::vcard::GPEOPLE_PERSON_VCARD_FIELDS};
+use io_gpeople::v1::{rest::people::vcard::GPEOPLE_PERSON_VCARD_FIELDS, send::to_field_mask};
 use pimalaya_cli::printer::Printer;
 
 use crate::gpeople::{client::GpeopleClient, render::GpeoplePersonGetOutput};
@@ -17,7 +17,7 @@ pub struct GpeopleProfileGetCommand;
 
 impl GpeopleProfileGetCommand {
     pub fn execute(self, printer: &mut impl Printer, mut client: GpeopleClient) -> Result<()> {
-        let fields = [("personFields", to_field_mask(GPEOPLE_PERSON_VCARD_FIELDS))];
+        let fields = [("personFields", to_field_mask(GPEOPLE_PERSON_VCARD_FIELDS)?)];
         let person = client.raw_get("people", "me", &fields)?;
         printer.out(GpeoplePersonGetOutput(person))
     }

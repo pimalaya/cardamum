@@ -5,7 +5,7 @@
 
 use anyhow::{Result, bail};
 use clap::Parser;
-use io_webdav::rfc6352::addressbook::CarddavAddressbookPatch;
+use io_webdav::{client::WebdavRun, rfc6352::addressbook::CarddavAddressbookPatch};
 use pimalaya_cli::printer::Printer;
 
 use crate::{carddav::client::CarddavClient, shared::receipt::IdReceipt};
@@ -33,7 +33,7 @@ pub struct CarddavProppatchCommand {
 }
 
 impl CarddavProppatchCommand {
-    pub fn execute(self, printer: &mut impl Printer, mut client: CarddavClient) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, client: CarddavClient) -> Result<()> {
         if self.name.is_none() && self.description.is_none() && self.color.is_none() {
             bail!("Nothing to patch: pass at least one of --name, --description or --color");
         }
@@ -45,7 +45,9 @@ impl CarddavProppatchCommand {
             color: self.color.map(Some),
         };
 
-        client.update_addressbook(&patch)?;
+        client
+            .app
+            .carddav_addressbook_update(client.session, &patch)?;
 
         printer.out(IdReceipt {
             id: self.id,

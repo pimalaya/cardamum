@@ -5,16 +5,18 @@
 
 use anyhow::Result;
 use clap::Parser;
-use io_webdav::rfc4918::typed::WebdavUnreadableEntry;
+use io_webdav::{client::WebdavRun, rfc4918::typed::WebdavUnreadableEntry};
 use pimalaya_cli::printer::Printer;
 
 use crate::{
     carddav::{
-        backend::unreadable_row,
         client::CarddavClient,
-        report::entries::{CarddavCardEntriesOutput, EntryRow},
+        report::{entries::CarddavCardEntriesOutput, query::query_row},
     },
-    error::{ErrorCode, ItemError, partial_when},
+    error::{
+        code::ErrorCode,
+        item::{ItemError, partial_when},
+    },
 };
 
 /// Fetch the named cards in one round-trip (RFC 6352 §8.7).
@@ -39,15 +41,13 @@ pub struct CarddavReportMultigetCommand {
 }
 
 impl CarddavReportMultigetCommand {
-    pub fn execute(self, printer: &mut impl Printer, mut client: CarddavClient) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, client: CarddavClient) -> Result<()> {
         let ids: Vec<&str> = self.card_ids.iter().map(String::as_str).collect();
-        let ok = client.multiget_cards(&self.addressbook_id, &ids)?;
+        let ok = client
+            .app
+            .carddav_card_multiget(client.session, &self.addressbook_id, &ids)?;
 
-        let output = CarddavCardEntriesOutput {
-            rows: ok.cards.into_iter().map(EntryRow::from).collect(),
-            truncated: false,
-            errors: ok.unreadable.into_iter().map(multiget_row).collect(),
-        };
+        let output = CarddavCardEntriesOutput::of(ok.cards, false, ok.unreadable, multiget_row);
 
         printer.out(&output)?;
         partial_when(&output.errors)
@@ -57,7 +57,7 @@ impl CarddavReportMultigetCommand {
 /// The entry of a card the multiget named and the server answered
 /// without its data: a row answered 404 or 410 is `card-not-found`, as a
 /// card request is, any other reads as a listing row.
-fn multiget_row(row: WebdavUnreadableEntry) -> ItemError {
+pub(crate) fn multiget_row(row: WebdavUnreadableEntry) -> ItemError {
     match row.status {
         Some(status @ (404 | 410)) => ItemError {
             id: Some(row.id),
@@ -65,6 +65,6 @@ fn multiget_row(row: WebdavUnreadableEntry) -> ItemError {
             error: format!("The server holds no such card, status {status}"),
             sources: row.failures.iter().map(ToString::to_string).collect(),
         },
-        _ => unreadable_row(row),
+        _ => query_row(row),
     }
 }

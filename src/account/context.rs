@@ -12,14 +12,14 @@ use pimalaya_config::command::CommandConfig;
 
 use crate::{
     config::{AccountConfig, Config},
-    error::ErrorCode,
+    error::code::ErrorCode,
 };
 
 /// Page size a `card list` falls back to when nothing sets one.
 const DEFAULT_CARDS_LIST_PAGE_SIZE: u32 = 25;
 
 /// The configuration values a command resolves its defaults from.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Account {
     /// Default page size of `card list`.
     pub cards_list_page_size: Option<u32>,

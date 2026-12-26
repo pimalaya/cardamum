@@ -4,6 +4,7 @@
 
 use anyhow::Result;
 use clap::Parser;
+use io_msgraph::v1::client::MsgraphRun;
 use pimalaya_cli::printer::Printer;
 
 use crate::{
@@ -22,9 +23,10 @@ pub struct MsgraphContactFolderDeleteCommand {
 }
 
 impl MsgraphContactFolderDeleteCommand {
-    pub fn execute(self, printer: &mut impl Printer, mut client: MsgraphClient) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, client: MsgraphClient) -> Result<()> {
         client
-            .contact_folder_delete(&self.folder_id)
+            .app
+            .msgraph_contact_folder_delete(client.session, &self.folder_id)
             .map_err(folder_refusal)?;
 
         printer.out(IdReceipt {

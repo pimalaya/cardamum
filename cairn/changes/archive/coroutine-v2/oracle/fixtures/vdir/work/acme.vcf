@@ -1,0 +1,6 @@
+BEGIN:VCARD
+VERSION:4.0
+UID:acme
+KIND:org
+FN:Acme Corp
+END:VCARD

@@ -4,7 +4,7 @@
 
 use anyhow::Result;
 use clap::Parser;
-use io_webdav::rfc6352::addressbook::CarddavAddressbook;
+use io_webdav::{client::WebdavRun, rfc6352::addressbook::CarddavAddressbook};
 use pimalaya_cli::printer::Printer;
 
 use crate::{carddav::client::CarddavClient, shared::receipt::IdReceipt};
@@ -30,7 +30,7 @@ pub struct CarddavMkcolCommand {
 }
 
 impl CarddavMkcolCommand {
-    pub fn execute(self, printer: &mut impl Printer, mut client: CarddavClient) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, client: CarddavClient) -> Result<()> {
         let wire = CarddavAddressbook {
             id: self.id.clone(),
             display_name: self.name,
@@ -39,7 +39,9 @@ impl CarddavMkcolCommand {
             ..Default::default()
         };
 
-        client.create_addressbook(&wire)?;
+        client
+            .app
+            .carddav_addressbook_create(client.session, &wire)?;
 
         printer.out(IdReceipt {
             id: self.id,

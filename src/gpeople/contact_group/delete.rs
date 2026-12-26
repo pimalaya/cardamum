@@ -4,6 +4,7 @@
 
 use anyhow::Result;
 use clap::Parser;
+use io_gpeople::v1::client::GpeopleRun;
 use pimalaya_cli::printer::Printer;
 
 use crate::{gpeople::client::GpeopleClient, shared::receipt::IdReceipt};
@@ -25,9 +26,13 @@ pub struct GpeopleContactGroupDeleteCommand {
 }
 
 impl GpeopleContactGroupDeleteCommand {
-    pub fn execute(self, printer: &mut impl Printer, mut client: GpeopleClient) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, client: GpeopleClient) -> Result<()> {
         let resource_name = format!("contactGroups/{}", self.group_id);
-        client.contact_group_delete(&resource_name, self.delete_contacts)?;
+        client.app.gpeople_contact_group_delete(
+            client.session,
+            &resource_name,
+            self.delete_contacts,
+        )?;
 
         printer.out(IdReceipt {
             id: self.group_id,

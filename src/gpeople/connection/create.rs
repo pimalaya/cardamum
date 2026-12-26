@@ -5,7 +5,10 @@
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use io_gpeople::v1::rest::people::{GpeoplePerson, vcard::GPEOPLE_PERSON_VCARD_FIELDS};
+use io_gpeople::v1::{
+    client::GpeopleRun,
+    rest::people::{GpeoplePerson, vcard::GPEOPLE_PERSON_VCARD_FIELDS},
+};
 use pimalaya_cli::printer::Printer;
 
 use crate::gpeople::{client::GpeopleClient, input::PersonJsonArg, render::GpeoplePersonOutput};
@@ -24,14 +27,17 @@ pub struct GpeopleConnectionCreateCommand {
 }
 
 impl GpeopleConnectionCreateCommand {
-    pub fn execute(self, printer: &mut impl Printer, mut client: GpeopleClient) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, client: GpeopleClient) -> Result<()> {
         let value = self.json.read()?;
         let person: GpeoplePerson =
             serde_json::from_value(value).context("Invalid People person JSON")?;
 
-        let created = client
-            .contact_create(&person, GPEOPLE_PERSON_VCARD_FIELDS, &[])?
-            .response;
+        let created = client.app.gpeople_contact_create(
+            client.session,
+            &person,
+            GPEOPLE_PERSON_VCARD_FIELDS,
+            &[],
+        )?;
 
         printer.out(GpeoplePersonOutput(created))
     }

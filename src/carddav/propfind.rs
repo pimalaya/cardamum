@@ -7,7 +7,10 @@ use std::fmt;
 
 use anyhow::Result;
 use clap::Parser;
-use io_webdav::rfc6352::{addressbook::CarddavAddressbook, card::CarddavCardRef};
+use io_webdav::{
+    client::WebdavRun,
+    rfc6352::{addressbook::CarddavAddressbook, card::CarddavCardRef},
+};
 use pimalaya_cli::{
     columns::Columns,
     fields::Fields,
@@ -39,10 +42,10 @@ pub struct CarddavPropfindCommand {
 }
 
 impl CarddavPropfindCommand {
-    pub fn execute(self, printer: &mut impl Printer, mut client: CarddavClient) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, client: CarddavClient) -> Result<()> {
         match self.addressbook_id {
             None => {
-                let books = client.list_addressbooks()?;
+                let books = client.app.carddav_addressbook_list(client.session)?;
                 printer.out(CarddavPropfindOutput::Addressbooks(
                     CarddavPropfindAddressbooksOutput {
                         rows: books.into_iter().map(AddressbookRow::from).collect(),
@@ -50,7 +53,7 @@ impl CarddavPropfindCommand {
                 ))
             }
             Some(id) => {
-                let enumerated = client.enum_cards(&id)?;
+                let enumerated = client.app.carddav_card_enum(client.session, &id)?;
                 printer.out(CarddavPropfindOutput::Cards(CarddavPropfindCardsOutput {
                     rows: enumerated.refs.into_iter().map(CardRefRow::from).collect(),
                     truncated: enumerated.truncated,
@@ -224,7 +227,7 @@ fn text(value: &Option<String>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::carddav::propfind::*;
 
     fn book(id: &str) -> AddressbookRow {
         AddressbookRow {
@@ -268,45 +271,5 @@ Color:       #0000FF
 Sync token:  data:,1
 ";
         assert_eq!(output.to_string(), expected);
-    }
-
-    /// The request `carddav propfind` sends, given `addressbook_id` or not.
-    fn sent(addressbook_id: Option<&str>) -> String {
-        use io_webdav::{client::WebdavClientStd, rfc4918::WebdavAuth};
-        use pimalaya_cli::printer::CapturePrinter;
-        use url::Url;
-
-        use crate::script::{self, Script};
-
-        let empty = r#"<d:multistatus xmlns:d="DAV:"/>"#;
-        let (script, requests) = Script::new([script::response(207, "application/xml", empty)]);
-        let base = Url::parse("https://dav.example.org/").unwrap();
-        let home = base.join("/dav/").unwrap();
-        let inner =
-            WebdavClientStd::from_parts(script, WebdavAuth::None, base, None, None, Some(home));
-
-        let command = CarddavPropfindCommand {
-            addressbook_id: addressbook_id.map(str::to_string),
-        };
-        let printer = &mut CapturePrinter::default();
-        command.execute(printer, CarddavClient::new(inner)).unwrap();
-
-        let requests = requests.lock().unwrap();
-        String::from_utf8_lossy(&requests[0]).into_owned()
-    }
-
-    /// Without an address book the command sends a PROPFIND of the home set,
-    /// with one the `addressbook-query` REPORT asking `getetag` alone, as its
-    /// help says.
-    #[test]
-    fn an_addressbook_is_enumerated_through_a_report() {
-        let home = sent(None);
-        assert!(home.starts_with("PROPFIND /dav/ HTTP/1.1\r\n"), "{home}");
-
-        let book = sent(Some("book"));
-        assert!(book.starts_with("REPORT /dav/book/ HTTP/1.1\r\n"), "{book}");
-        assert!(book.contains("addressbook-query"), "{book}");
-        assert!(book.contains("getetag"), "{book}");
-        assert!(!book.contains("address-data"), "{book}");
     }
 }

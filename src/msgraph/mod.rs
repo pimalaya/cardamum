@@ -1,10 +1,8 @@
 //! # Microsoft Graph
 //!
-//! The Graph arm of the unified-API client ([`backend`]) and the
-//! Graph-specific command tree ([`cli`]). The contact to vCard projection
-//! they rest on is io-msgraph's `vcard` feature.
+//! The `msgraph` commands ([`cli`]). The unified ones run on io-msgraph's
+//! binding (`crate::config::pim`).
 
-pub mod backend;
 pub mod cli;
 pub mod client;
 pub mod contact_folders;

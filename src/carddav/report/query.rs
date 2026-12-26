@@ -7,22 +7,26 @@ use std::num::NonZeroU32;
 
 use anyhow::{Result, anyhow};
 use clap::{Parser, ValueEnum};
-use io_webdav::rfc6352::{
-    card::list::CarddavCardListOptions,
-    filter::{
-        CarddavFilter, CarddavFilterTest, CarddavMatchType, CarddavPropCond, CarddavPropFilter,
-        CarddavTextMatch,
+use io_webdav::{
+    client::WebdavRun,
+    pim::carddav::CarddavPimConfig,
+    rfc4918::typed::WebdavUnreadableEntry,
+    rfc6352::{
+        card::list::CarddavCardListOptions,
+        filter::{
+            CarddavFilter, CarddavFilterTest, CarddavMatchType, CarddavPropCond, CarddavPropFilter,
+            CarddavTextMatch,
+        },
     },
 };
 use pimalaya_cli::printer::Printer;
 
 use crate::{
-    carddav::{
-        backend::unreadable_row,
-        client::CarddavClient,
-        report::entries::{CarddavCardEntriesOutput, EntryRow},
+    carddav::{client::CarddavClient, report::entries::CarddavCardEntriesOutput},
+    error::{
+        item::{ItemError, partial_when},
+        pim::item_error,
     },
-    error::partial_when,
 };
 
 /// Query the cards of an addressbook (RFC 6352 §8.6).
@@ -70,18 +74,16 @@ pub struct CarddavReportQueryCommand {
 }
 
 impl CarddavReportQueryCommand {
-    pub fn execute(self, printer: &mut impl Printer, mut client: CarddavClient) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, client: CarddavClient) -> Result<()> {
         let opts = CarddavCardListOptions {
             limit: self.limit,
             filter: self.filter()?,
         };
-        let ok = client.list_cards(&self.addressbook_id, &opts)?;
+        let ok = client
+            .app
+            .carddav_card_list(client.session, &self.addressbook_id, &opts)?;
 
-        let output = CarddavCardEntriesOutput {
-            rows: ok.cards.into_iter().map(EntryRow::from).collect(),
-            truncated: ok.truncated,
-            errors: ok.unreadable.into_iter().map(unreadable_row).collect(),
-        };
+        let output = CarddavCardEntriesOutput::of(ok.cards, ok.truncated, ok.unreadable, query_row);
 
         printer.out(&output)?;
         partial_when(&output.errors)
@@ -139,6 +141,12 @@ impl CarddavReportQueryCommand {
     }
 }
 
+/// The entry of a card the server answered without its data, as `card
+/// list` gives it.
+pub(crate) fn query_row(row: WebdavUnreadableEntry) -> ItemError {
+    item_error(CarddavPimConfig::unreadable_error(row))
+}
+
 fn prop_filter(name: &str, cond: CarddavPropCond) -> CarddavPropFilter {
     CarddavPropFilter {
         name: name.to_string(),
@@ -194,7 +202,7 @@ mod tests {
         CarddavFilterTest, CarddavMatchType, CarddavPropCond, CarddavTextMatch,
     };
 
-    use super::CarddavReportQueryCommand;
+    use crate::carddav::report::query::CarddavReportQueryCommand;
 
     fn parse(args: &[&str]) -> CarddavReportQueryCommand {
         let argv = ["query", "contacts"].iter().chain(args);

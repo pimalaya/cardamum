@@ -7,8 +7,9 @@ use std::fmt;
 
 use anyhow::Result;
 use clap::Parser;
-use io_webdav::rfc6578::sync_collection::{
-    WebdavSyncChange, WebdavSyncCollectionOptions, WebdavSyncDelta,
+use io_webdav::{
+    client::WebdavRun,
+    rfc6578::sync_collection::{WebdavSyncChange, WebdavSyncCollectionOptions, WebdavSyncDelta},
 };
 use pimalaya_cli::{columns::Columns, printer::Printer, sanitize};
 use schemars::JsonSchema;
@@ -42,11 +43,16 @@ pub struct CarddavReportSyncCommand {
 }
 
 impl CarddavReportSyncCommand {
-    pub fn execute(self, printer: &mut impl Printer, mut client: CarddavClient) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, client: CarddavClient) -> Result<()> {
         let opts = WebdavSyncCollectionOptions {
             fallback: self.fallback,
         };
-        let delta = client.sync_cards(&self.addressbook_id, self.sync_token.as_deref(), opts)?;
+        let delta = client.app.carddav_card_sync(
+            client.session,
+            &self.addressbook_id,
+            self.sync_token.as_deref(),
+            opts,
+        )?;
 
         printer.out(CarddavReportSyncOutput::new(delta))
     }

@@ -7,12 +7,10 @@ use clap::Subcommand;
 use pimalaya_cli::printer::Printer;
 
 use crate::capability;
-use crate::shared::{
-    addressbook::{
-        create::AddressbookCreateCommand, delete::AddressbookDeleteCommand,
-        list::AddressbookListCommand, update::AddressbookUpdateCommand,
-    },
-    client::AddressbookClient,
+use crate::client::Client;
+use crate::shared::addressbook::{
+    create::AddressbookCreateCommand, delete::AddressbookDeleteCommand,
+    list::AddressbookListCommand, update::AddressbookUpdateCommand,
 };
 
 /// Manage addressbooks using the unified API.
@@ -32,7 +30,7 @@ pub enum AddressbookCommand {
 }
 
 impl AddressbookCommand {
-    pub fn execute(self, printer: &mut impl Printer, client: &mut AddressbookClient) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, client: &mut Client) -> Result<()> {
         match self {
             Self::List(cmd) => cmd.execute(printer, client),
             Self::Create(cmd) => cmd.execute(printer, client),

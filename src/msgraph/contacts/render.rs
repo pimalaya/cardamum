@@ -131,7 +131,7 @@ fn contact_fields(contact: &MsgraphContact) -> Fields<'static> {
 mod tests {
     use serde_json::json;
 
-    use super::*;
+    use crate::msgraph::contacts::render::*;
 
     fn contact(value: serde_json::Value) -> MsgraphContact {
         serde_json::from_value(value).unwrap()

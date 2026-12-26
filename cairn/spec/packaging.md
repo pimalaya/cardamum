@@ -6,7 +6,7 @@ status: current
 
 # Packaging
 
-Cardamum is an application, the top layer of the Pimalaya stack: it drives the sans-I/O io-* libraries through their blocking `*Std` clients and renders their results, the CLI plumbing, the TOML configuration and the blocking stream runtime coming from pimalaya-cli, pimalaya-config and pimalaya-stream.
+Cardamum is an application, the top layer of the Pimalaya stack: it is an io-free application, running io-pim's capabilities over the io-* libraries' bindings, and those libraries' own commands, on the one catalogue it declares with io-free's `app!` over the std host crate of each domain (io-net-std, io-env-std, io-fs-std, io-process-std, io-random-std), and renders their results, the CLI plumbing and the TOML configuration coming from pimalaya-cli and pimalaya-config.
 
 ### Requirement: Released dependencies, patched only while unreleased
 Dependencies SHALL name released versions. A `[patch.crates-io]` entry is allowed only while a needed change rides unreleased upstream, the cairn change adding it SHALL say what it waits on (Cargo.toml carrying no comment in its dependency or patch sections), and it SHALL be dropped as that crate publishes.
@@ -29,10 +29,10 @@ A server or proxy URL with a special scheme (`http`, `https`) SHALL be refused w
 - THEN it fails naming `bücher.example` as not ASCII and its Punycode form as the way out, sending nothing
 
 ### Requirement: Feature-gated backends
-Every backend SHALL sit behind its own cargo feature (`carddav`, `jmap`, `msgraph`, `gpeople`, `vdir`, `pimdir`), so a build ships only the protocols it needs. A protocol command and its backend adapter compile only when its feature is on; the unified command tree compiles in every build.
+Every backend SHALL sit behind its own cargo feature (`carddav`, `jmap`, `msgraph`, `gpeople`, `vdir`, `pimdir`), so a build ships only the protocols it needs. A feature SHALL turn on the backend of io-pim-backends and the `pim` of its library; a protocol command and its block's translation compile only when it is on. build.rs sets the cfg `bindings` with any backend and `network` with one opening a connection. The unified command tree compiles in every build, `card search` aside, which needs a backend. The help and `account capability` SHALL name the backends the build carries alone.
 
 ### Requirement: Only the pimdir backend links SQLite
-The `pimdir` feature SHALL take io-pimdir's `client`, `search` and `contact`; `carddav`, `jmap`, `msgraph`, `gpeople` and `vdir` SHALL take its `contact` alone (the card matcher, no SQLite, no mail or calendar parser). The tests take its `indexer` as a dev-dependency, so no release binary carries the index refresh, and take rusqlite to mark a store or an index with another format version.
+The `pimdir` feature SHALL take io-pimdir's `client`, `pim`, `search` and `contact`; `carddav`, `jmap`, `msgraph`, `gpeople` and `vdir` SHALL take its `contact` alone (the card matcher, no SQLite, no mail or calendar parser). The tests take its `indexer` as a dev-dependency, so no release binary carries the index refresh, and take rusqlite to mark a store or an index with another format version.
 
 #### Scenario: A CardDAV-only build
 - GIVEN `--no-default-features --features rustls-ring,carddav`
@@ -43,4 +43,22 @@ The `pimdir` feature SHALL take io-pimdir's `client`, `search` and `contact`; `c
 clippy `--all-targets -D warnings` SHALL pass on the default build, all features, `rustls-ring` with no backend, `native-tls,jmap`, `rustls-ring,vdir,pimdir` and each backend alone with `rustls-ring`, checked in CI.
 
 ### Requirement: Live provider suites
-tests/google.rs, tests/microsoft.rs and tests/fastmail.rs SHALL run the built binary against Google (People, CardDAV), Microsoft Graph and Fastmail (JMAP, CardDAV), ignored unless asked: `anonymous::` with a made-up token, `credentialed::` read-only on the test accounts with tokens the suite mints, in the cardamum repository once its secrets exist. CI SHALL run them weekly (Mondays 03:00 UTC, the family's slot for cardamum) and by hand (`gh workflow run tests.yml`), never on a push, and a release SHALL run them by hand on the commit it tags; the offline jobs run on every push. A token SHALL reach the binary through its environment only, and no assertion SHALL print a card's value.
+tests/google.rs, tests/microsoft.rs and tests/fastmail.rs SHALL run the built binary against Google (People, CardDAV), Microsoft Graph and Fastmail (JMAP, CardDAV), ignored unless asked: `anonymous::` with a made-up token, `credentialed::` on the test accounts with tokens the suite mints, in the cardamum repository once its secrets exist: Google and Microsoft read, and write only throwaway cards and address books each test creates and deletes (Google CardDAV writes cards in `default` alone), Fastmail anonymous only. Each suite holds its own helpers; tests/ holds no module shared between test binaries. CI SHALL run them weekly (Mondays 03:00 UTC, the family's slot for cardamum) and by hand (`gh workflow run tests.yml`), never on a push, and a release SHALL run them by hand on the commit it tags; the offline jobs run on every push. A token SHALL reach the binary through its environment only, and no assertion SHALL print a card's value.
+
+### Requirement: Cardamum runs on io-free's app catalogue
+Cardamum SHALL declare one catalogue with io-free's `app!` (src/app.rs): io-env-std, io-fs-std and io-process-std in every build, io-net-std with a network backend, io-random-std with CardDAV or vdir, which name the cards they create. Every coroutine SHALL run on it, through io-pim's `PimRun`, a library's extension trait (`WebdavRun`, `JmapRun`, `MsgraphRun`, `GpeopleRun`, `VdirRun`) or `app.run` for one no command wraps, and cardamum SHALL write no pump loop and build no host by hand. What reaches no network (the configuration loading) SHALL run on `App::local`. A client SHALL hold one App for its backends, each network one connecting with a profile of its own (src/config/net.rs), projected from its block's `tls` and `proxy` tables by pimalaya-config and added when a command first reaches it, the deadlines being those of "Network deadlines". src/ SHALL name no std client of a family crate, and a build SHALL take those crates with their `client` and `pim` features alone; the live suites mint their tokens through io-oauth's `Oauth20Run` on a catalogue of their own. io-pimdir is apart: its blocking client does its own I/O. A family crate SHALL appear once in a build's dependency graph.
+
+#### Scenario: A CardDAV-only build takes the client halves
+- GIVEN `--no-default-features --features rustls-ring,carddav`
+- WHEN `cargo tree -e normal,features` and `cargo tree -d` run
+- THEN io-webdav and io-http show `client` and no `std`, and no family crate is listed twice
+
+### Requirement: Tests on two levels
+Cardamum's tests SHALL follow GUIDELINES tests-002 on two levels. Unit tests SHALL live in the closing `mod tests` of the file they test, reach no network, and test cardamum's own decisions and mappings as pure functions, errors built the way the libraries build them; the order of the requests of a unified command is its binding's, tested in its library. Integration tests SHALL live in tests/ and run the built binary against real implementations only: local files, the operating system, the provider accounts of the live suites. Production code SHALL hold no test seam: no scripted network, no test-only constructor, opener or variant, no `cfg(test)` item outside a closing test module. A behaviour a library owns SHALL be tested in that library, not in cardamum.
+
+### Requirement: TLS provider features reach io-net-std alone
+`rustls-ring`, `rustls-aws` and `native-tls` SHALL forward to io-net-std alone, weakly, the protocol crates declaring no TLS feature: a provider SHALL build no network host in a build without a network backend. `vendored` SHALL forward, weakly, to io-net-std and io-pimdir. pimalaya-config SHALL come with its `net` feature, the `tls` and `proxy` tables, in every build, and with `net-std`, their projection onto io-net-std, only from the network backend features. The `features` job of .github/workflows/tests.yml SHALL fail when a build of the local backends with a TLS provider (`rustls-ring,vdir`, `rustls-ring,pimdir`, `rustls-ring,vdir,pimdir`) has io-net-std, io-http, io-socks, rustls or native-tls among its normal dependencies.
+
+### Requirement: Minimum Rust version
+`rust-version` SHALL be 1.92, the family's single MSRV.
+

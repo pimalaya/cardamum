@@ -402,7 +402,7 @@ fn split_type<'a>(value: &'a str, scheme: &str) -> (Option<&'a str>, &'a str) {
 mod tests {
     use clap::Parser;
 
-    use super::CardFieldsArgs;
+    use crate::shared::card::fields::CardFieldsArgs;
 
     #[derive(Parser)]
     struct Wrap {

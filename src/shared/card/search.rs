@@ -8,6 +8,12 @@ use std::fmt;
 
 use anyhow::Result;
 use clap::{Parser, ValueEnum};
+use io_pim::capability::PimCapability;
+#[cfg(feature = "pimdir")]
+use io_pim::{
+    collection::{PimItemHits, PimItemSearchParams},
+    contact::{PimCardSearchParams, PimCardSearchSort},
+};
 use io_pimdir::search::{
     card::PimdirCard,
     fold,
@@ -25,10 +31,19 @@ use serde::Serialize;
 
 use crate::{
     backend::Backend,
-    capability::Capability,
-    error::{ErrorCode, ItemError, page_token_invalid, partial_when},
-    shared::{card::list::CardRow, client::AddressbookClient, query::parse_query},
+    client::Client,
+    error::{
+        code::{ErrorCode, page_token_invalid},
+        item::{ItemError, partial_when},
+    },
+    shared::{
+        addressbook::Addressbook,
+        card::{Card, list::CardRow},
+        query::parse_query,
+    },
 };
+#[cfg(feature = "pimdir")]
+use crate::{error::pim::item_errors, shared::card::page};
 
 /// Search the account's cards with the pimdir query language.
 ///
@@ -85,11 +100,11 @@ pub struct CardSearchCommand {
 
 impl CardSearchCommand {
     /// Searches the cards in scope and prints one page of hits.
-    pub fn execute(self, printer: &mut impl Printer, client: &mut AddressbookClient) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, client: &mut Client) -> Result<()> {
         let words = self.query.join(" ");
         let query = parse_query(&self.query, printer.is_json())?;
 
-        client.require(&[Capability::CardSearch])?;
+        client.require(&[PimCapability::CardSearch])?;
 
         let limit = self
             .page_size
@@ -108,7 +123,7 @@ impl CardSearchCommand {
 
         let output = CardSearchOutput {
             account: client.name.clone(),
-            backend: client.backend(),
+            backend: client.backend,
             addressbook: self.addressbook,
             query: words,
             page: found.page,
@@ -153,6 +168,26 @@ pub struct CardSearch {
     pub token: Option<String>,
 }
 
+#[cfg(feature = "pimdir")]
+impl CardSearch {
+    /// The search as io-pim's capability takes it.
+    pub fn params(&self) -> PimCardSearchParams<'_> {
+        PimCardSearchParams {
+            search: PimItemSearchParams {
+                query: &self.words,
+                collection: self.addressbook.as_deref(),
+                size: Some(self.limit),
+                page: self.page,
+                token: self.token.as_deref(),
+            },
+            sort: match self.sort {
+                CardSearchSort::Title => PimCardSearchSort::Title,
+                CardSearchSort::Relevance => PimCardSearchSort::Relevance,
+            },
+        }
+    }
+}
+
 /// One page of hits, as a backend answers it.
 #[derive(Debug, Default)]
 pub struct CardSearchPage {
@@ -166,6 +201,20 @@ pub struct CardSearchPage {
     pub complete: bool,
     /// The error of each card that could not be read.
     pub errors: Vec<ItemError>,
+}
+
+#[cfg(feature = "pimdir")]
+impl From<PimItemHits> for CardSearchPage {
+    fn from(found: PimItemHits) -> Self {
+        let cards = found.items.into_iter().map(page::card);
+        Self {
+            cards: cards.map(CardRow::from).collect(),
+            page: found.page.map(|page| page as u64),
+            next_page: found.next,
+            complete: found.complete,
+            errors: item_errors(found.errors),
+        }
+    }
 }
 
 /// The refusal of a term only a pimdir store answers, on a backend
@@ -204,11 +253,11 @@ fn term_text(words: &str, term: &PimdirQueryTerm) -> String {
 /// refused, as the store terms are, before anything is read. A page is
 /// numbered, its token the number of the next. The cards that could not
 /// be read are listed on the first page.
-pub fn matched_page(client: &mut AddressbookClient, search: &CardSearch) -> Result<CardSearchPage> {
+pub fn matched_page(client: &mut Client, search: &CardSearch) -> Result<CardSearchPage> {
     if let CardSearchSort::Relevance = search.sort {
-        client.require(&[Capability::CardSearchRelevance])?;
+        client.require(&[PimCapability::CardSearchSort])?;
     }
-    check_store_terms(search, client.backend())?;
+    check_store_terms(search, client.backend)?;
 
     let page = match &search.token {
         Some(token) => token
@@ -220,30 +269,50 @@ pub fn matched_page(client: &mut AddressbookClient, search: &CardSearch) -> Resu
     };
 
     let books = client.list_addressbooks()?;
-    let scope: Vec<String> = match &search.addressbook {
-        Some(id) => {
-            if !books.iter().any(|book| &book.id == id) {
-                let held: Vec<&str> = books.iter().map(|book| book.id.as_str()).collect();
-                let message = format!(
-                    "Address book `{id}` not found; the account holds: {}",
-                    held.join(", ")
-                );
-                return Err(CodedError::new(ErrorCode::AddressbookNotFound, message).into());
-            }
-            vec![id.clone()]
-        }
-        None => books.into_iter().map(|book| book.id).collect(),
-    };
+    let scope = scope(search, books)?;
 
     let mut cards = Vec::new();
     let mut errors = Vec::new();
 
     for id in &scope {
-        let listing = client.list_cards(id, None, None)?;
+        let listing = client.list_cards(id, 1, None)?;
         cards.extend(listing.cards);
         errors.extend(listing.errors);
     }
 
+    match_page(search, page, cards, errors)
+}
+
+/// The ids of the address books `search` reads among `books`, those of the
+/// account: the one it names, refused when the account holds none, else
+/// every one, as listed.
+fn scope(search: &CardSearch, books: Vec<Addressbook>) -> Result<Vec<String>> {
+    let Some(id) = &search.addressbook else {
+        return Ok(books.into_iter().map(|book| book.id).collect());
+    };
+
+    if !books.iter().any(|book| &book.id == id) {
+        let held: Vec<&str> = books.iter().map(|book| book.id.as_str()).collect();
+        let message = format!(
+            "Address book `{id}` not found; the account holds: {}",
+            held.join(", ")
+        );
+        return Err(CodedError::new(ErrorCode::AddressbookNotFound, message).into());
+    }
+
+    Ok(vec![id.clone()])
+}
+
+/// The page `page` of `search` over `cards`, the cards of its scope, with
+/// io-pimdir's matcher (SEARCH §8.5), ordered by the folded full name, then
+/// by address book and id; `errors`, the cards that could not be read,
+/// listed on the first page.
+fn match_page(
+    search: &CardSearch,
+    page: usize,
+    cards: Vec<Card>,
+    errors: Vec<ItemError>,
+) -> Result<CardSearchPage> {
     let read: Vec<PimdirCard> = cards
         .iter()
         .map(|card| PimdirCard::read(&card.contents))
@@ -369,61 +438,20 @@ impl fmt::Display for CardSearchOutput {
     }
 }
 
-/// The page of `search` the pimdir store's index answers, as `pimdir
-/// search` pages it: its token is the index's cursor, and `complete` its
-/// coverage verdict.
-#[cfg(feature = "pimdir")]
-pub fn pimdir_page(
-    backend: &crate::pimdir::backend::PimdirBackend,
-    search: &CardSearch,
-) -> Result<CardSearchPage> {
-    use io_pimdir::search::plan::{PimdirSearchCursor, PimdirSearchSort};
-
-    let sort = match search.sort {
-        CardSearchSort::Title => PimdirSearchSort::Title,
-        CardSearchSort::Relevance => PimdirSearchSort::Relevance,
-    };
-    let (found, page) = crate::pimdir::search::search_page(
-        backend,
-        search.query.clone(),
-        search.addressbook.as_deref(),
-        sort,
-        search.limit,
-        search.page,
-        search.token.as_deref(),
-    )?;
-
-    Ok(CardSearchPage {
-        cards: found.hits.into_iter().map(|hit| hit.card).collect(),
-        page,
-        next_page: found.next.as_ref().map(PimdirSearchCursor::token),
-        complete: found.coverage.complete,
-        errors: found.errors,
-    })
-}
-
-#[cfg(all(test, feature = "msgraph"))]
+#[cfg(test)]
 mod tests {
-    use io_msgraph::v1::client::MsgraphClientStd;
     use io_pimdir::search::query::PimdirQuery;
-    use serde_json::json;
 
     use crate::{
-        backend::Backend,
-        config::{AccountConfig, Config},
-        msgraph::backend::MsgraphBackend,
-        script::{self, Script},
+        error::{code::ErrorCode, report},
         shared::{
-            card::search::{CardSearch, CardSearchSort, matched_page},
-            client::AddressbookClient,
+            addressbook::Addressbook,
+            card::{
+                Card,
+                search::{CardSearch, CardSearchSort, match_page, scope},
+            },
         },
     };
-
-    /// A Graph answer listing `value`, one page.
-    fn page(value: serde_json::Value) -> Vec<u8> {
-        let body = json!({ "value": value }).to_string();
-        script::response(200, "application/json", &body)
-    }
 
     /// A search of `query` over every address book of the account.
     fn search(query: &str) -> CardSearch {
@@ -438,31 +466,62 @@ mod tests {
         }
     }
 
-    /// On Graph, a search lists every folder whatever its depth, every
-    /// card of each, and matches them as an index would: a diacritic-free
-    /// word finds the accented name of a card two folders deep.
+    /// The card `id` of the address book `addressbook_id`, named `name`.
+    fn card(addressbook_id: &str, id: &str, name: &str) -> Card {
+        let vcard = format!("BEGIN:VCARD\r\nVERSION:4.0\r\nFN:{name}\r\nEND:VCARD\r\n");
+        Card {
+            id: id.to_owned(),
+            addressbook_id: addressbook_id.to_owned(),
+            etag: None,
+            contents: vcard.into_bytes(),
+        }
+    }
+
+    /// The address books `ids`, as an account lists them.
+    fn books(ids: &[&str]) -> Vec<Addressbook> {
+        let book = |id: &&str| Addressbook {
+            id: String::from(*id),
+            name: String::from(*id),
+            description: None,
+            color: None,
+            default: false,
+        };
+        ids.iter().map(book).collect()
+    }
+
+    /// The folders Graph lists of every depth are all searched, in their
+    /// order, the one `-k` names alone, and one it does not hold is
+    /// refused.
+    #[test]
+    fn a_search_reads_every_address_book_listed_or_the_one_named() {
+        let folders = ["contacts", "AAMkW", "AAMkP"];
+        let mut search = search("elodie");
+        assert_eq!(scope(&search, books(&folders)).unwrap(), folders);
+
+        search.addressbook = Some(String::from("AAMkP"));
+        assert_eq!(scope(&search, books(&folders)).unwrap(), ["AAMkP"]);
+
+        search.addressbook = Some(String::from("nope"));
+        let err = scope(&search, books(&folders)).unwrap_err();
+        assert_eq!(report::code(&err), Some(ErrorCode::AddressbookNotFound));
+        assert_eq!(
+            err.to_string(),
+            "Address book `nope` not found; the account holds: contacts, AAMkW, AAMkP"
+        );
+    }
+
+    /// A search matches every card of its scope as an index would: a
+    /// diacritic-free word finds the accented name of a card two folders
+    /// deep.
     #[test]
     fn a_graph_search_matches_every_folder_depth() {
-        let (script, _) = Script::new([
-            page(json!([{"id": "AAMkW", "displayName": "Work"}])),
-            page(json!([{"id": "AAMkP", "displayName": "Projects"}])),
-            page(json!([])),
-            page(json!([{"id": "AAMkA", "displayName": "Ada Byron"}])),
-            page(json!([{"id": "AAMkB", "displayName": "Bob Martin"}])),
-            page(json!([{"id": "AAMkE", "displayName": "Élodie Martin"}])),
-        ]);
-        let account = AccountConfig {
-            msgraph: Some(toml::from_str(r#"auth.token.raw = "token""#).unwrap()),
-            ..Default::default()
-        };
-        let mut client =
-            AddressbookClient::new(Config::default(), "work".into(), account, Backend::Auto)
-                .unwrap();
-        client.open_msgraph(MsgraphBackend {
-            inner: MsgraphClientStd::new(script, "token", Default::default()),
-        });
+        let cards = vec![
+            card("contacts", "AAMkA", "Ada Byron"),
+            card("AAMkW", "AAMkB", "Bob Martin"),
+            card("AAMkP", "AAMkE", "Élodie Martin"),
+        ];
 
-        let found = matched_page(&mut client, &search("elodie")).unwrap();
+        let found = match_page(&search("elodie"), 1, cards, Vec::new()).unwrap();
 
         let hits: Vec<_> = found
             .cards

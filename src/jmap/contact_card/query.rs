@@ -5,11 +5,14 @@
 
 use anyhow::Result;
 use clap::Parser;
-use io_jmap::rfc9610::contact_card::query::{JmapContactCardFilter, JmapContactCardQueryOptions};
+use io_jmap::{
+    client::JmapRun,
+    rfc9610::contact_card::query::{JmapContactCardFilter, JmapContactCardQueryOptions},
+};
 use pimalaya_cli::{clap::args::PageTokenArg, output::Paginated, printer::Printer};
 
 use crate::{
-    error::page_token_invalid,
+    error::code::page_token_invalid,
     jmap::{client::JmapClient, render::JmapContactCardsOutput},
 };
 
@@ -37,32 +40,12 @@ pub struct JmapContactCardQueryCommand {
 }
 
 impl JmapContactCardQueryCommand {
-    pub fn execute(self, printer: &mut impl Printer, mut client: JmapClient) -> Result<()> {
-        let position = match &self.page_token.token {
-            Some(token) => Some(
-                token
-                    .parse::<u64>()
-                    .map_err(|_| page_token_invalid(token))?,
-            ),
-            None => None,
-        };
-
-        let filter = JmapContactCardFilter {
-            in_address_book: self.in_address_book,
-            text: self.text,
-            ..Default::default()
-        };
-        let opts = JmapContactCardQueryOptions {
-            filter: Some(filter),
-            position,
-            limit: self.limit,
-            ..Default::default()
-        };
-        let out = client.contact_card_query(opts)?;
+    pub fn execute(self, printer: &mut impl Printer, client: JmapClient) -> Result<()> {
+        let opts = self.options()?;
+        let out = client.app.jmap_contact_card_query(client.state, opts)?;
 
         let listed = (out.cards.len() + out.not_found.len()) as u64;
-        let next = out.position + listed;
-        let next_page = query_page_follows(out.total, listed, next, self.limit);
+        let next_page = next_page(out.position, listed, out.total, self.limit);
 
         printer.out(Paginated {
             inner: JmapContactCardsOutput {
@@ -75,9 +58,43 @@ impl JmapContactCardQueryCommand {
                 query_state: Some(out.query_state),
                 errors: None,
             },
-            next_page: next_page.then(|| next.to_string()),
+            next_page,
         })
     }
+
+    /// The query the flags ask: `--page-token` read back as the position
+    /// a page printed as its `nextPage`.
+    fn options(&self) -> Result<JmapContactCardQueryOptions> {
+        let position = match &self.page_token.token {
+            Some(token) => Some(
+                token
+                    .parse::<u64>()
+                    .map_err(|_| page_token_invalid(token))?,
+            ),
+            None => None,
+        };
+
+        let filter = JmapContactCardFilter {
+            in_address_book: self.in_address_book.clone(),
+            text: self.text.clone(),
+            ..Default::default()
+        };
+
+        Ok(JmapContactCardQueryOptions {
+            filter: Some(filter),
+            position,
+            limit: self.limit,
+            ..Default::default()
+        })
+    }
+}
+
+/// The `nextPage` of a query answering `listed` ids from `position`: the
+/// position the next page starts at while one follows
+/// ([`query_page_follows`]), none on the last page.
+fn next_page(position: u64, listed: u64, total: Option<u64>, limit: Option<u64>) -> Option<String> {
+    let next = position + listed;
+    query_page_follows(total, listed, next, limit).then(|| next.to_string())
 }
 
 /// Whether a page follows the one a query answered with `listed` ids,
@@ -97,81 +114,42 @@ fn query_page_follows(total: Option<u64>, listed: u64, next: u64, limit: Option<
 #[cfg(test)]
 mod tests {
     use clap::Parser;
-    use io_jmap::{client::JmapClientStd, rfc8620::session::JmapSession};
-    use pimalaya_cli::printer::CapturePrinter;
-    use secrecy::SecretString;
     use serde_json::{Value, json};
 
-    use super::{JmapContactCardQueryCommand, query_page_follows};
-    use crate::{
-        jmap::client::JmapClient,
-        script::{self, Requests, Script},
+    use crate::jmap::{
+        contact_card::query::{JmapContactCardQueryCommand, next_page, query_page_follows},
+        render::JmapContactCardsOutput,
     };
-
-    /// The client over a JMAP server answering a query at `position` with
-    /// the cards `ids` out of `total`, and the requests it receives.
-    fn answering(position: u64, ids: &[&str], total: u64) -> (JmapClient, Requests) {
-        let session: JmapSession = serde_json::from_value(json!({
-            "username": "", "accounts": {}, "capabilities": {},
-            "primaryAccounts": {"urn:ietf:params:jmap:contacts": "a1"},
-            "apiUrl": "https://jmap.example.org/api/", "downloadUrl": "",
-            "uploadUrl": "", "eventSourceUrl": "", "state": "",
-        }))
-        .unwrap();
-        let cards: Vec<Value> = ids
-            .iter()
-            .map(|id| json!({"id": id, "addressBookIds": {"book": true}, "@type": "Card"}))
-            .collect();
-        let body = json!({"methodResponses": [
-            ["ContactCard/query", {
-                "accountId": "a1", "queryState": "q1", "canCalculateChanges": false,
-                "position": position, "ids": ids, "total": total,
-            }, "c0"],
-            ["ContactCard/get", {
-                "accountId": "a1", "state": "s1", "notFound": [], "list": cards,
-            }, "c1"],
-        ], "sessionState": "s"});
-        let response = script::response(200, "application/json", &body.to_string());
-        let (script, requests) = Script::new([response]);
-        let auth = SecretString::from("Bearer token");
-        let inner = JmapClientStd::from_parts(script, auth, session);
-
-        (JmapClient::new(inner), requests)
-    }
-
-    /// Runs `query` with `args` against `client`, returning its JSON.
-    fn query(args: &[&str], client: JmapClient) -> Value {
-        let argv = ["query"].iter().chain(args);
-        let cmd = JmapContactCardQueryCommand::try_parse_from(argv).unwrap();
-        let mut printer = CapturePrinter::default();
-        cmd.execute(&mut printer, client).unwrap();
-        printer.into_single().unwrap()
-    }
 
     /// A query `--limit` stops prints the position the next page starts
     /// at as `nextPage`, which `--page-token` sends back as the position;
     /// the last page prints `null`.
     #[test]
     fn a_limited_query_names_its_next_page() {
-        let (client, _) = answering(0, &["c1", "c2"], 3);
-        let json = query(&["--limit", "2"], client);
-        assert_eq!(json["nextPage"], "2", "{json}");
-        assert_eq!(json["list"].as_array().unwrap().len(), 2, "{json}");
+        assert_eq!(next_page(0, 2, Some(3), Some(2)).as_deref(), Some("2"));
+        assert_eq!(next_page(2, 1, Some(3), Some(2)), None);
 
-        let (client, requests) = answering(2, &["c3"], 3);
-        let json = query(&["--limit", "2", "--page-token", "2"], client);
-        assert_eq!(json["nextPage"], Value::Null, "{json}");
+        let args = ["query", "--limit", "2", "--page-token", "2"];
+        let cmd = JmapContactCardQueryCommand::try_parse_from(args).unwrap();
+        let opts = cmd.options().unwrap();
+        assert_eq!((opts.position, opts.limit), (Some(2), Some(2)));
 
-        let request = String::from_utf8_lossy(&requests.lock().unwrap()[0]).into_owned();
-        assert!(request.contains(r#""position":2"#), "{request}");
+        let args = ["query", "--page-token", "two"];
+        let cmd = JmapContactCardQueryCommand::try_parse_from(args).unwrap();
+        assert!(cmd.options().is_err());
     }
 
     /// A query prints its `queryState` under that key, never under the
     /// `state` a get prints and `contact-card changes` takes.
     #[test]
     fn a_query_prints_its_query_state() {
-        let (client, _) = answering(0, &["c1"], 1);
-        let json = query(&[], client);
+        let output = JmapContactCardsOutput {
+            cards: vec![json!({"id": "c1"})],
+            state: None,
+            query_state: Some(String::from("q1")),
+            errors: None,
+        };
+        let json: Value = serde_json::to_value(output).unwrap();
         assert_eq!(json["queryState"], "q1", "{json}");
         assert!(json.get("state").is_none(), "{json}");
     }

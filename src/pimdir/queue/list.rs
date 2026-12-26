@@ -13,8 +13,8 @@ use serde::Serialize;
 
 use crate::{
     backend::Backend,
-    error::{ItemError, partial_when},
-    pimdir::backend::PimdirBackend,
+    error::item::{ItemError, partial_when},
+    pimdir::client::PimdirClient,
 };
 
 /// List the rows staged and the parked rows.
@@ -51,11 +51,11 @@ impl PimdirQueueListCommand {
         self,
         printer: &mut impl Printer,
         account: &str,
-        backend: &PimdirBackend,
+        client: &PimdirClient,
     ) -> Result<()> {
         let addressbook = self.addressbook.as_deref();
-        let (actions, errors) = backend.pending_rows(addressbook)?;
-        let parked = backend.parked_rows(addressbook)?;
+        let (actions, errors) = client.pending_rows(addressbook)?;
+        let parked = client.parked_rows(addressbook)?;
 
         let output = PimdirQueueListOutput {
             account: account.to_owned(),
@@ -180,7 +180,9 @@ impl fmt::Display for PimdirQueueListOutput {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use serde_json::json;
+
+    use crate::pimdir::queue::list::*;
 
     const STORE: &str = "e2646df031cd876334410c4df14ebd86";
 
@@ -226,7 +228,7 @@ mod tests {
         let json = serde_json::to_value(&output).unwrap();
         assert_eq!(
             json,
-            serde_json::json!({
+            json!({
                 "actions": [{
                     "row": 3, "handle": format!("{STORE}.1.3"), "kind": "add", "collection": "book",
                     "linkId": "urn:uuid:1", "itemId": null,

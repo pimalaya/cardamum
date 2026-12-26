@@ -4,7 +4,9 @@
 
 use anyhow::Result;
 use clap::Parser;
-use io_gpeople::v1::rest::other_contacts::list::GpeopleOtherContactsListParams;
+use io_gpeople::v1::{
+    client::GpeopleRun, rest::other_contacts::list::GpeopleOtherContactListParams,
+};
 use pimalaya_cli::{clap::args::PageTokenArg, output::Paginated, printer::Printer};
 
 use crate::gpeople::{
@@ -34,17 +36,23 @@ pub struct GpeopleOtherContactListCommand {
 }
 
 impl GpeopleOtherContactListCommand {
-    pub fn execute(self, printer: &mut impl Printer, mut client: GpeopleClient) -> Result<()> {
-        let params = GpeopleOtherContactsListParams {
+    /// The parameters of the page of other contacts the flags ask.
+    pub(crate) fn params(&self) -> GpeopleOtherContactListParams<'_> {
+        GpeopleOtherContactListParams {
             page_size: self.page_size,
             page_token: self.page_token.token.as_deref(),
             sync_token: self.sync_token.as_deref(),
             request_sync_token: true,
             ..Default::default()
-        };
-        let page = client
-            .other_contacts_list(OTHER_CONTACT_FIELDS, &params)?
-            .response;
+        }
+    }
+
+    pub fn execute(self, printer: &mut impl Printer, client: GpeopleClient) -> Result<()> {
+        let params = self.params();
+        let page =
+            client
+                .app
+                .gpeople_other_contact_list(client.session, OTHER_CONTACT_FIELDS, &params)?;
 
         printer.out(Paginated {
             inner: GpeoplePersonsOutput {

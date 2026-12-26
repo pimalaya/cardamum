@@ -17,7 +17,7 @@ use pimalaya_cli::{
 use schemars::JsonSchema;
 use serde::Serialize;
 
-use crate::error::ItemError;
+use crate::error::item::ItemError;
 
 /// JSContact `name.full` of a card, or the empty string.
 pub fn card_name(card: &JmapContactCard) -> &str {

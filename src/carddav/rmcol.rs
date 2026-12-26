@@ -5,6 +5,7 @@
 
 use anyhow::Result;
 use clap::Parser;
+use io_webdav::client::WebdavRun;
 use pimalaya_cli::printer::Printer;
 
 use crate::{carddav::client::CarddavClient, shared::receipt::IdReceipt};
@@ -20,8 +21,10 @@ pub struct CarddavRmcolCommand {
 }
 
 impl CarddavRmcolCommand {
-    pub fn execute(self, printer: &mut impl Printer, mut client: CarddavClient) -> Result<()> {
-        client.delete_addressbook(&self.addressbook_id)?;
+    pub fn execute(self, printer: &mut impl Printer, client: CarddavClient) -> Result<()> {
+        client
+            .app
+            .carddav_addressbook_delete(client.session, &self.addressbook_id)?;
 
         printer.out(IdReceipt {
             id: self.addressbook_id,

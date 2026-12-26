@@ -1,102 +1,138 @@
 //! # Microsoft Graph client
 //!
-//! Wraps [`io_msgraph::v1::client::MsgraphClientStd`] for the Graph
-//! commands.
+//! What a `msgraph` command runs on: the App and io-msgraph's
+//! [`MsgraphSession`] of the account's Graph backend, which holds the
+//! credential and the mailbox owner, opened by the session of the run
+//! (`crate::session`) and lent for one command.
 
-use std::ops::{Deref, DerefMut};
+use core::error::Error;
 
-use anyhow::{Result, anyhow};
-use io_msgraph::v1::{
-    client::{MsgraphClientStd, MsgraphClientStdConnectOptions, MsgraphClientStdError},
-    send::{MSGRAPH_API_BASE, MsgraphSend, MsgraphSendError, path_segment, user_path},
+use io_free::run::Run;
+use io_msgraph::{
+    pim::MsgraphPimConfig,
+    v1::{
+        client::MsgraphSession,
+        page::{MsgraphPage, msgraph_page_get},
+        send::{
+            MSGRAPH_API_BASE, MsgraphRequest, MsgraphSendError, MsgraphSendOutput, msgraph_send,
+            path_segment, user_path,
+        },
+    },
 };
-use pimalaya_config::secret::SecretResolver;
-use secrecy::ExposeSecret;
+use secrecy::SecretString;
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 use url::Url;
 
 use crate::{
-    config::{AccountConfig, ProxyConfig},
-    error::{ErrorCode, coded_cause},
+    app::App,
+    error::{code::ErrorCode, pim, report::coded_cause},
     shared::refusal::Refusal,
 };
 
-/// The connected Graph client.
-pub struct MsgraphClient {
-    inner: MsgraphClientStd,
+/// The Graph client every command runs against.
+pub struct MsgraphClient<'a> {
+    /// The catalogue io-msgraph's commands run on.
+    pub app: &'a mut App<'static>,
+    /// The session they are lent: the credential, the contacts owner and
+    /// the connections.
+    pub session: &'a mut MsgraphSession,
 }
 
-#[cfg(test)]
-impl MsgraphClient {
-    /// Wraps an io-msgraph client, as a test drives one over a script.
-    pub fn over(inner: MsgraphClientStd) -> Self {
-        Self { inner }
+impl MsgraphClient<'_> {
+    /// Sends `request` as written, returning what Graph answered.
+    pub fn raw<T: DeserializeOwned>(
+        &mut self,
+        request: MsgraphRequest,
+    ) -> Result<MsgraphSendOutput<T>, MsgraphSendError> {
+        let Self { app, session } = self;
+        app.run(|io| session.run(io, async |http, _, _| msgraph_send(http, request).await))
+    }
+
+    /// Gets the page of `T` an `@odata.nextLink` or an `@odata.deltaLink`
+    /// names, asking for at most `max_page_size` items when given.
+    pub fn page_get<T: DeserializeOwned>(
+        &mut self,
+        link: &str,
+        max_page_size: Option<u32>,
+    ) -> Result<MsgraphSendOutput<MsgraphPage<T>>, MsgraphSendError> {
+        let Self { app, session } = self;
+        app.run(|io| {
+            session.run(io, async |http, auth, _| {
+                msgraph_page_get(http, auth, link, max_page_size).await
+            })
+        })
+    }
+
+    /// Sends `body` as written to the resource at `segments` under the
+    /// mailbox owner with `method` ([`raw_request`]), returning what Graph
+    /// answered as it sent it: no key the client's model lacks is dropped
+    /// on the way out nor on the way back.
+    pub fn raw_send(
+        &mut self,
+        method: &str,
+        segments: &[&str],
+        body: &Value,
+    ) -> Result<Value, MsgraphSendError> {
+        let session = &self.session;
+        let send = raw_request(&session.http_auth, &session.user_id, method, segments, body)?;
+        Ok(self.raw::<Value>(send)?.response)
+    }
+
+    /// The resource at `segments` under the mailbox owner (`me` or
+    /// `users/<id>`), each segment percent-encoded, none naming the owner
+    /// itself, as Graph sent it.
+    pub fn raw_get(&mut self, segments: &[&str]) -> Result<Value, MsgraphSendError> {
+        let mut path = user_path(&self.session.user_id)?;
+
+        for segment in segments {
+            path.push('/');
+            path.push_str(&path_segment(segment)?);
+        }
+
+        let url = Url::parse(MSGRAPH_API_BASE).and_then(|base| base.join(&path))?;
+        let request = MsgraphRequest::get(&self.session.http_auth, url);
+        Ok(self.raw::<Value>(request)?.response)
     }
 }
 
-impl Deref for MsgraphClient {
-    type Target = MsgraphClientStd;
+/// The request sending `body` as written, with `method` (`PATCH`, else
+/// `POST`), to the resource at `segments` under the mailbox owner
+/// `user_id` (`me` or `users/<id>`), each segment percent-encoded, sending
+/// `http_auth`.
+fn raw_request(
+    http_auth: &SecretString,
+    user_id: &str,
+    method: &str,
+    segments: &[&str],
+    body: &Value,
+) -> Result<MsgraphRequest, MsgraphSendError> {
+    let mut path = user_path(user_id)?;
 
-    fn deref(&self) -> &Self::Target {
-        &self.inner
+    for segment in segments {
+        path.push('/');
+        path.push_str(&path_segment(segment)?);
+    }
+
+    let url = Url::parse(MSGRAPH_API_BASE).and_then(|base| base.join(&path))?;
+
+    match method {
+        "PATCH" => MsgraphRequest::patch_json(http_auth, url, body),
+        _ => MsgraphRequest::post_json(http_auth, url, body),
     }
 }
 
-impl DerefMut for MsgraphClient {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.inner
-    }
-}
-
-/// Opens the Graph client of the account.
-///
-/// Bails when the account declares no `[msgraph]` block.
-pub fn build_msgraph_client(
-    name: String,
-    mut account_config: AccountConfig,
-) -> Result<MsgraphClient> {
-    let msgraph_config = account_config
-        .msgraph
-        .take()
-        .ok_or_else(|| anyhow!("Microsoft Graph config is missing for account `{name}`"))?;
-
-    let token = msgraph_config.auth.token.get()?;
-    let options = MsgraphClientStdConnectOptions {
-        tls: msgraph_config.tls.into_tls(msgraph_config.alpn),
-        proxy: ProxyConfig::resolve(msgraph_config.proxy, &mut SecretResolver::new())?,
-        user_id: msgraph_config.user_id,
-    };
-    let inner = MsgraphClientStd::connect(token.expose_secret(), options)?;
-
-    Ok(MsgraphClient { inner })
-}
-
-/// The code of a Graph refusal in an error chain, as neverest reads it:
-/// Graph's `ErrorQuotaExceeded` or a 507 is `quota-exceeded`, a 429
-/// `rate-limited`, a 403 `permission-denied`.
-pub(crate) fn refusal_code(cause: &(dyn std::error::Error + 'static)) -> Option<ErrorCode> {
-    let MsgraphClientStdError::Send(send) = cause.downcast_ref::<MsgraphClientStdError>()? else {
-        return None;
-    };
-    let err = send.api()?;
-
-    match (err.status, err.code.as_str()) {
-        (_, "ErrorQuotaExceeded") | (507, _) => Some(ErrorCode::QuotaExceeded),
-        (429, _) => Some(ErrorCode::RateLimited),
-        (403, _) => Some(ErrorCode::PermissionDenied),
-        _ => None,
-    }
+/// The code of a Graph failure in an error chain, the one io-msgraph's
+/// binding gives a refused capability.
+pub(crate) fn refusal_code(cause: &(dyn Error + 'static)) -> Option<ErrorCode> {
+    let err = cause.downcast_ref::<MsgraphSendError>()?;
+    pim::code(MsgraphPimConfig::error_code(err))
 }
 
 /// The refusal of a Graph error in a chain, for the `msgraph` commands:
 /// the status, `error.code` and `error.message` of what Graph answered.
-pub(crate) fn refusal(cause: &(dyn std::error::Error + 'static)) -> Option<Refusal> {
-    let err = match cause.downcast_ref::<MsgraphClientStdError>() {
-        Some(MsgraphClientStdError::Send(err)) => err,
-        Some(_) => return None,
-        None => cause.downcast_ref::<MsgraphSendError>()?,
-    };
-    let err = err.api()?;
+pub(crate) fn refusal(cause: &(dyn Error + 'static)) -> Option<Refusal> {
+    let err = cause.downcast_ref::<MsgraphSendError>()?.api()?;
 
     Some(Refusal {
         status: Some(err.status),
@@ -107,59 +143,10 @@ pub(crate) fn refusal(cause: &(dyn std::error::Error + 'static)) -> Option<Refus
     })
 }
 
-impl MsgraphClient {
-    /// Sends `body` as written to the resource at `segments` under the
-    /// mailbox owner with `method` (`POST`, `PATCH`), returning what Graph
-    /// answered as it sent it: no key the client's model lacks is dropped
-    /// on the way out nor on the way back.
-    pub fn raw_send(
-        &mut self,
-        method: &str,
-        segments: &[&str],
-        body: &Value,
-    ) -> Result<Value, MsgraphClientStdError> {
-        let mut path = user_path(&self.user_id).map_err(MsgraphClientStdError::Send)?;
-
-        for segment in segments {
-            path.push('/');
-            path.push_str(&path_segment(segment).map_err(MsgraphClientStdError::Send)?);
-        }
-
-        let url = Url::parse(MSGRAPH_API_BASE)
-            .and_then(|base| base.join(&path))
-            .map_err(|err| MsgraphClientStdError::Send(err.into()))?;
-        let auth = self.auth.clone();
-        let send = match method {
-            "PATCH" => MsgraphSend::<Value>::patch_json(&auth, url, body),
-            _ => MsgraphSend::<Value>::post_json(&auth, url, body),
-        }
-        .map_err(MsgraphClientStdError::Send)?;
-        Ok(self.run(send)?.response)
-    }
-
-    /// The resource at `segments` under the mailbox owner (`me` or
-    /// `users/<id>`), each segment percent-encoded, none naming the owner
-    /// itself, as Graph sent it.
-    pub fn raw_get(&mut self, segments: &[&str]) -> Result<Value, MsgraphClientStdError> {
-        let mut path = user_path(&self.user_id).map_err(MsgraphClientStdError::Send)?;
-
-        for segment in segments {
-            path.push('/');
-            path.push_str(&path_segment(segment).map_err(MsgraphClientStdError::Send)?);
-        }
-
-        let url = Url::parse(MSGRAPH_API_BASE)
-            .and_then(|base| base.join(&path))
-            .map_err(|err| MsgraphClientStdError::Send(err.into()))?;
-        let auth = self.auth.clone();
-        Ok(self.run(MsgraphSend::<Value>::get(&auth, url))?.response)
-    }
-}
-
 /// The failure of a request naming one contact, coded `card-not-found`
 /// when Graph holds no such contact, its message Graph's: the specific
 /// commands code it as the unified ones do.
-pub(crate) fn contact_refusal(err: MsgraphClientStdError) -> anyhow::Error {
+pub(crate) fn contact_refusal(err: MsgraphSendError) -> anyhow::Error {
     match is_missing(&err) {
         true => coded_cause(err, ErrorCode::CardNotFound),
         false => err.into(),
@@ -169,59 +156,45 @@ pub(crate) fn contact_refusal(err: MsgraphClientStdError) -> anyhow::Error {
 /// The failure of a request naming one contact folder, coded
 /// `addressbook-not-found` when Graph holds no such folder, its message
 /// Graph's: the specific commands code it as the unified ones do.
-pub(crate) fn folder_refusal(err: MsgraphClientStdError) -> anyhow::Error {
+pub(crate) fn folder_refusal(err: MsgraphSendError) -> anyhow::Error {
     match is_missing(&err) {
         true => coded_cause(err, ErrorCode::AddressbookNotFound),
         false => err.into(),
     }
 }
 
-/// Whether Graph refused to create a folder because its parent holds one
-/// of that name already: `ErrorFolderExists`, answered on a 409.
-pub(crate) fn is_folder_taken(err: &MsgraphClientStdError) -> bool {
-    let MsgraphClientStdError::Send(send) = err else {
-        return false;
-    };
-
-    send.api()
-        .is_some_and(|err| err.code == "ErrorFolderExists")
-}
-
 /// Whether a request naming one contact or one folder found none: a 404,
 /// or the 400 Graph answers an id that cannot name one
 /// (`ErrorInvalidIdMalformed`).
-pub(crate) fn is_missing(err: &MsgraphClientStdError) -> bool {
-    let MsgraphClientStdError::Send(send) = err else {
-        return false;
-    };
-
-    send.api().is_some_and(|err| {
+pub(crate) fn is_missing(err: &MsgraphSendError) -> bool {
+    err.api().is_some_and(|err| {
         err.status == 404 || (err.status == 400 && err.code == "ErrorInvalidIdMalformed")
     })
 }
 
 #[cfg(test)]
 mod tests {
-    use io_msgraph::v1::client::MsgraphClientStd;
-    use pimalaya_cli::printer::CapturePrinter;
-    use serde_json::json;
+    use io_msgraph::v1::send::{MsgraphApiError, MsgraphSendError};
+    use pimalaya_cli::output::Paginated;
+    use secrecy::SecretString;
+    use serde_json::{Value, json};
 
     use crate::{
-        error::{self, ErrorCode},
+        error::{code::ErrorCode, report},
         msgraph::{
-            client::MsgraphClient,
-            contacts::{delete::MsgraphContactDeleteCommand, get::MsgraphContactGetCommand},
+            client::{contact_refusal, folder_refusal, raw_request},
+            contact_folders::render::MsgraphContactFoldersOutput,
+            contacts::{delta::MsgraphContactDeltaOutput, render::MsgraphContactsOutput},
         },
-        script::{self, Script},
     };
 
-    /// The client over a Graph server answering `status` with an error
-    /// envelope of `code`.
-    fn refusing(status: u16, code: &str) -> MsgraphClient {
+    /// Graph's refusal of a request with `status` and an error envelope of
+    /// `code`, as io-msgraph builds it.
+    fn refused(status: u16, code: &str) -> MsgraphSendError {
         let body = json!({"error": {"code": code, "message": "Refused"}}).to_string();
-        let (script, _) = Script::new([script::response(status, "application/json", &body)]);
-        let inner = MsgraphClientStd::new(script, "token", Default::default());
-        MsgraphClient { inner }
+        let mut err = MsgraphApiError::parse(status, [], body.as_bytes());
+        err.method = String::from("GET");
+        MsgraphSendError::Api(Box::new(err))
     }
 
     /// A specific command naming a contact Graph does not hold carries
@@ -229,179 +202,105 @@ mod tests {
     /// refusal keeps its own code.
     #[test]
     fn a_specific_command_on_a_missing_contact_is_coded() {
-        let printer = &mut CapturePrinter::default();
-        let id = String::from("AAMk");
         let missing = Some(ErrorCode::CardNotFound);
 
-        let get = MsgraphContactGetCommand {
-            contact_id: id.clone(),
-        };
-        let err = get
-            .execute(printer, refusing(404, "ErrorItemNotFound"))
-            .unwrap_err();
-        assert_eq!(error::code(&err), missing, "{err:#}");
+        let err = contact_refusal(refused(404, "ErrorItemNotFound"));
+        assert_eq!(report::code(&err), missing, "{err:#}");
         assert!(format!("{err:#}").contains("Refused"), "{err:#}");
 
-        let delete = |status, code| {
-            let delete = MsgraphContactDeleteCommand {
-                contact_id: id.clone(),
-            };
-            let err = delete
-                .execute(&mut CapturePrinter::default(), refusing(status, code))
-                .unwrap_err();
-            error::code(&err)
-        };
-        assert_eq!(delete(404, "ErrorItemNotFound"), missing);
-        assert_eq!(delete(400, "ErrorInvalidIdMalformed"), missing);
+        let code = |status, code| report::code(&contact_refusal(refused(status, code)));
+        assert_eq!(code(400, "ErrorInvalidIdMalformed"), missing);
         assert_eq!(
-            delete(403, "ErrorAccessDenied"),
+            code(403, "ErrorAccessDenied"),
             Some(ErrorCode::PermissionDenied)
         );
     }
 
-    /// Every specific command naming a contact folder Graph does not hold
+    /// A specific command naming a contact folder Graph does not hold
     /// carries `addressbook-not-found`, as `card list -k` does, Graph's
     /// message kept; another refusal keeps its own code.
     #[test]
     fn a_specific_command_on_a_missing_folder_is_coded() {
-        use clap::Parser;
-
-        use crate::msgraph::{
-            contact_folders::{
-                child_folders::MsgraphContactFolderChildFoldersCommand,
-                delete::MsgraphContactFolderDeleteCommand, get::MsgraphContactFolderGetCommand,
-                rename::MsgraphContactFolderRenameCommand,
-            },
-            contacts::{
-                create::MsgraphContactCreateCommand, delta::MsgraphContactDeltaCommand,
-                list::MsgraphContactListCommand,
-            },
-        };
-
-        let run = |line: &str, status, code| {
-            let args = line.split_whitespace();
-            let client = refusing(status, code);
-            let printer = &mut CapturePrinter::default();
-
-            let result = match line.split_whitespace().next().unwrap() {
-                "get" => MsgraphContactFolderGetCommand::parse_from(args).execute(printer, client),
-                "child-folders" => MsgraphContactFolderChildFoldersCommand::parse_from(args)
-                    .execute(printer, client),
-                "rename" => {
-                    MsgraphContactFolderRenameCommand::parse_from(args).execute(printer, client)
-                }
-                "delete" => {
-                    MsgraphContactFolderDeleteCommand::parse_from(args).execute(printer, client)
-                }
-                "list" => MsgraphContactListCommand::parse_from(args).execute(printer, client),
-                "create" => MsgraphContactCreateCommand::parse_from(args).execute(printer, client),
-                "delta" => MsgraphContactDeltaCommand::parse_from(args).execute(printer, client),
-                other => panic!("{other}"),
-            };
-
-            let err = result.unwrap_err();
-            assert!(format!("{err:#}").contains("Refused"), "{line}: {err:#}");
-            error::code(&err)
-        };
-
         let missing = Some(ErrorCode::AddressbookNotFound);
-        let lines = [
-            "get AAMk",
-            "child-folders AAMk",
-            "rename AAMk Work",
-            "delete AAMk",
-            "list -f AAMk",
-            "create -f AAMk {}",
-            "delta -f AAMk",
-        ];
 
-        for line in lines {
-            assert_eq!(run(line, 404, "ErrorItemNotFound"), missing, "{line}");
-            assert_eq!(run(line, 400, "ErrorInvalidIdMalformed"), missing, "{line}");
-            let denied = run(line, 403, "ErrorAccessDenied");
-            assert_eq!(denied, Some(ErrorCode::PermissionDenied), "{line}");
+        for (status, code) in [(404, "ErrorItemNotFound"), (400, "ErrorInvalidIdMalformed")] {
+            let err = folder_refusal(refused(status, code));
+            assert_eq!(report::code(&err), missing, "{code}: {err:#}");
+            assert!(format!("{err:#}").contains("Refused"), "{err:#}");
         }
+
+        let err = folder_refusal(refused(403, "ErrorAccessDenied"));
+        assert_eq!(report::code(&err), Some(ErrorCode::PermissionDenied));
     }
 
     /// A Graph listing lifts `@odata.nextLink` into `nextPage`, `null` on
-    /// the last page, and `--page-token` gets that link as it is, a link off
-    /// the Graph origin refused before anything is sent; the delta's
-    /// `@odata.deltaLink` ending a round stays as Graph sent it.
+    /// the last page; the delta's `@odata.deltaLink` ending a round stays
+    /// as Graph sent it.
     #[test]
     fn a_graph_listing_pages_by_next_page() {
-        use clap::Parser;
-        use serde_json::Value;
-
-        use crate::msgraph::{
-            contact_folders::{
-                child_folders::MsgraphContactFolderChildFoldersCommand,
-                list::MsgraphContactFolderListCommand,
-            },
-            contacts::{delta::MsgraphContactDeltaCommand, list::MsgraphContactListCommand},
-        };
-
         let link = "https://graph.microsoft.com/v1.0/me/contacts?$skip=1";
         let delta = "https://graph.microsoft.com/v1.0/me/contacts/delta?$deltatoken=d1";
+        let next_page = |next: Option<&str>| next.map(String::from);
 
-        let run = |args: &[&str], body: Value| {
-            let response = script::response(200, "application/json", &body.to_string());
-            let (script, requests) = Script::new([response]);
-            let client = MsgraphClient {
-                inner: MsgraphClientStd::new(script, "token", Default::default()),
+        let pages = |next: Option<&str>| {
+            let contacts = Paginated {
+                inner: MsgraphContactsOutput {
+                    contacts: Vec::new(),
+                },
+                next_page: next_page(next),
             };
-            let mut printer = CapturePrinter::default();
-
-            let result = match args[0] {
-                "list" => MsgraphContactListCommand::parse_from(args).execute(&mut printer, client),
-                "folders" => {
-                    MsgraphContactFolderListCommand::parse_from(args).execute(&mut printer, client)
-                }
-                "child-folders" => MsgraphContactFolderChildFoldersCommand::parse_from(args)
-                    .execute(&mut printer, client),
-                "delta" => {
-                    MsgraphContactDeltaCommand::parse_from(args).execute(&mut printer, client)
-                }
-                other => panic!("{other}"),
+            let folders = Paginated {
+                inner: MsgraphContactFoldersOutput {
+                    folders: Vec::new(),
+                },
+                next_page: next_page(next),
+            };
+            let changes = Paginated {
+                inner: MsgraphContactDeltaOutput {
+                    contacts: Vec::new(),
+                    delta_link: next.is_none().then(|| delta.to_owned()),
+                },
+                next_page: next_page(next),
             };
 
-            let requests = requests.lock().unwrap();
-            let request = requests
-                .first()
-                .map(|r| String::from_utf8_lossy(r).into_owned());
-            (result.map(|()| printer.into_single().unwrap()), request)
+            [
+                serde_json::to_value(contacts).unwrap(),
+                serde_json::to_value(folders).unwrap(),
+                serde_json::to_value(changes).unwrap(),
+            ]
         };
 
-        for first in [
-            &["list"][..],
-            &["folders"],
-            &["child-folders", "AAMk"],
-            &["delta"],
-        ] {
-            let (json, _) = run(first, json!({"value": [], "@odata.nextLink": link}));
-            let json = json.unwrap();
+        for json in pages(Some(link)) {
             assert_eq!(json["nextPage"], link, "{json}");
             assert!(json.get("@odata.nextLink").is_none(), "{json}");
-
-            let next = [first[0], "--page-token", link];
-            let (json, request) = run(&next, json!({"value": [], "@odata.deltaLink": delta}));
-            let json = json.unwrap();
-            let request = request.unwrap();
-            assert!(request.starts_with("GET /v1.0/me/contacts?"), "{request}");
-            assert_eq!(json["nextPage"], Value::Null, "{json}");
-
-            let off = [
-                first[0],
-                "--page-token",
-                "https://example.org/v1.0/me/contacts",
-            ];
-            let (result, request) = run(&off, json!({}));
-            assert!(result.is_err(), "{off:?}");
-            assert_eq!(request, None, "{off:?}");
         }
 
-        let (json, _) = run(&["delta"], json!({"value": [], "@odata.deltaLink": delta}));
-        let json = json.unwrap();
-        assert_eq!(json["@odata.deltaLink"], delta, "{json}");
-        assert_eq!(json["nextPage"], Value::Null, "{json}");
+        for json in pages(None) {
+            assert_eq!(json["nextPage"], Value::Null, "{json}");
+        }
+
+        let [_, _, changes] = pages(None);
+        assert_eq!(changes["@odata.deltaLink"], delta, "{changes}");
+    }
+
+    /// A contact create or update sends the JSON as written, a key
+    /// io-msgraph's model lacks included, to the resource its segments
+    /// name, each one percent-encoded.
+    #[test]
+    fn a_contact_write_sends_and_prints_the_json_as_written() {
+        let auth = SecretString::from("Bearer token");
+        let body = json!({"displayName": "Ada", "xUnmodeled": {"kept": true}});
+        let writes: [(&str, &[&str], &str); 2] = [
+            ("POST", &["contacts"], "/v1.0/me/contacts"),
+            ("PATCH", &["contacts", "AA/Mk"], "/v1.0/me/contacts/AA%2FMk"),
+        ];
+
+        for (method, segments, path) in writes {
+            let send = raw_request(&auth, "me", method, segments, &body).unwrap();
+            assert_eq!(send.request.method.to_string(), method);
+            assert_eq!(send.request.url.path(), path, "{method}");
+            let sent: Value = serde_json::from_slice(&send.request.body).unwrap();
+            assert_eq!(sent, body, "{method}");
+        }
     }
 }

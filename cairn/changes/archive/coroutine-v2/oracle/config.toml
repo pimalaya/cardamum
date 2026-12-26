@@ -1,0 +1,93 @@
+# The oracle's accounts, filled in by run.sh: @WORK@ the run's directory,
+# @USER@ the fresh server user, @PASS@ its password, the servers' URLs.
+
+[accounts.v]
+default = true
+vdir.root = "@WORK@/vdir"
+addressbook.default = "book"
+card.composer = "sed -i s/^FN:.*/FN:Composed/"
+
+[accounts.p]
+pimdir.root = "@WORK@/pimdir"
+
+[accounts.sj]
+addressbook.default = "b"
+jmap.server = "@STALWART@"
+jmap.auth.basic.username = "@USER@@pimalaya.org"
+jmap.auth.basic.password.raw = "@PASS@"
+
+[accounts.sjs]
+jmap.server = "jmap://@STALWART_HOSTPORT@"
+jmap.auth.basic.username = "@USER@@pimalaya.org"
+jmap.auth.basic.password.raw = "@PASS@"
+
+[accounts.sjsession]
+jmap.server = "@STALWART@/jmap/session"
+jmap.auth.basic.username = "@USER@@pimalaya.org"
+jmap.auth.basic.password.command = "printf %s '@PASS@'"
+
+[accounts.sjbad]
+jmap.server = "@STALWART@"
+jmap.auth.basic.username = "@USER@@pimalaya.org"
+jmap.auth.basic.password.raw = "wrong"
+
+[accounts.sd]
+addressbook.default = "default"
+carddav.server = "@STALWART@/dav/card"
+carddav.auth.basic.username = "@USER@@pimalaya.org"
+carddav.auth.basic.password.raw = "@PASS@"
+
+[accounts.sdhome]
+carddav.home = "@STALWART@/dav/card/@USER@@pimalaya.org/"
+carddav.auth.basic.username = "@USER@@pimalaya.org"
+carddav.auth.basic.password.raw = "@PASS@"
+
+[accounts.sdbare]
+carddav.server = "@STALWART@"
+carddav.auth.basic.username = "@USER@@pimalaya.org"
+carddav.auth.basic.password.raw = "@PASS@"
+
+[accounts.sdbad]
+carddav.server = "@STALWART@/dav/card"
+carddav.auth.basic.username = "@USER@@pimalaya.org"
+carddav.auth.basic.password.raw = "wrong"
+
+[accounts.rd]
+carddav.server = "@RADICALE@"
+carddav.auth.basic.username = "@USER@"
+carddav.auth.basic.password.raw = "@PASS@"
+
+[accounts.mg]
+msgraph.auth.token.raw = "oracle-graph-token"
+proxy.url = "@RESPONDER@"
+tls.cert = "@WORK@/ca.pem"
+
+[accounts.gp]
+addressbook.default = "g1"
+gpeople.auth.token.raw = "oracle-people-token"
+proxy.url = "@RESPONDER@"
+tls.cert = "@WORK@/ca.pem"
+
+[accounts.envproxy]
+msgraph.auth.token.raw = "oracle-graph-token"
+tls.cert = "@WORK@/ca.pem"
+
+[accounts.httpsproxy]
+msgraph.auth.token.raw = "oracle-graph-token"
+proxy.url = "https://127.0.0.1:1"
+tls.cert = "@WORK@/ca.pem"
+
+[accounts.credproxy]
+msgraph.auth.token.raw = "oracle-graph-token"
+proxy.url = "http://al%40ice:p%3Ass@127.0.0.1:@RESPONDER_PORT@"
+tls.cert = "@WORK@/ca.pem"
+
+[accounts.silenttls]
+jmap.server = "https://@SILENT@"
+jmap.auth.basic.username = "nobody"
+jmap.auth.basic.password.raw = "nothing"
+
+[accounts.silentplain]
+carddav.home = "http://@SILENT@/dav/"
+carddav.auth.basic.username = "nobody"
+carddav.auth.basic.password.raw = "nothing"

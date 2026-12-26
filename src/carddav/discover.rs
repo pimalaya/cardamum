@@ -7,6 +7,7 @@ use std::fmt;
 
 use anyhow::Result;
 use clap::Parser;
+use io_webdav::client::WebdavRun;
 use pimalaya_cli::{fields::Fields, printer::Printer, sanitize};
 use schemars::JsonSchema;
 use serde::Serialize;
@@ -26,14 +27,15 @@ use crate::carddav::client::CarddavClient;
 pub struct CarddavDiscoverCommand;
 
 impl CarddavDiscoverCommand {
-    pub fn execute(self, printer: &mut impl Printer, mut client: CarddavClient) -> Result<()> {
-        let server = client.base_url.to_string();
-        let principal = client
-            .current_user_principal()
+    pub fn execute(self, printer: &mut impl Printer, client: CarddavClient) -> Result<()> {
+        let CarddavClient { app, session } = client;
+        let server = session.base_url.to_string();
+        let principal = app
+            .webdav_current_user_principal(session)
             .ok()
             .map(|url| url.to_string());
-        let addressbook_home_set = client
-            .addressbook_home_set()
+        let addressbook_home_set = app
+            .carddav_addressbook_home_set(session)
             .ok()
             .map(|url| url.to_string());
 
@@ -73,7 +75,7 @@ impl fmt::Display for CarddavDiscoverOutput {
 
 #[cfg(test)]
 mod tests {
-    use super::CarddavDiscoverOutput;
+    use crate::carddav::discover::CarddavDiscoverOutput;
 
     /// The endpoints print as the family's fields, an unresolved one as
     /// such, the JSON keeping its keys.

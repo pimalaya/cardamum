@@ -4,8 +4,9 @@
 
 use anyhow::Result;
 use clap::Parser;
-use io_gpeople::v1::rest::contact_groups::{
-    GpeopleGroupField, list::GpeopleContactGroupsListParams,
+use io_gpeople::v1::{
+    client::GpeopleRun,
+    rest::contact_groups::{GpeopleGroupField, list::GpeopleContactGroupListParams},
 };
 use pimalaya_cli::{clap::args::PageTokenArg, output::Paginated, printer::Printer};
 
@@ -32,12 +33,17 @@ pub struct GpeopleContactGroupListCommand {
 }
 
 impl GpeopleContactGroupListCommand {
-    pub fn execute(self, printer: &mut impl Printer, mut client: GpeopleClient) -> Result<()> {
-        let params = GpeopleContactGroupsListParams {
+    /// The parameters of the page of contact groups the flags ask.
+    pub(crate) fn params(&self) -> GpeopleContactGroupListParams<'_> {
+        GpeopleContactGroupListParams {
             page_size: self.page_size,
             page_token: self.page_token.token.as_deref(),
             sync_token: self.sync_token.as_deref(),
-        };
+        }
+    }
+
+    pub fn execute(self, printer: &mut impl Printer, client: GpeopleClient) -> Result<()> {
+        let params = self.params();
         // NOTE: People returns a group's member count only when the mask
         // asks for it, and an absent count renders as 0, which reads as
         // an empty group rather than as a question never asked.
@@ -46,7 +52,9 @@ impl GpeopleContactGroupListCommand {
             GpeopleGroupField::GroupType,
             GpeopleGroupField::MemberCount,
         ];
-        let page = client.contact_groups_list(&fields, &params)?.response;
+        let page = client
+            .app
+            .gpeople_contact_group_list(client.session, &fields, &params)?;
 
         printer.out(Paginated {
             inner: GpeopleContactGroupsOutput {

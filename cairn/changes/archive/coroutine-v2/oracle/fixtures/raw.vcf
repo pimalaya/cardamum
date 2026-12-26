@@ -1,0 +1,6 @@
+BEGIN:VCARD
+VERSION:4.0
+UID:raw
+FN:Raw Card
+EMAIL:raw@example.org
+END:VCARD

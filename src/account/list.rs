@@ -12,7 +12,6 @@ use pimalaya_cli::{
     account::{AccountListOutput, AccountRow},
     printer::Printer,
 };
-use pimalaya_config::toml::TomlConfig;
 
 use crate::{
     backend::is_built,

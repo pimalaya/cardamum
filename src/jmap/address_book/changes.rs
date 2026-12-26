@@ -5,7 +5,7 @@
 
 use anyhow::Result;
 use clap::Parser;
-use io_jmap::rfc9610::address_book::changes::JmapAddressBookChangesOptions;
+use io_jmap::{client::JmapRun, rfc9610::address_book::changes::JmapAddressBookChangesOptions};
 use pimalaya_cli::printer::Printer;
 
 use crate::jmap::{client::JmapClient, render::JmapChangesOutput};
@@ -22,9 +22,12 @@ pub struct JmapAddressBookChangesCommand {
 }
 
 impl JmapAddressBookChangesCommand {
-    pub fn execute(self, printer: &mut impl Printer, mut client: JmapClient) -> Result<()> {
-        let out = client
-            .address_book_changes(self.since_state, JmapAddressBookChangesOptions::default())?;
+    pub fn execute(self, printer: &mut impl Printer, client: JmapClient) -> Result<()> {
+        let out = client.app.jmap_address_book_changes(
+            client.state,
+            self.since_state,
+            JmapAddressBookChangesOptions::default(),
+        )?;
 
         printer.out(JmapChangesOutput {
             created: out.created,

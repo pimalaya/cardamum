@@ -12,8 +12,16 @@ use std::{
     path::Path,
     process::{Command, Output, Stdio},
 };
+#[cfg(feature = "jmap")]
+use std::{
+    io::{BufRead, BufReader, Write},
+    net::{SocketAddr, TcpListener},
+    thread,
+};
 
 use serde_json::Value;
+#[cfg(feature = "jmap")]
+use serde_json::json;
 use tempfile::TempDir;
 
 /// Runs the binary under `--json` with `args` over the configuration
@@ -164,7 +172,14 @@ fn account_check_reports_a_backend_left_out_as_failed() {
     let home = TempDir::new().unwrap();
 
     let output = run(home.path(), GPEOPLE, &["account", "check"]);
-    let json = printed(&output, 3);
+    assert_eq!(output.status.code(), Some(3));
+    let lines = serde_json::Deserializer::from_slice(&output.stdout).into_iter::<Value>();
+    let lines: Vec<Value> = lines.map(Result::unwrap).collect();
+    let [event, json] = &lines[..] else {
+        panic!("not an event and a result: {lines:?}");
+    };
+    assert_eq!(event["event"], "backend-checked", "{event}");
+    assert_eq!(event["code"], "backend-not-built", "{event}");
     assert_eq!(
         json["accounts"][0]["backends"][0]["backend"], "gpeople",
         "{json}"
@@ -181,18 +196,16 @@ fn account_check_reports_a_backend_left_out_as_failed() {
 #[cfg(all(feature = "vdir", not(feature = "gpeople")))]
 #[test]
 fn account_list_names_a_backend_left_out_apart() {
+    use serde_json::json;
+
     let home = TempDir::new().unwrap();
     let toml = format!("{GPEOPLE}vdir.root = \"/nonexistent\"\n");
 
     let output = run(home.path(), &toml, &["account", "list"]);
     let json = printed(&output, 0);
     let account = &json["accounts"][0];
-    assert_eq!(account["backends"], serde_json::json!(["vdir"]), "{json}");
-    assert_eq!(
-        account["notBuilt"],
-        serde_json::json!(["gpeople"]),
-        "{json}"
-    );
+    assert_eq!(account["backends"], json!(["vdir"]), "{json}");
+    assert_eq!(account["notBuilt"], json!(["gpeople"]), "{json}");
 
     let config = home.path().join("config.toml");
     let output = Command::new(env!("CARGO_BIN_EXE_cardamum"))
@@ -239,5 +252,66 @@ fn auto_never_skips_a_backend_left_out() {
     let args = ["--backend", "carddav", "account", "capability"];
     let output = run(home.path(), toml, &args);
     let json = printed(&output, 0);
-    assert_eq!(json["capabilities"][0]["backend"], "carddav", "{json}");
+    assert_eq!(json["capabilities"][0]["backends"][0], "carddav", "{json}");
+}
+
+/// Serves a JMAP session naming an API nothing listens on, whatever the
+/// request, and returns its address.
+#[cfg(feature = "jmap")]
+fn jmap_session_without_api() -> SocketAddr {
+    let api = "http://127.0.0.1:1/";
+    let session = json!({
+        "username": "alice",
+        "accounts": {},
+        "primaryAccounts": { "urn:ietf:params:jmap:contacts": "A" },
+        "capabilities": { "urn:ietf:params:jmap:core": {} },
+        "apiUrl": api,
+        "downloadUrl": api,
+        "uploadUrl": api,
+        "eventSourceUrl": api,
+        "state": "0",
+    });
+    let session = session.to_string();
+    let answer = format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{session}",
+        session.len()
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let head = BufReader::new(&stream).lines().map_while(Result::ok);
+            head.take_while(|line| !line.is_empty()).for_each(drop);
+            let _ = stream.write_all(answer.as_bytes());
+        }
+    });
+
+    addr
+}
+
+/// A JMAP session naming an API out of reach fails the check, as it fails
+/// every command.
+#[cfg(feature = "jmap")]
+#[test]
+fn account_check_fails_on_a_jmap_api_out_of_reach() {
+    let home = TempDir::new().unwrap();
+    let toml = format!(
+        "[accounts.a]\ndefault = true\n\
+         jmap.server = \"http://{}/session\"\n\
+         jmap.auth.bearer.token.raw = \"x\"\n",
+        jmap_session_without_api()
+    );
+
+    let output = run(home.path(), &toml, &["account", "check"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(3), "{stdout}");
+
+    let report: Value = serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
+    let row = &report["accounts"][0]["backends"][0];
+    assert_eq!(row["ok"], false, "{report}");
+    assert!(
+        row["error"].as_str().unwrap().contains("127.0.0.1:1"),
+        "{report}"
+    );
 }

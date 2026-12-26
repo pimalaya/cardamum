@@ -12,7 +12,7 @@ use schemars::JsonSchema;
 use serde::Serialize;
 
 use crate::{
-    pimdir::{backend::PimdirBackend, index::PimdirCardCoverage},
+    pimdir::{client::PimdirClient, index::PimdirCardCoverage},
     shared::query::parse_query,
 };
 
@@ -38,9 +38,9 @@ pub struct PimdirCountCommand {
 }
 
 impl PimdirCountCommand {
-    pub fn execute(self, printer: &mut impl Printer, backend: &PimdirBackend) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, client: &PimdirClient) -> Result<()> {
         let query = parse_query(&self.query, printer.is_json())?;
-        let (count, coverage) = backend.count_cards(query, self.addressbook.as_deref())?;
+        let (count, coverage) = client.count_cards(query, self.addressbook.as_deref())?;
         printer.out(PimdirCountOutput { count, coverage })
     }
 }

@@ -6,6 +6,46 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## [Unreleased]
 
+### Added
+
+- Added a warning when the `.well-known/carddav` probe of a bare `carddav.server` moves the DAV root to another origin, which then receives the credential: the warning names both origins.
+
+### Changed
+
+- Changed the minimum Rust version to 1.92.
+- Changed every network backend (CardDAV, JMAP, Microsoft Graph, Google People) to wait one minute at most for the connect, the TLS handshake, each read and each write, each socket operation its own budget. A read or a write already waited a minute; a connect slower than that now fails.
+- Changed CardDAV, JMAP, Microsoft Graph and Google People to send a read (`GET`, `PROPFIND`, `REPORT`) again once, on a new connection, when the reused connection it went out on closed before any answer. A write (`PUT`, `DELETE`, `PROPPATCH`, `MKCOL`, `POST`, `PATCH`) is never sent twice, its first attempt possibly landed: it fails with the network error, where CardDAV sent it again.
+- Changed JMAP, Microsoft Graph and Google People, in a REPL or MCP session, to open another connection when the server closed the idle one, writes included, where the command failed.
+- Changed JMAP to send each request to the origin the session names for it (`apiUrl`, `uploadUrl`, `downloadUrl`, RFC 8620 section 2), keeping one connection per origin, and to refuse a session read over `https` naming another scheme. A server naming a host Cardamum cannot reach (a container's own name) now fails with a network error.
+- Changed Microsoft Graph, Google People and a CardDAV `home` to connect at their first request rather than when their client is built, so in a REPL or MCP session an offline account fails its first command instead of the session's start.
+- Changed the redirects a CardDAV discovery or a JMAP session discovery reads to 301, 302, 303, 307 and 308 alone, and the refused CardDAV redirect to read `WebDAV server returned unexpected redirect to <url>`.
+- Changed the errors of the backend libraries to read as their chain, one level per message, the causes in `sources`, and a vdir filesystem failure to read `Vdir filesystem request on <path> failed`, its cause in io-fs's words (`Permission denied on path` for `Permission denied (os error 13)`). A refused connection reads `HTTP send failed: cannot connect`, then `connect <address>` (or `connect socks5 proxy <address>`, `connect http proxy <address>`) further down the chain, where it began with that address. Exit statuses are unchanged, and codes but three: a JMAP session read refused with 403, 429 or 507 is coded `permission-denied`, `rate-limited` or `quota-exceeded`, a pimdir store whose address books cannot be listed the code of its SQLite failure, each `null` before, and a CardDAV refusal naming a quota beside the invalid vCard `quota-exceeded`.
+- Changed the ALPN identifiers of each HTTP backend to be offered under native-tls too, where only rustls offered them.
+- Changed the vdir backend to flush each file it writes and its directory before reporting the write done, staging it on a temporary file named at random that is never replaced.
+- Changed the `rustls-ring`, `rustls-aws`, `native-tls` and `vendored` features to enable io-net-std's alone, the io-* crates declaring no TLS feature any more, and only when a network backend is built: a build without one builds no network host.
+- Changed a build without a network backend (`--no-default-features --features rustls-ring,vdir` or `pimdir`) to read the account's `tls` and `proxy` tables as any build does, where it loaded them unread: a malformed one (`tls.client.cert` without its `key`, an unknown key) is now refused there too.
+- Changed every backend to run its library's commands on io-free's app catalogue, over the std host of each domain: the network backends on io-net-std, which decides each connection's proxy and TLS, vdir on io-fs-std and io-random-std, and the configuration loading and the secret commands on a bootstrap catalogue before any backend connects. pimalaya-stream and io-proxy are no longer dependencies.
+- Changed the `tls` and `proxy` tables to pimalaya-config's, read with the same keys, and a `proxy.username` and `proxy.password` that could never authenticate, SOCKS5 credentials outside 1 to 255 octets or an HTTP username holding a colon, to be refused before connecting where the connection to the proxy failed.
+- Changed the unified commands to run on io-pim's endpoints over the backends of the new io-pim-backends crate, each protocol's logic moved to its library (internal, no other visible change).
+- **BREAKING**: Changed `account check` to print a `backend-checked` event as soon as each backend is checked (`{"event": "backend-checked", account, backend, ok, code, error, tls}`, one JSON line each under `--json`, `Checking <backend>… OK` on a terminal), then the result, whose text is now a count, `<answered>/<total> backends of <account> answered`, followed by each failed backend and why. The JSON result is unchanged.
+- **BREAKING**: Changed `account capability` to name `backends`, a list, in place of `backend`: the one backend the unified commands run on, or an empty list when the account configures none that `--backend` allows.
+- Changed the capability details (`account capability`, the `Backends:` footer of `--help` and the refusals quoting them) to short reasons of 50 characters at most.
+- Changed `--help` and `account capability`, in a build leaving backends out, to name the backends it carries alone.
+- Changed a REPL or MCP session to load the account once, run a password or token command once and connect each backend once for the unified commands and once for the raw ones, as long as its commands succeed, where every raw command did it all again. A failed command forgets the account, its secrets and the connections of the raw commands, so a corrected configuration is still picked up without a restart; a file changed while every command succeeds is not.
+- Changed a CardDAV `auth.basic.username` holding a colon to be refused before connecting, the Basic credentials unable to carry it (RFC 7617 section 2).
+- Changed `account check` to list the address books of a JMAP account after opening its session: the commands follow the API host the session names, so one out of reach failed every command while the check answered OK.
+
+### Fixed
+
+- Fixed a JMAP request the server refuses with a 507 having no error code: it is `quota-exceeded`.
+- Fixed a proxy URL's username and password being sent percent-encoded, so `al%40ice` now authenticates as `al@ice`, and `http://proxy:80` reaching port 8080 where it names port 80.
+
+### Security
+
+- Fixed a proxy named `https://`, in `proxy.url` or in a proxy environment variable, being reached as a plain HTTP proxy, its `Proxy-Authorization` sent in clear: Cardamum speaks no TLS to a proxy, so such a URL is now refused. A proxy speaking plain HTTP is named `http://`.
+- Fixed a connection taking its proxy from the environment skipping a first proxy variable (`all_proxy` before `https_proxy`, lowercase before uppercase) that is not a proxy URL, going on to the next variable and finally connecting directly: the connection now fails naming the variable.
+- Fixed proxy credentials that could never authenticate being sent anyway, a SOCKS5 username without a password sending an empty password: they are now refused before connecting.
+
 ## [1.0.0] - 2026-11-26
 
 Cardamum 1 is the first stable release: a low-level CLI over a unified contacts API, the same commands on CardDAV, JMAP, Microsoft Graph, Google People, vdir and pimdir, the protocol-specific ones beside them, plain text for a glance and `--json` for scripts, frontends and AI agents. The offline side is the pimdir store Neverest syncs, which Cardamum reads and queues its writes into, and card editing is left to a composer such as tcard.

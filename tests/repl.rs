@@ -13,7 +13,7 @@ use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
     path::Path,
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
 };
 
 use serde_json::Value;
@@ -42,7 +42,7 @@ fn account() -> TempDir {
 
 /// The binary started with `flags` and `repl` over the account in `home`,
 /// its three streams piped.
-fn spawn(home: &Path, flags: &[&str]) -> std::process::Child {
+fn spawn(home: &Path, flags: &[&str]) -> Child {
     Command::new(env!("CARGO_BIN_EXE_cardamum"))
         .arg("-c")
         .arg(home.join("config.toml"))

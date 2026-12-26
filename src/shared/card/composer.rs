@@ -14,7 +14,7 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
-    process::{ExitStatus, Stdio},
+    process::{Command, ExitStatus, Stdio},
 };
 
 use anyhow::{Context, Error, Result, anyhow, bail};
@@ -22,10 +22,10 @@ use log::{debug, info};
 use pimalaya_cli::{
     error::CodedError, file::private_options, printer::Printer, prompt, session, shell::quote,
 };
-use pimalaya_config::command::{self, CommandConfig};
+use pimalaya_config::command::CommandConfig;
 
 use crate::{
-    error::ErrorCode,
+    error::code::ErrorCode,
     shared::{card::vcard::check, uuid::uuid_v4},
 };
 
@@ -131,19 +131,23 @@ impl CardComposer {
 
     /// Spawns the composer on `path`, inheriting every stream.
     fn spawn(&self, path: &Path) -> Result<ExitStatus> {
-        let mut command = match &self.command {
+        let (argv, appended) = match &self.command {
             // NOTE: a shell invoked as `sh -c <line> <path>` binds the path
             // to `$0` rather than passing it on, so a shell composer takes
             // it interpolated into the line instead.
             CommandConfig::Shell(line) => {
-                command::shell(&format!("{line} {}", quote(&path.to_string_lossy())))
+                let line = format!("{line} {}", quote(&path.to_string_lossy()));
+                (CommandConfig::Shell(line).argv(), None)
             }
-            CommandConfig::Argv { .. } => {
-                let mut command = self.command.to_command();
-                command.arg(path);
-                command
-            }
+            CommandConfig::Argv { .. } => (self.command.argv(), Some(path)),
         };
+
+        let Some((program, args)) = argv.split_first() else {
+            bail!("Cannot spawn composer: its command is empty");
+        };
+
+        let mut command = Command::new(program);
+        command.args(args).args(appended);
 
         info!("spawning the composer on {path:?}");
 
@@ -216,7 +220,9 @@ fn seed_file(path: &Path, seed: &[u8]) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::seed_file;
+    use std::fs;
+
+    use crate::shared::card::composer::seed_file;
 
     /// The file a composer is handed is its owner's alone, and one planted
     /// at its path, a symbolic link included, is not written through.
@@ -228,15 +234,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("card.vcf");
         seed_file(&path, b"BEGIN:VCARD\r\n").unwrap();
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        let mode = fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
-        assert_eq!(std::fs::read(&path).unwrap(), b"BEGIN:VCARD\r\n");
+        assert_eq!(fs::read(&path).unwrap(), b"BEGIN:VCARD\r\n");
 
         let target = dir.path().join("target");
-        std::fs::write(&target, b"kept").unwrap();
+        fs::write(&target, b"kept").unwrap();
         let link = dir.path().join("link.vcf");
         symlink(&target, &link).unwrap();
         assert!(seed_file(&link, b"seed").is_err());
-        assert_eq!(std::fs::read(&target).unwrap(), b"kept");
+        assert_eq!(fs::read(&target).unwrap(), b"kept");
     }
 }

@@ -4,7 +4,7 @@ description = "CLI to manage contacts"
 version = "1.0.0"
 authors = ["Clément DOUIN (soywod) <clement.douin@posteo.net>"]
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.92"
 license = "MIT OR Apache-2.0"
 categories = ["command-line-utilities"]
 keywords = ["cli", "contact", "carddav", "jmap", "vdir"]
@@ -17,16 +17,16 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 default = ["rustls-ring", "carddav", "jmap", "msgraph", "gpeople", "vdir", "pimdir", "vendored"]
-native-tls = ["pimalaya-stream/native-tls", "io-webdav?/native-tls", "io-jmap?/native-tls", "io-msgraph?/native-tls", "io-gpeople?/native-tls"]
-rustls-aws = ["pimalaya-stream/rustls-aws", "io-webdav?/rustls-aws", "io-jmap?/rustls-aws", "io-msgraph?/rustls-aws", "io-gpeople?/rustls-aws"]
-rustls-ring = ["pimalaya-stream/rustls-ring", "io-webdav?/rustls-ring", "io-jmap?/rustls-ring", "io-msgraph?/rustls-ring", "io-gpeople?/rustls-ring"]
-carddav = ["dep:io-webdav", "dep:io-pimdir", "dep:ariadne", "io-pimdir/contact"]
-jmap = ["dep:io-jmap", "dep:blake3", "vcard-rs/jscontact", "dep:io-pimdir", "dep:ariadne", "io-pimdir/contact"]
-msgraph = ["dep:io-msgraph", "io-msgraph/vcard", "dep:io-pimdir", "dep:ariadne", "io-pimdir/contact"]
-gpeople = ["dep:io-gpeople", "io-gpeople/vcard", "dep:io-pimdir", "dep:ariadne", "io-pimdir/contact"]
-vdir = ["dep:io-vdir", "dep:io-pimdir", "dep:ariadne", "io-pimdir/contact"]
-pimdir = ["dep:io-pimdir", "dep:ariadne", "io-pimdir/client", "io-pimdir/contact", "io-pimdir/search"]
-vendored = ["pimalaya-stream/vendored", "io-webdav?/vendored", "io-jmap?/vendored", "io-msgraph?/vendored", "io-gpeople?/vendored", "io-pimdir?/vendored"]
+native-tls = ["io-net-std?/native-tls"]
+rustls-aws = ["io-net-std?/rustls-aws"]
+rustls-ring = ["io-net-std?/rustls-ring"]
+carddav = ["dep:io-webdav", "io-pim-backends/carddav", "io-webdav/pim", "dep:io-http", "dep:io-net", "dep:io-net-std", "dep:io-random-std", "pimalaya-config/net-std", "dep:io-pimdir", "dep:ariadne", "io-pimdir/contact"]
+jmap = ["dep:io-jmap", "io-pim-backends/jmap", "io-jmap/pim", "io-jmap/vcard", "dep:io-http", "dep:io-net", "dep:io-net-std", "pimalaya-config/net-std", "dep:io-pimdir", "dep:ariadne", "io-pimdir/contact"]
+msgraph = ["dep:io-msgraph", "io-pim-backends/msgraph", "io-msgraph/pim", "io-msgraph/vcard", "dep:io-http", "dep:io-net", "dep:io-net-std", "pimalaya-config/net-std", "dep:io-pimdir", "dep:ariadne", "io-pimdir/contact"]
+gpeople = ["dep:io-gpeople", "io-pim-backends/gpeople", "io-gpeople/pim", "dep:io-http", "dep:io-net", "dep:io-net-std", "pimalaya-config/net-std", "dep:io-pimdir", "dep:ariadne", "io-pimdir/contact"]
+vdir = ["dep:io-vdir", "io-pim-backends/vdir", "io-vdir/pim", "dep:io-random-std", "dep:io-pimdir", "dep:ariadne", "io-pimdir/contact"]
+pimdir = ["dep:io-pimdir", "io-pim-backends/pimdir", "dep:ariadne", "io-pimdir/client", "io-pimdir/pim", "io-pimdir/contact", "io-pimdir/search"]
+vendored = ["io-net-std?/vendored", "io-pimdir?/vendored"]
 
 [profile.release]
 lto = "fat"
@@ -38,8 +38,10 @@ panic = "abort"
 pimalaya-cli = { version = "0.8.1", default-features = false, features = ["build"] }
 
 [dev-dependencies]
-io-oauth = { version = "0.8", default-features = false, features = ["std", "jwt-bearer", "rustls-ring"] }
+io-net-std = { version = "0.1", default-features = false }
+io-oauth = { version = "0.8", default-features = false, features = ["client", "std", "jwt-bearer"] }
 io-pimdir = { version = "1.0.0", default-features = false, features = ["indexer"] }
+io-time-std = { version = "0.1", default-features = false }
 rusqlite = { version = "0.43", default-features = false }
 tempfile = { version = "3", default-features = false }
 toml = { version = "1.1", default-features = false, features = ["parse", "serde"] }
@@ -48,21 +50,29 @@ toml = { version = "1.1", default-features = false, features = ["parse", "serde"
 anyhow = { version = "1", default-features = false, features = ["std"] }
 ariadne = { version = "0.6", default-features = false, optional = true }
 base64-codec = { version = "0.1", default-features = false, features = ["alloc"] }
-blake3 = { version = "1", default-features = false, optional = true }
 clap = { version = "4.4", default-features = false, features = ["derive", "error-context", "help", "std", "suggestions", "usage"] }
 getrandom = { version = "0.4", default-features = false }
 idna_adapter = { version = "=1.0.0", default-features = false }
-io-http = { version = "0.9", default-features = false }
-io-jmap = { version = "0.11.1", default-features = false, features = ["std"], optional = true }
-io-msgraph = { version = "0.11.1", default-features = false, features = ["std"], optional = true }
-io-gpeople = { version = "0.9.1", default-features = false, features = ["std"], optional = true }
+io-env-std = { version = "0.1", default-features = false }
+io-free = { version = "0.1", default-features = false }
+io-fs = { version = "0.1", default-features = false }
+io-fs-std = { version = "0.1", default-features = false }
+io-http = { version = "0.9", default-features = false, features = ["client"], optional = true }
+io-jmap = { version = "0.11.1", default-features = false, features = ["client"], optional = true }
+io-msgraph = { version = "0.11.1", default-features = false, features = ["client"], optional = true }
+io-gpeople = { version = "0.9.1", default-features = false, features = ["client"], optional = true }
+io-net = { version = "0.1", default-features = false, optional = true }
+io-net-std = { version = "0.1", default-features = false, optional = true }
+io-pim = { version = "0.1", default-features = false }
+io-pim-backends = { version = "0.1", default-features = false }
 io-pimdir = { version = "1.0.0", default-features = false, optional = true }
+io-process-std = { version = "0.1", default-features = false }
+io-random-std = { version = "0.1", default-features = false, optional = true }
 io-vdir = { version = "0.3", default-features = false, features = ["client", "serde"], optional = true }
-io-webdav = { version = "0.14.0", default-features = false, features = ["std"], optional = true }
+io-webdav = { version = "0.14.0", default-features = false, features = ["client"], optional = true }
 log = { version = "0.4", default-features = false }
 pimalaya-cli = { version = "0.8.1", default-features = false, features = ["mcp", "prompt", "repl", "terminal"] }
-pimalaya-config = { version = "0.6.0", default-features = false, features = ["toml", "secret"] }
-pimalaya-stream = { version = "0.4.1", default-features = false, features = ["std"] }
+pimalaya-config = { version = "0.6.0", default-features = false, features = ["net", "toml"] }
 schemars = { version = "1", default-features = false, features = ["derive", "std"] }
 secrecy = { version = "0.10", default-features = false }
 serde = { version = "1", default-features = false, features = ["derive", "std"] }
@@ -70,3 +80,34 @@ serde_json = { version = "1", default-features = false, features = ["std"] }
 simd-cpu = { version = "0.1", default-features = false, features = ["std"] }
 url = { version = "2.5", default-features = false }
 vcard-rs = { version = "0.6.1", default-features = false, features = ["parser", "quoted-printable", "encoding"] }
+
+[patch.crates-io]
+base64-codec = { git = "https://github.com/pimalaya/base64-codec", branch = "master" }
+io-env = { git = "https://github.com/pimalaya/io-env", branch = "master" }
+io-env-std = { git = "https://github.com/pimalaya/io-env-std", branch = "master" }
+io-free = { git = "https://github.com/pimalaya/io-free", branch = "master" }
+io-fs = { git = "https://github.com/pimalaya/io-fs", branch = "master" }
+io-fs-std = { git = "https://github.com/pimalaya/io-fs-std", branch = "master" }
+io-gpeople = { git = "https://github.com/pimalaya/io-gpeople", branch = "master" }
+io-http = { git = "https://github.com/pimalaya/io-http", branch = "master" }
+io-jmap = { git = "https://github.com/pimalaya/io-jmap", branch = "master" }
+io-msgraph = { git = "https://github.com/pimalaya/io-msgraph", branch = "master" }
+io-net = { git = "https://github.com/pimalaya/io-net", branch = "master" }
+io-net-std = { git = "https://github.com/pimalaya/io-net-std", branch = "master" }
+io-notify = { git = "https://github.com/pimalaya/io-notify", branch = "master" }
+io-oauth = { git = "https://github.com/pimalaya/io-oauth", branch = "master" }
+io-pim = { git = "https://github.com/pimalaya/io-pim", branch = "master" }
+io-pim-backends = { git = "https://github.com/pimalaya/io-pim-backends", branch = "master" }
+io-pimdir = { git = "https://github.com/pimalaya/io-pimdir", branch = "master" }
+io-process = { git = "https://github.com/pimalaya/io-process", branch = "master" }
+io-process-std = { git = "https://github.com/pimalaya/io-process-std", branch = "master" }
+io-random = { git = "https://github.com/pimalaya/io-random", branch = "master" }
+io-random-std = { git = "https://github.com/pimalaya/io-random-std", branch = "master" }
+io-sasl = { git = "https://github.com/pimalaya/io-sasl", branch = "master" }
+io-socks = { git = "https://github.com/pimalaya/io-socks", branch = "master" }
+io-time = { git = "https://github.com/pimalaya/io-time", branch = "master" }
+io-time-std = { git = "https://github.com/pimalaya/io-time-std", branch = "master" }
+io-vdir = { git = "https://github.com/pimalaya/io-vdir", branch = "master" }
+io-webdav = { git = "https://github.com/pimalaya/io-webdav", branch = "master" }
+pimalaya-cli = { git = "https://github.com/pimalaya/cli", branch = "master" }
+pimalaya-config = { git = "https://github.com/pimalaya/config", branch = "master" }

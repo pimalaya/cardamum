@@ -1,170 +1,2277 @@
 //! # Pimdir client
 //!
-//! Wraps the reader and producer roles of [`io_pimdir`], the two Cardamum
-//! takes over a store it does not own.
-
-use std::{fmt, path::PathBuf};
+//! What a `pimdir` command runs on: io-pimdir's [`PimdirPimSession`] of the
+//! account's pimdir backend, opened by the session of the run
+//! (`crate::session`) and lent for one command. It reads what no
+//! capability serves: what the store holds, and the rows of its queue,
+//! those the unified commands staged and those its owner parked.
+//!
+//! Cancelling a row is the owner's write, the one role taken here beside
+//! the reader's, entered and released inside the call.
 
 use anyhow::{Error, Result, anyhow};
+use io_pim::capability::PimDomain;
 use io_pimdir::{
-    client::{PimdirError, producer::PimdirProducer, reader::PimdirReader},
-    sql::FORMAT_VERSION,
-    version::PimdirFormatRefusal,
+    client::{
+        PimdirError, PimdirStore,
+        pim::{PimdirItemDomain::Contact, PimdirPimSession, SCAN_BATCH},
+        producer::{PimdirActionStatus, PimdirPendingAction},
+        reader::PimdirCollection,
+    },
+    codec::{
+        PimdirAction, PimdirActionHandle, PimdirPayloadOutcome, PimdirStoreIdentity,
+        action_from_payload, payload_outcome,
+    },
+    summary::{PimdirSummary, contact},
 };
 use pimalaya_cli::error::CodedError;
 
-use crate::{config::PimdirConfig, error::ErrorCode, pimdir::backend::CARD_KIND};
+use crate::{
+    error::{code::ErrorCode, item::ItemError},
+    pimdir::{
+        error::{failure, refusal},
+        queue::list::PimdirQueueRow,
+        status::{
+            PimdirAddressbookStatus, PimdirParkedStatus, PimdirRefusedStatus, PimdirStatusOutput,
+        },
+    },
+};
 
-/// The process name each staged action records (pimdir STORAGE §15.1).
-///
-/// Diagnostic only: it says who asked, never who applies.
-const PRODUCER: &str = "cardamum";
-
-/// The name a refusal of the store gives this program.
-const PROGRAM: &str = "cardamum";
-
-/// Live pimdir client: a lock-free reader over the store, its blob tree
-/// read through [`PimdirReader::blobs`].
-///
-/// A write opens a producer of its own and drops it, so this handle never
-/// holds anything a sync has to wait on.
-pub struct PimdirClient {
-    pub(crate) reader: PimdirReader,
-    /// The store root, which a producer and the search index are opened
-    /// against.
-    pub(crate) root: PathBuf,
-    /// The account grouping the collections read, `None` in a store
-    /// grouping none.
-    pub(crate) account: Option<String>,
+/// The pimdir client every command runs against.
+pub struct PimdirClient<'a> {
+    /// The store opened, its reader folding the pending queue over the
+    /// rows (pimdir STORAGE §15.4), so a staged write reads back.
+    pub session: &'a PimdirPimSession,
 }
 
-impl PimdirClient {
-    /// Opens the pimdir store at the configured root to read.
+impl PimdirClient<'_> {
+    /// Fails unless a producer of the store can stage, so a staging lock or
+    /// a write lock out of reach fails here rather than on a first write.
     ///
-    /// A reader creates and migrates nothing, the schema being the
-    /// owner's to write, so a root holding no store fails here, and so
-    /// does a store at another version or missing part of its schema,
-    /// each with its code (see [`refusal`]). Its reads fold the pending
-    /// queue over the committed rows (STORAGE §15.4), so a staged card
-    /// reads back.
+    /// The probe takes and releases both locks without waiting on a
+    /// collector and writes nothing into the store.
+    pub fn probe(&self) -> Result<()> {
+        let producer = self.session.producer(PimDomain::Contact).map_err(failure)?;
+        let probed = producer.probe();
+        probed.map_err(|err| refusal(err, "Probe the pimdir store as a producer"))
+    }
+
+    /// The address book collections of the account.
+    fn collections(&self) -> Result<Vec<PimdirCollection>> {
+        self.session
+            .collections(PimDomain::Contact)
+            .map_err(failure)
+    }
+
+    /// How many live cards `collection` holds, and how many of those have
+    /// a local body.
+    fn count_bodies(&self, collection: &str) -> Result<(usize, usize)> {
+        let reader = &self.session.reader;
+        let (mut total, mut hydrated) = (0, 0);
+        let mut cursor: Option<(String, i64)> = None;
+
+        loop {
+            let after = cursor.as_ref().map(|(key, seq)| (key.as_str(), *seq));
+            let batch = reader.list_items_page_asc(collection, after, SCAN_BATCH)?;
+            total += batch.len();
+            hydrated += batch.iter().filter(|item| item.object.is_some()).count();
+
+            match batch.last() {
+                Some(last) if batch.len() == SCAN_BATCH => {
+                    cursor = Some((last.sort_key.clone(), last.seq));
+                }
+                _ => return Ok((total, hydrated)),
+            }
+        }
+    }
+
+    /// Reports what the store holds for the account read: its address
+    /// books, how much of each is downloaded and queued, the actions the
+    /// store's owner parked in them, and the refusals standing there.
     ///
-    /// The account is the configured one, or the store's own when it
-    /// groups its collections under one account or none: see
-    /// [`resolve_account`].
-    pub fn new(config: PimdirConfig) -> Result<Self> {
-        let PimdirConfig { root, account } = config;
+    /// A parked action is one the owner will never apply (pimdir STORAGE
+    /// §15.3), so the write a command reported as queued is lost unless
+    /// something shows it. Narrowed to the account's address books, as
+    /// every other read is.
+    pub fn status(&self) -> Result<PimdirStatusOutput> {
+        let accounts = self.session.reader.list_accounts()?;
+        let mut addressbooks = Vec::new();
+        let mut refused = Vec::new();
 
-        let reader = PimdirReader::open(&root)
-            .map(PimdirReader::with_pending)
-            .map_err(|err| refusal(err, format!("Open pimdir store `{}`", root.display())))?;
-        let account = resolve_account(&reader, account)?;
+        for collection in self.collections()? {
+            let refusals = self
+                .session
+                .reader
+                .refusals(&collection.id)
+                .map_err(|err| refusal(err, "Read the pimdir refusals"))?;
+            refused.extend(refusals.into_iter().map(|row| PimdirRefusedStatus {
+                addressbook_id: collection.id.clone(),
+                item_id: row.seq.to_string(),
+                source: row.source,
+                reason: row.reason,
+                refused_at: row.refused_at,
+            }));
 
-        Ok(Self {
-            reader,
-            root,
-            account,
+            let (total, hydrated) = self.count_bodies(&collection.id)?;
+            let queued = self
+                .session
+                .reader
+                .count_pending_creates(&collection.id)
+                .map_err(|err| refusal(err, "Read the pimdir queue"))?;
+
+            addressbooks.push(PimdirAddressbookStatus {
+                name: if collection.name.is_empty() {
+                    collection.id.clone()
+                } else {
+                    collection.name
+                },
+                id: collection.id,
+                total,
+                hydrated,
+                queued,
+            });
+        }
+
+        addressbooks.sort_by(|a, b| a.name.cmp(&b.name));
+
+        let identity = self.store_identity()?;
+        let parked = self
+            .session
+            .reader
+            .parked_actions()?
+            .into_iter()
+            .filter(|parked| {
+                addressbooks
+                    .iter()
+                    .any(|addressbook| addressbook.id == parked.collection)
+            })
+            .map(|parked| PimdirParkedStatus {
+                row: parked.id,
+                handle: handle(&identity, parked.id),
+                collection: parked.collection,
+                kind: parked.action,
+                error: parked.error,
+            })
+            .collect();
+
+        Ok(PimdirStatusOutput {
+            account: self.session.account(PimDomain::Contact).map_err(failure)?,
+            accounts,
+            addressbooks,
+            parked,
+            refused,
         })
     }
 
-    /// Opens a producer for one staging window, the enqueue-only role.
+    /// The store's identity, its id and incarnation (pimdir STORAGE §4.5),
+    /// which a listed row's handle names.
+    pub fn store_identity(&self) -> Result<PimdirStoreIdentity> {
+        self.session.store_identity().map_err(failure)
+    }
+
+    /// The handle `given` names under a store: as given when it names one,
+    /// a bare id named under this store's identity, as `pimdir queue list`
+    /// prints its handle.
+    pub fn named(&self, given: &PimdirActionHandle) -> Result<PimdirActionHandle> {
+        if given.store.is_some() {
+            return Ok(given.clone());
+        }
+
+        Ok(PimdirActionHandle {
+            id: given.id,
+            store: Some(self.store_identity()?),
+        })
+    }
+
+    /// The ids of the account's address books a queue command reads,
+    /// `addressbook` alone when named, refused when the account holds no
+    /// such address book.
+    fn queue_collections(&self, addressbook: Option<&str>) -> Result<Vec<String>> {
+        if let Some(addressbook) = addressbook {
+            let held = self.session.check_collection(Contact, addressbook);
+            held.map_err(failure)?;
+            return Ok(vec![addressbook.to_owned()]);
+        }
+
+        let mut ids: Vec<String> = self.collections()?.into_iter().map(|c| c.id).collect();
+        ids.sort();
+        Ok(ids)
+    }
+
+    /// The pending rows of every kind in the account's address books, or
+    /// in `addressbook` alone, in the order they were queued, and an item
+    /// error for each address book whose queue holds a row that does not
+    /// decode, whose rows are then left out.
     ///
-    /// Its shared lock, not the owner's exclusive one, lets several run at
-    /// once. Opened per write, since the lock keeps a collector out while a
-    /// body reaches the blob tree and the row pinning it is appended.
-    pub(crate) fn producer(&self) -> Result<PimdirProducer> {
-        let producer = PimdirProducer::open(&self.root, PRODUCER).map_err(|err| {
-            let context = format!("Stage into pimdir store `{}`", self.root.display());
-            refusal(err, context)
+    /// A queued creation has no public id until the owner applies it, so
+    /// no listing shows it: this is where it does, by its queue row, the
+    /// link id `card add` reported, and the full name of the body it pins
+    /// when that body is local.
+    pub fn pending_rows(
+        &self,
+        addressbook: Option<&str>,
+    ) -> Result<(Vec<PimdirQueueRow>, Vec<ItemError>)> {
+        let identity = self.store_identity()?;
+        let mut rows = Vec::new();
+        let mut errors = Vec::new();
+
+        for collection in self.queue_collections(addressbook)? {
+            let pending = match self.session.reader.pending_actions(&collection) {
+                Ok(pending) => pending,
+                Err(err @ PimdirError::Action(_)) => {
+                    let context = format!("Decode the pimdir queue of address book `{collection}`");
+                    errors.push(ItemError::new(None, &refusal(err, context)));
+                    continue;
+                }
+                Err(err) => return Err(refusal(err, "Read the pimdir queue")),
+            };
+
+            for queued in pending {
+                if let Some(err) = malformed(&queued.action) {
+                    let id = handle(&identity, queued.id);
+                    let message = format!("Decode queue row {id} of address book `{collection}`");
+                    let err = Error::from(CodedError::new(ErrorCode::ActionMalformed, err))
+                        .context(message);
+                    errors.push(ItemError::new(Some(&id), &err));
+                    continue;
+                }
+
+                rows.push(self.pending_row(&identity, queued)?);
+            }
+        }
+
+        rows.sort_by_key(|row| row.id);
+        Ok((rows, errors))
+    }
+
+    /// The queue row `handle` names, pending or parked in `collection`, as
+    /// `pimdir queue list` prints it, refused `row-not-found` when the
+    /// queue holds it no more.
+    pub fn listed_row(
+        &self,
+        handle: &PimdirActionHandle,
+        collection: &str,
+    ) -> Result<PimdirQueueRow> {
+        let parked = self.parked_rows(Some(collection))?;
+
+        if let Some(row) = parked.into_iter().find(|row| row.id == handle.id) {
+            return Ok(row);
+        }
+
+        let identity = self.store_identity()?;
+        let pending = self
+            .session
+            .reader
+            .pending_actions(collection)
+            .map_err(|err| refusal(err, format!("Read queue row {handle}")))?;
+
+        match pending.into_iter().find(|queued| queued.id == handle.id) {
+            Some(queued) => self.pending_row(&identity, queued),
+            None => Err(row_not_found(handle)),
+        }
+    }
+
+    /// The listed row of the pending action `queued`.
+    fn pending_row(
+        &self,
+        identity: &PimdirStoreIdentity,
+        queued: PimdirPendingAction,
+    ) -> Result<PimdirQueueRow> {
+        let kind = queued.action.kind().to_owned();
+        let target = self.row_target(&queued.collection, queued.action)?;
+
+        Ok(PimdirQueueRow {
+            id: queued.id,
+            handle: handle(identity, queued.id),
+            kind,
+            collection: queued.collection,
+            link_id: target.link_id,
+            item_id: target.item_id,
+            producer: queued.producer,
+            queued_at: queued.created_at,
+            attempts: u64::try_from(queued.attempts).unwrap_or_default(),
+            unconfirmed: false,
+            error: None,
+            full_name: target.full_name,
+        })
+    }
+
+    /// The full name of the card `seq` of `collection`, `None` when the
+    /// store holds no such card.
+    pub fn full_name(&self, collection: &str, seq: i64) -> Result<Option<String>> {
+        let item = self.session.reader.get_item(collection, seq)?;
+        Ok(item.and_then(|item| contact_full_name(item.summary)))
+    }
+
+    /// The rows of any kind the owner parked in the account's address
+    /// books, or in `addressbook` alone, in the order they were queued.
+    ///
+    /// The row's payload is read for the card it creates or addresses: one
+    /// that does not decode, or an intent, names none.
+    pub fn parked_rows(&self, addressbook: Option<&str>) -> Result<Vec<PimdirQueueRow>> {
+        let collections = self.queue_collections(addressbook)?;
+        let identity = self.store_identity()?;
+        let mut rows = Vec::new();
+
+        for parked in self.session.reader.parked_actions()? {
+            if !collections.contains(&parked.collection) {
+                continue;
+            }
+
+            let target = match action_from_payload(&parked.action, &parked.payload) {
+                Ok(action) => self.row_target(&parked.collection, action)?,
+                Err(_) => PimdirRowTarget::default(),
+            };
+
+            rows.push(PimdirQueueRow {
+                unconfirmed: parked.unconfirmed().is_some(),
+                id: parked.id,
+                handle: handle(&identity, parked.id),
+                kind: parked.action,
+                collection: parked.collection,
+                link_id: target.link_id,
+                item_id: target.item_id,
+                producer: parked.producer,
+                queued_at: parked.created_at,
+                attempts: u64::try_from(parked.attempts).unwrap_or_default(),
+                error: Some(parked.error),
+                full_name: target.full_name,
+            });
+        }
+
+        Ok(rows)
+    }
+
+    /// The card a queued `action` on `collection` creates or addresses,
+    /// and its full name: read from the body the action pins, else from
+    /// the summary of the card it addresses.
+    fn row_target(&self, collection: &str, action: PimdirAction) -> Result<PimdirRowTarget> {
+        let (link_id, seq, object) = match action {
+            PimdirAction::Add {
+                link_id, object, ..
+            } => (link_id.map(|link_id| link_id.0), None, object),
+            PimdirAction::Update { seq, object, .. } => (None, Some(seq), Some(object)),
+            PimdirAction::SetFlags { seq, .. }
+            | PimdirAction::SetProperty { seq, .. }
+            | PimdirAction::Remove { seq, .. }
+            | PimdirAction::Move { seq, .. }
+            | PimdirAction::Copy { seq, .. } => (None, Some(seq), None),
+            PimdirAction::SetPerformer { .. } | PimdirAction::Unknown { .. } => {
+                return Ok(PimdirRowTarget::default());
+            }
+        };
+
+        let full_name = match (object, seq) {
+            (Some(hash), _) => {
+                let body = self.session.reader.blobs().get(&hash)?;
+                body.and_then(|body| contact_full_name(contact::derive(&body).summary))
+            }
+            (None, Some(seq)) => self
+                .session
+                .reader
+                .get_item(collection, seq)?
+                .and_then(|item| contact_full_name(item.summary)),
+            (None, None) => None,
+        };
+
+        Ok(PimdirRowTarget {
+            link_id,
+            item_id: seq.map(|seq| seq.to_string()),
+            full_name,
+        })
+    }
+
+    /// Where the queue row `id` stands: pending, parked, unconfirmed,
+    /// applied with the card it acted on and the refusals standing there,
+    /// or unknown.
+    ///
+    /// A row anchored on a collection that is not one of the account's
+    /// address books reads as unknown, as another account's row reads in
+    /// Himalaya. A row applied on a collection gone since names none, so
+    /// no account can be told from it, and it reads as applied.
+    pub fn queue_row(&self, row: impl Into<PimdirActionHandle>) -> Result<PimdirActionStatus> {
+        let row = row.into();
+        let status = self
+            .session
+            .reader
+            .action_status(&row)
+            .map_err(|err| refusal(err, format!("Read queue row {row}")))?;
+
+        let collection = match &status {
+            PimdirActionStatus::Pending { collection, .. }
+            | PimdirActionStatus::Parked { collection, .. }
+            | PimdirActionStatus::Unconfirmed { collection, .. }
+            | PimdirActionStatus::Applied {
+                collection: Some(collection),
+                ..
+            } => collection,
+            PimdirActionStatus::Applied {
+                collection: None, ..
+            }
+            | PimdirActionStatus::Unknown
+            | PimdirActionStatus::Reset => return Ok(status),
+        };
+
+        let ours = self
+            .collections()?
+            .iter()
+            .any(|ours| &ours.id == collection);
+
+        Ok(match ours {
+            true => status,
+            false => PimdirActionStatus::Unknown,
+        })
+    }
+
+    /// Cancels one pending or parked row of the account's queue, returning
+    /// its action kind.
+    ///
+    /// The row is read first, so one of another account, or one applied
+    /// already, is refused before the owner role is taken. The store is
+    /// opened as it stands, never created nor migrated, and a sync in
+    /// flight owning it is refused at once rather than waited out: the
+    /// action may have been applied by the time the message is read.
+    pub fn cancel_queued(&self, row: impl Into<PimdirActionHandle>) -> Result<String> {
+        let row = row.into();
+        let kind = match self.queue_row(&row)? {
+            PimdirActionStatus::Pending { kind, .. }
+            | PimdirActionStatus::Parked { kind, .. }
+            | PimdirActionStatus::Unconfirmed { kind, .. } => kind,
+            status => return Err(uncancellable(&row, &status)),
+        };
+
+        let root = &self.session.root;
+        let context = format!("Cancel queued action {row}");
+
+        let mut owner = PimdirStore::open_current(root).map_err(|err| match err {
+            PimdirError::Owned(_) => {
+                let message = format!(
+                    "A sync is running on `{}`, so the queue cannot be edited; \
+                     the action may have been applied already",
+                    root.display(),
+                );
+                CodedError::new(ErrorCode::StoreOwned, message).into()
+            }
+            err => refusal(err, context.clone()),
         })?;
 
-        Ok(match self.account.clone() {
-            Some(account) => producer.for_account(account),
-            None => producer,
-        })
-    }
-}
+        let dropped = owner
+            .drop_action(&row)
+            .map_err(|err| refusal(err, context.clone()))?;
 
-/// A pimdir failure under `context`, carrying under `--json` the code
-/// io-pimdir names for it when a caller acts on it (see
-/// [`ErrorCode::of_pimdir`]).
-///
-/// The message is io-pimdir's own, which says what the store asks of the
-/// user, a store of another format version naming cardamum as the program
-/// (see [`PimdirFormatRefusal`]). Deleting the store is never the fix, a
-/// resync restoring neither its queue nor what it keeps alone.
-pub(crate) fn refusal(
-    err: PimdirError,
-    context: impl fmt::Display + Send + Sync + 'static,
-) -> Error {
-    let message = match &err {
-        PimdirError::Version { found } => PimdirFormatRefusal {
-            found: found.as_deref(),
-            own: FORMAT_VERSION,
-            program: PROGRAM,
+        if !dropped {
+            return Err(row_not_found(&row));
         }
-        .to_string(),
-        err => err.to_string(),
-    };
 
-    match ErrorCode::of_pimdir(&err) {
-        Some(code) => Error::new(CodedError::new(code, message)).context(context),
-        None => Error::new(err).context(context),
+        Ok(kind)
     }
 }
 
-/// The account this client reads, configured or derived.
-///
-/// A store one account synced groups its collections under that name, or
-/// under none in a store predating the grouping, so the common case needs
-/// no configuration.
-///
-/// A store several accounts share is what `pimdir.account` answers, and
-/// leaving it unset there errors rather than guess, under
-/// `store-account-ambiguous`: one CLI view is one account, and mixing
-/// their address books would write a card into one that belongs to
-/// another. A configured account the store holds no collection of is
-/// refused under `store-account-unknown`, naming the ones it holds,
-/// rather than read as an empty account; on a store holding no collection
-/// yet it is accepted, a first sync not having run.
-fn resolve_account(reader: &PimdirReader, configured: Option<String>) -> Result<Option<String>> {
-    let accounts_of = |kind| {
-        reader
-            .accounts_of(kind)
-            .map_err(|err| anyhow!("List pimdir collections: {err}"))
-    };
-    let accounts = accounts_of(None)?;
+/// Why queue row `row`, standing at `status`, cannot be cancelled nor
+/// shown as a queued row: applied already, queued in another store than
+/// this one under `store-reset`, or not a row of the account's queue under
+/// `row-not-found`. A bare row id states no store, so io-pimdir follows it
+/// unchecked and never answers a reset for it.
+pub fn uncancellable(row: &PimdirActionHandle, status: &PimdirActionStatus) -> Error {
+    match status {
+        PimdirActionStatus::Applied { .. } => anyhow!("Row {row} was applied already"),
+        PimdirActionStatus::Reset => {
+            let message = format!(
+                "Row {row} was queued in another store: a copy restored since, where \
+                 its id may name another row"
+            );
+            CodedError::new(ErrorCode::StoreReset, message).into()
+        }
+        _ => row_not_found(row),
+    }
+}
 
-    let names = |accounts: &[Option<String>]| {
-        accounts
+/// Why a pending row does not decode: its payload is of a kind io-pimdir
+/// knows and breaks its schema (pimdir STORAGE §15.3), which the owner's
+/// drain parks. `None` for a row that decodes, and for a kind or version
+/// io-pimdir does not know, which is listed as it is.
+fn malformed(action: &PimdirAction) -> Option<String> {
+    let PimdirAction::Unknown { kind, payload, .. } = action else {
+        return None;
+    };
+
+    match payload_outcome(kind, payload) {
+        PimdirPayloadOutcome::Malformed => Some(match action_from_payload(kind, payload) {
+            Err(err) => err.to_string(),
+            Ok(_) => format!("The payload of a queued `{kind}` does not decode"),
+        }),
+        _ => None,
+    }
+}
+
+/// The handle of the row `id` of the store `identity`, as `pimdir queue
+/// show` and `cancel` take and print it.
+pub fn handle(identity: &PimdirStoreIdentity, id: i64) -> String {
+    PimdirActionHandle {
+        id,
+        store: Some(identity.clone()),
+    }
+    .to_string()
+}
+
+/// The refusal of a queue row the account's queue does not hold.
+pub fn row_not_found(row: &PimdirActionHandle) -> Error {
+    let message = format!(
+        "No queued action with row {row} in this account's queue; it may have been synced already"
+    );
+    CodedError::new(ErrorCode::RowNotFound, message).into()
+}
+
+/// The card a queue row creates or addresses, as `pimdir queue list`
+/// prints it.
+#[derive(Debug, Default)]
+struct PimdirRowTarget {
+    /// The link id of the card the row creates.
+    link_id: Option<String>,
+    /// The public id of the stored card the row addresses.
+    item_id: Option<String>,
+    /// The card's full name.
+    full_name: Option<String>,
+}
+
+/// The full name a summary holds, when it is a contact's.
+fn contact_full_name(summary: Option<PimdirSummary>) -> Option<String> {
+    match summary? {
+        PimdirSummary::Contact(summary) => Some(summary.full_name),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::{fmt::Display, slice};
+
+    use std::{
+        fs::{self, OpenOptions, Permissions},
+        io::{Seek, SeekFrom, Write},
+        path::{Path, PathBuf},
+    };
+
+    use io_pimdir::{
+        client::{pim::CARD_KIND, reader::PimdirItem},
+        placement::{PimdirFlags, PimdirLevel},
+        property::LABEL,
+        sql::FORMAT_VERSION,
+    };
+    use pimalaya_cli::{error::code_of, output::Bytes, printer::Printer};
+    use serde_json::json;
+
+    use crate::pimdir::{client::*, fixture::Opened, queue::show::PimdirQueueShowOutput};
+
+    /// The address book the server names the default carries the mark, read
+    /// from the role the sync engine recorded (pimdir STORAGE §14).
+    #[test]
+    fn the_default_address_book_is_the_one_its_store_marks() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let store = PimdirStore::open(dir.path()).unwrap().for_account("work");
+            for id in ["carddav/default", "carddav/team"] {
+                store.ensure_collection(id, CARD_KIND).unwrap();
+            }
+            store
+                .set_collection_role("carddav/default", Some("default"))
+                .unwrap();
+        }
+
+        let mut backend = Opened::new(dir.path(), None).unwrap();
+        let defaults: Vec<(String, bool)> = backend
+            .list_addressbooks()
+            .unwrap()
+            .into_iter()
+            .map(|book| (book.id, book.default))
+            .collect();
+        assert_eq!(
+            defaults,
+            [
+                ("carddav/default".into(), true),
+                ("carddav/team".into(), false)
+            ]
+        );
+    }
+
+    /// Declares `collection` an address book the source `carddav` syncs,
+    /// as the first round of a sync leaves it: a checkpoint, no member yet,
+    /// grouped under `account` when one is named.
+    fn synced(root: &Path, account: Option<&str>, collection: &str) {
+        use io_pimdir::{
+            change::PimdirWriteOp,
+            collection::{PimdirCheckpoint, PimdirCollectionId},
+        };
+
+        let mut store = PimdirStore::open(root)
+            .unwrap()
+            .for_source("carddav")
+            .unwrap();
+        if let Some(account) = account {
+            store = store.for_account(account);
+        }
+        store.ensure_collection(collection, CARD_KIND).unwrap();
+        store
+            .write(vec![PimdirWriteOp::SetCheckpoint {
+                collection: PimdirCollectionId::from(collection),
+                checkpoint: PimdirCheckpoint(Vec::new()),
+            }])
+            .unwrap();
+    }
+
+    /// A store holding one synced address book, `book`, and the backend
+    /// over it.
+    fn store() -> (tempfile::TempDir, Opened) {
+        let dir = tempfile::tempdir().unwrap();
+        synced(dir.path(), None, "book");
+
+        let backend = Opened::new(dir.path(), None).unwrap();
+        (dir, backend)
+    }
+
+    /// Applies the queue as the store's owner, a sync, would.
+    fn drain(dir: &tempfile::TempDir) {
+        PimdirStore::open(dir.path())
+            .unwrap()
+            .for_source("carddav")
+            .unwrap()
+            .drain()
+            .unwrap();
+    }
+
+    /// A card created, applied, listed, updated and read keeps every
+    /// field a contact list shows: names, addresses, numbers,
+    /// organization, title and note.
+    #[test]
+    fn a_card_round_trips_its_common_fields_through_the_store() {
+        use crate::shared::card::project::CardFields;
+
+        let (dir, mut backend) = store();
+        let card = b"BEGIN:VCARD\r\nVERSION:4.0\r\nUID:urn:uuid:c1\r\nFN:Jane Doe\r\n\
+            N:Doe;Jane;;;\r\nEMAIL:jane@example.org\r\nEMAIL:doe@example.org\r\n\
+            TEL:+33 1 00 00 00 00\r\nORG:Example Corp\r\nTITLE:Chief\r\n\
+            NOTE:Likes tea\r\nEND:VCARD\r\n";
+
+        let link = backend.create_card("book", card.to_vec()).unwrap();
+        assert_eq!(link, "urn:uuid:c1");
+        drain(&dir);
+
+        let cards = backend.list_cards("book", 0, None).unwrap().cards;
+        assert_eq!(cards.len(), 1);
+        let fields = CardFields::project(&cards[0].contents);
+        assert_eq!(fields.full_name.as_deref(), Some("Jane Doe"));
+        assert_eq!(fields.emails, ["jane@example.org", "doe@example.org"]);
+        assert_eq!(fields.phones, ["+33 1 00 00 00 00"]);
+        assert_eq!(fields.organization.as_deref(), Some("Example Corp"));
+        assert_eq!(fields.title.as_deref(), Some("Chief"));
+        assert_eq!(fields.note.as_deref(), Some("Likes tea"));
+
+        let id = cards[0].id.clone();
+        let updated = String::from_utf8(card.to_vec())
+            .unwrap()
+            .replace("TITLE:Chief", "TITLE:Director");
+        backend
+            .update_card("book", &id, updated.into_bytes(), None)
+            .unwrap();
+
+        // NOTE: the reader folds the pending update over the stored row,
+        // so the change reads back before a sync applies it.
+        let read = backend.get_card("book", &id).unwrap();
+        assert_eq!(
+            CardFields::project(&read.contents).title.as_deref(),
+            Some("Director")
+        );
+    }
+
+    /// A card written with an `X-PIMDIR-` property, an instruction to a
+    /// performer nobody asked for here, is queued without it (pimdir
+    /// STORAGE §18), the rest of its body kept.
+    #[test]
+    fn a_written_card_is_queued_without_its_pimdir_instructions() {
+        let (dir, mut backend) = store();
+        let card = b"BEGIN:VCARD\r\nVERSION:4.0\r\nUID:urn:uuid:c1\r\nFN:Jane Doe\r\n\
+            X-PIMDIR-ONLINE-MEETING:yes\r\nEND:VCARD\r\n";
+
+        backend.create_card("book", card.to_vec()).unwrap();
+        drain(&dir);
+
+        let cards = backend.list_cards("book", 0, None).unwrap().cards;
+        let body = String::from_utf8(cards[0].contents.clone()).unwrap();
+        assert!(!body.contains("X-PIMDIR-"), "{body}");
+        assert!(body.contains("FN:Jane Doe"), "{body}");
+    }
+
+    /// A card with no `UID` carrying an `X-PIMDIR-` property is queued under
+    /// the `hash:` key of the bytes the store holds, its instructions taken
+    /// out, and that key is the id reported.
+    #[test]
+    fn a_uidless_card_is_keyed_by_its_stripped_body() {
+        let (dir, mut backend) = store();
+        let card = b"BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Jane Doe\r\n\
+            X-PIMDIR-ONLINE-MEETING:yes\r\nEND:VCARD\r\n";
+
+        let id = backend.create_card("book", card.to_vec()).unwrap();
+        assert!(id.starts_with("hash:"), "{id}");
+        assert_ne!(id, contact::derive(card).link_id.0);
+        drain(&dir);
+
+        let cards = backend.list_cards("book", 0, None).unwrap().cards;
+        assert_eq!(cards.len(), 1);
+        assert!(!cards[0].contents.windows(9).any(|w| w == b"X-PIMDIR-"));
+        assert_eq!(id, contact::derive(&cards[0].contents).link_id.0);
+    }
+
+    const JANE: &[u8] = b"BEGIN:VCARD\r\nVERSION:4.0\r\nUID:urn:uuid:c1\r\n\
+                          FN:Jane Doe\r\nEMAIL:jane@example.org\r\nEND:VCARD\r\n";
+
+    /// The stored item of the card `id` of `book`.
+    fn stored(backend: &Opened, id: &str) -> PimdirItem {
+        let item = backend
+            .session()
+            .reader
+            .get_item("book", id.parse().unwrap());
+        item.unwrap().unwrap()
+    }
+
+    /// How many actions wait in the queue of `book`.
+    fn pending(backend: &Opened) -> usize {
+        backend
+            .session()
+            .producer(PimDomain::Contact)
+            .unwrap()
+            .pending_actions("book")
+            .unwrap()
+            .len()
+    }
+
+    /// A read and a listing report one version, the body's hash, and a
+    /// staged update gated on it moves it at once.
+    #[test]
+    fn the_version_is_the_body_hash_and_follows_a_staged_update() {
+        let (dir, mut backend) = store();
+        backend.create_card("book", JANE.to_vec()).unwrap();
+        drain(&dir);
+
+        let listed = backend.list_cards("book", 0, None).unwrap().cards;
+        let id = listed[0].id.clone();
+        let etag = backend.get_card("book", &id).unwrap().etag.unwrap();
+        assert_eq!(listed[0].etag.as_deref(), Some(etag.as_str()));
+
+        let edited = String::from_utf8(JANE.to_vec())
+            .unwrap()
+            .replace("Jane Doe", "Jane Roe");
+        backend
+            .update_card("book", &id, edited.into_bytes(), Some(&etag))
+            .unwrap();
+
+        let moved = backend.get_card("book", &id).unwrap().etag.unwrap();
+        assert_ne!(moved, etag);
+    }
+
+    /// A write naming a version the card no longer has queues nothing and
+    /// says so with the stable prefix; the right one deletes it.
+    /// A stale version and an undownloaded body carry their stable code.
+    #[test]
+    fn a_stale_if_match_carries_its_code() {
+        use pimalaya_cli::error::code_of;
+
+        use crate::error::code::ErrorCode;
+
+        let (dir, mut backend) = store();
+        backend.create_card("book", JANE.to_vec()).unwrap();
+        drain(&dir);
+        let id = backend.list_cards("book", 0, None).unwrap().cards[0]
+            .id
+            .clone();
+
+        let err = backend.delete_card("book", &id, Some("stale")).unwrap_err();
+        assert_eq!(code_of(&err), Some(ErrorCode::PreconditionFailed));
+    }
+
+    #[test]
+    fn a_stale_if_match_refuses_the_update_and_the_delete() {
+        let (dir, mut backend) = store();
+        backend.create_card("book", JANE.to_vec()).unwrap();
+        drain(&dir);
+        let id = backend.list_cards("book", 0, None).unwrap().cards[0]
+            .id
+            .clone();
+
+        let update = backend.update_card("book", &id, JANE.to_vec(), Some("stale"));
+        let err = update.unwrap_err().to_string();
+        assert!(err.starts_with("Precondition failed"), "{err}");
+        assert!(err.contains("`stale`"), "{err}");
+
+        let delete = backend.delete_card("book", &id, Some("stale"));
+        let err = delete.unwrap_err().to_string();
+        assert!(err.starts_with("Precondition failed"), "{err}");
+        assert_eq!(pending(&backend), 0);
+
+        let etag = backend.get_card("book", &id).unwrap().etag.unwrap();
+        backend
+            .delete_card("book", &id, Some(&format!("\"{etag}\"")))
+            .unwrap();
+        assert_eq!(pending(&backend), 1);
+        assert!(
+            backend
+                .list_cards("book", 0, None)
+                .unwrap()
+                .cards
+                .is_empty()
+        );
+
+        drain(&dir);
+        assert!(backend.get_card("book", &id).is_err());
+    }
+
+    /// A card named `name`, its `UID` and address derived from `index`.
+    fn card(index: usize, name: &str) -> Vec<u8> {
+        format!(
+            "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:urn:uuid:card-{index}\r\nFN:{name}\r\n\
+             EMAIL:card-{index}@example.org\r\nEND:VCARD\r\n"
+        )
+        .into_bytes()
+    }
+
+    /// An address book of `count` cards whose names sort apart from
+    /// their creation order, some sharing one name, applied by a sync.
+    fn book(count: usize) -> (tempfile::TempDir, Opened) {
+        let (dir, mut backend) = store();
+        let names = ["Zoé", "adam", "Émile", "bob", "Bob", "", "carla", "Zoé"];
+        for index in 0..count {
+            let name = format!("{} {index:03}", names[index % names.len()]);
+            backend
+                .create_card("book", card(index, name.trim()))
+                .unwrap();
+        }
+        drain(&dir);
+        (dir, backend)
+    }
+
+    /// Makes the bodies of `ids` unreadable: each blob loses every
+    /// permission, so any read of it fails.
+    ///
+    /// A directory where a blob belongs no longer does, io-pimdir reading
+    /// it as a stray, so as an absent body (pimdir STORAGE §7).
+    #[cfg(unix)]
+    fn poison(backend: &Opened, ids: &[String]) {
+        use std::os::unix::fs::PermissionsExt;
+
+        for id in ids {
+            let item = stored(backend, id);
+            let path = backend
+                .session()
+                .reader
+                .blobs()
+                .path(item.object.as_ref().unwrap())
+                .unwrap();
+            fs::set_permissions(&path, Permissions::from_mode(0o000)).unwrap();
+        }
+    }
+
+    /// A page reads the bodies of its own cards and no other: not those
+    /// before it, not those after it.
+    #[cfg(unix)]
+    #[test]
+    fn a_page_reads_no_body_but_its_own() {
+        let (_dir, mut backend) = book(40);
+        let order: Vec<String> = backend
+            .list_cards("book", 0, None)
+            .unwrap()
+            .cards
+            .into_iter()
+            .map(|card| card.id)
+            .collect();
+        let page = backend.list_cards("book", 10, Some(5)).unwrap().cards;
+        assert_eq!(
+            page.iter().map(|card| card.id.clone()).collect::<Vec<_>>(),
+            order[10..15]
+        );
+
+        poison(&backend, &order[..10]);
+        poison(&backend, &order[15..]);
+
+        let listed = backend.list_cards("book", 10, Some(5)).unwrap();
+        assert_eq!(listed.cards, page);
+        assert!(listed.errors.is_empty(), "{:?}", listed.errors);
+        assert_eq!(
+            backend.list_cards("book", 5, Some(5)).unwrap().errors.len(),
+            5
+        );
+    }
+
+    /// A body that cannot be read is an entry on the page holding its
+    /// card, which prints it in `errors` alone.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_body_is_an_entry_alone() {
+        use crate::error::code::ErrorCode;
+
+        let (dir, mut backend) = store();
+        backend.create_card("book", JANE.to_vec()).unwrap();
+        drain(&dir);
+        let id = backend.list_cards("book", 0, None).unwrap().cards[0]
+            .id
+            .clone();
+        poison(&backend, slice::from_ref(&id));
+
+        let listed = backend.list_cards("book", 0, None).unwrap();
+        assert!(listed.cards.is_empty(), "{:?}", listed.cards);
+        assert_eq!(listed.errors.len(), 1, "{:?}", listed.errors);
+        let entry = &listed.errors[0];
+        assert_eq!(entry.id.as_deref(), Some(id.as_str()));
+        assert_eq!(entry.code, Some(ErrorCode::CardUnreadable));
+        assert_eq!(entry.error, "Cannot read the card body");
+        assert!(!entry.sources.is_empty());
+
+        let page = backend.list_cards("book", 0, Some(25)).unwrap();
+        assert!(page.cards.is_empty(), "{:?}", page.cards);
+        assert_eq!(page.errors.len(), 1, "{:?}", page.errors);
+        assert_eq!(page.errors[0].id.as_deref(), Some(id.as_str()));
+        assert_eq!(page.errors[0].code, Some(ErrorCode::CardUnreadable));
+    }
+
+    /// A body the store cannot read fails a read, and a write guarded on
+    /// its version, `card-unreadable` naming the card, as its listing
+    /// entry is coded; a write guarded on nothing reads no body.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_body_fails_its_read_coded() {
+        use pimalaya_cli::error::code_of;
+
+        use crate::error::code::ErrorCode;
+
+        let (dir, mut backend) = store();
+        backend.create_card("book", JANE.to_vec()).unwrap();
+        drain(&dir);
+        let id = backend.list_cards("book", 0, None).unwrap().cards[0]
+            .id
+            .clone();
+        let etag = backend.get_card("book", &id).unwrap().etag.unwrap();
+        poison(&backend, slice::from_ref(&id));
+        let message = format!("Cannot read card `{id}` in address book `book`");
+
+        let err = backend.get_card("book", &id).unwrap_err();
+        assert_eq!(code_of(&err), Some(ErrorCode::CardUnreadable), "{err:#}");
+        assert_eq!(err.to_string(), message);
+        assert!(err.chain().count() > 1, "{err:#}");
+
+        let err = backend
+            .update_card("book", &id, JANE.to_vec(), Some(&etag))
+            .unwrap_err();
+        assert_eq!(code_of(&err), Some(ErrorCode::CardUnreadable), "{err:#}");
+        assert_eq!(err.to_string(), message);
+
+        let err = backend.delete_card("book", &id, Some(&etag)).unwrap_err();
+        assert_eq!(code_of(&err), Some(ErrorCode::CardUnreadable), "{err:#}");
+        assert_eq!(err.to_string(), message);
+
+        backend.delete_card("book", &id, None).unwrap();
+    }
+
+    /// A body the item names but its blob tree no longer holds is not
+    /// hydrated and not an error (pimdir GUIDE §14): the card lists as an
+    /// unfetched one does, its preview and no version, and its read
+    /// answers `body-pending`, as Himalaya reads such a message.
+    #[test]
+    fn a_missing_body_lists_as_usual_and_reads_as_pending() {
+        use pimalaya_cli::error::code_of;
+
+        use crate::error::code::ErrorCode;
+
+        let (dir, mut backend) = store();
+        backend.create_card("book", JANE.to_vec()).unwrap();
+        drain(&dir);
+        let id = backend.list_cards("book", 0, None).unwrap().cards[0]
+            .id
+            .clone();
+        let item = stored(&backend, &id);
+        let blob = backend
+            .session()
+            .reader
+            .blobs()
+            .path(item.object.as_ref().unwrap());
+        fs::remove_file(blob.unwrap()).unwrap();
+
+        let listed = backend.list_cards("book", 0, None).unwrap();
+        assert!(listed.errors.is_empty(), "{:?}", listed.errors);
+        assert_eq!(listed.cards.len(), 1);
+        assert_eq!(listed.cards[0].id, id);
+        assert_eq!(listed.cards[0].etag, None);
+        let preview = String::from_utf8(listed.cards[0].contents.clone()).unwrap();
+        assert!(preview.contains("FN:Jane Doe\r\n"), "{preview}");
+
+        let page = backend.list_cards("book", 0, Some(25)).unwrap();
+        assert!(page.errors.is_empty(), "{:?}", page.errors);
+        assert_eq!(page.cards.len(), 1, "{:?}", page.cards);
+
+        let err = backend.get_card("book", &id).unwrap_err();
+        assert_eq!(code_of(&err), Some(ErrorCode::BodyPending), "{err:#}");
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "Card `{id}` in `book` is not downloaded yet (body not \
+                 fetched); run a sync to hydrate it"
+            )
+        );
+    }
+
+    /// A card in the address book `local`, which the device keeps and no
+    /// source syncs (pimdir STORAGE §14.3), answering its public id.
+    fn kept(dir: &tempfile::TempDir) -> String {
+        let mut store = PimdirStore::open(dir.path()).unwrap();
+        store.ensure_collection("local", CARD_KIND).unwrap();
+        let (_, seq) = store.put_item("local", JANE).unwrap();
+        seq.to_string()
+    }
+
+    /// An address book no source syncs takes no write: the owner would
+    /// apply it as a source that never lists the collection, so the card
+    /// would never reach a server.
+    #[test]
+    fn a_write_into_an_address_book_no_source_syncs_is_refused() {
+        use pimalaya_cli::error::code_of;
+
+        let (dir, mut backend) = store();
+        let id = kept(&dir);
+        let created = card(1, "Joe Bloggs");
+
+        let err = backend.create_card("local", created.clone()).unwrap_err();
+        assert_eq!(code_of(&err), Some(ErrorCode::NoPerformer), "{err:#}");
+        assert!(err.to_string().contains("No source syncs"), "{err:#}");
+        let err = backend
+            .update_card("local", &id, card(2, "Jane Roe"), None)
+            .unwrap_err();
+        assert_eq!(code_of(&err), Some(ErrorCode::NoPerformer), "{err:#}");
+        assert!(err.to_string().contains("No source syncs"), "{err:#}");
+        let err = backend.delete_card("local", &id, None).unwrap_err();
+        assert_eq!(code_of(&err), Some(ErrorCode::NoPerformer), "{err:#}");
+        assert!(err.to_string().contains("No source syncs"), "{err:#}");
+
+        let producer = backend.session().producer(PimDomain::Contact).unwrap();
+        assert!(producer.pending_actions("local").unwrap().is_empty());
+        let blob = backend
+            .session()
+            .reader
+            .blobs()
+            .path(&producer.hash(&created))
+            .unwrap();
+        assert!(!blob.exists(), "a refused create leaves no body behind");
+    }
+
+    /// A card whose blob is gone from the store has no local body: it
+    /// reports no version and matches none, as an unfetched one does.
+    #[test]
+    fn a_card_whose_blob_is_missing_has_no_version() {
+        use pimalaya_cli::error::code_of;
+
+        let (dir, mut backend) = store();
+        backend.create_card("book", JANE.to_vec()).unwrap();
+        drain(&dir);
+        let id = backend.list_cards("book", 0, None).unwrap().cards[0]
+            .id
+            .clone();
+        let hash = stored(&backend, &id).object.unwrap();
+        fs::remove_file(backend.session().reader.blobs().path(&hash).unwrap()).unwrap();
+
+        let listed = backend.list_cards("book", 0, None).unwrap();
+        assert_eq!(listed.cards[0].etag, None);
+        assert!(listed.errors.is_empty(), "{:?}", listed.errors);
+
+        let err = backend.delete_card("book", &id, Some(&hash.0)).unwrap_err();
+        assert_eq!(code_of(&err), Some(ErrorCode::PreconditionFailed));
+        assert_eq!(pending(&backend), 0);
+    }
+
+    /// A kind is a media type, read as io-pimdir reads it; a calendar is no
+    /// address book.
+    #[test]
+    fn an_address_book_is_told_by_its_media_type() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let store = PimdirStore::open(dir.path()).unwrap();
+            store.ensure_collection("versioned", CARD_KIND).unwrap();
+            store
+                .ensure_collection("calendar", "text/calendar")
+                .unwrap();
+        }
+
+        let mut backend = Opened::new(dir.path(), None).unwrap();
+        let ids: Vec<String> = backend
+            .list_addressbooks()
+            .unwrap()
+            .into_iter()
+            .map(|book| book.id)
+            .collect();
+        assert_eq!(ids, ["versioned"]);
+        assert!(backend.list_cards("calendar", 0, None).is_err());
+    }
+
+    /// One CLI view is one account: with nothing configured a store
+    /// grouping several is refused, naming them, until `pimdir.account`
+    /// picks one.
+    #[test]
+    fn an_unset_account_is_refused_on_a_store_grouping_several() {
+        let dir = tempfile::tempdir().unwrap();
+        for (account, id) in [("work", "work/book"), ("home", "home/book")] {
+            PimdirStore::open(dir.path())
+                .unwrap()
+                .for_account(account)
+                .ensure_collection(id, CARD_KIND)
+                .unwrap();
+        }
+        let open = |account: Option<&str>| Opened::new(dir.path(), account);
+
+        let err = match open(None) {
+            Ok(_) => panic!("an unset account opened a store grouping two"),
+            Err(err) => err.to_string(),
+        };
+        assert!(err.contains("home, work"), "{err}");
+
+        let ids: Vec<String> = open(Some("work"))
+            .unwrap()
+            .list_addressbooks()
+            .unwrap()
+            .into_iter()
+            .map(|book| book.id)
+            .collect();
+        assert_eq!(ids, ["work/book"]);
+    }
+
+    /// An undeclared collection, of the empty kind, belongs to no
+    /// application's kind: it is no address book, and its account is not
+    /// one holding contacts.
+    #[test]
+    fn an_undeclared_collection_is_no_address_book() {
+        let dir = tempfile::tempdir().unwrap();
+        for (account, id, kind) in [("work", "work/book", CARD_KIND), ("old", "old/any", "")] {
+            PimdirStore::open(dir.path())
+                .unwrap()
+                .for_account(account)
+                .ensure_collection(id, kind)
+                .unwrap();
+        }
+        let open = |account: Option<&str>| Opened::new(dir.path(), account).unwrap();
+
+        let ids: Vec<String> = open(None)
+            .list_addressbooks()
+            .unwrap()
+            .into_iter()
+            .map(|book| book.id)
+            .collect();
+        assert_eq!(ids, ["work/book"]);
+        assert!(open(Some("old")).list_addressbooks().unwrap().is_empty());
+    }
+
+    /// A configured account is accepted on a store holding no collection
+    /// yet: a first sync has not run, which is no misconfiguration.
+    #[test]
+    fn a_configured_account_opens_a_store_holding_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        drop(PimdirStore::open(dir.path()).unwrap());
+
+        let mut backend = Opened::new(dir.path(), Some("work")).unwrap();
+        assert!(backend.list_addressbooks().unwrap().is_empty());
+    }
+
+    /// What a command printed, as text and as JSON.
+    #[derive(Default)]
+    struct Captured {
+        text: String,
+        json: serde_json::Value,
+    }
+
+    impl Printer for Captured {
+        fn out<T: Display + serde::Serialize>(&mut self, data: T) -> Result<()> {
+            self.text = data.to_string();
+            self.json = serde_json::to_value(&data)?;
+            Ok(())
+        }
+
+        fn event<T: Display + serde::Serialize>(&mut self, _event: T) -> Result<()> {
+            Ok(())
+        }
+
+        fn out_bytes(&mut self, _bytes: Bytes) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A pimdir write reaches the server on the next sync, so the unified
+    /// commands say it is queued, never that the card was written, and
+    /// their JSON says so in `queued`, as every backend prints it.
+    #[test]
+    fn a_queued_write_says_it_is_queued() {
+        use clap::Parser;
+
+        use crate::shared::card::{
+            add::CardAddCommand, delete::CardDeleteCommand, update::CardUpdateCommand,
+        };
+
+        let (dir, mut backend) = store();
+        backend.create_card("book", JANE.to_vec()).unwrap();
+        drain(&dir);
+        let id = backend.list_cards("book", 0, None).unwrap().cards[0]
+            .id
+            .clone();
+        let joe = String::from_utf8(card(1, "Joe Bloggs")).unwrap();
+        let roe = String::from_utf8(JANE.to_vec())
+            .unwrap()
+            .replace("Jane Doe", "Jane Roe");
+        let mut out = Captured::default();
+
+        CardAddCommand::parse_from(["add", "-k", "book", &joe])
+            .execute(&mut out, &mut backend.client)
+            .unwrap();
+        assert!(out.text.contains("queued"), "{}", out.text);
+        assert!(!out.text.contains("successfully"), "{}", out.text);
+        assert_eq!(out.json, json!({ "id": "urn:uuid:card-1", "queued": true }));
+
+        CardUpdateCommand::parse_from(["update", "-k", "book", &id, &roe])
+            .execute(&mut out, &mut backend.client)
+            .unwrap();
+        assert!(out.text.contains("queued"), "{}", out.text);
+        assert!(!out.text.contains("successfully"), "{}", out.text);
+        assert_eq!(
+            out.json,
+            json!({ "id": id, "keptProperties": [], "queued": true })
+        );
+
+        CardDeleteCommand::parse_from(["delete", "-k", "book", &id])
+            .execute(&mut out, &mut backend.client)
+            .unwrap();
+        assert!(out.text.contains("queued"), "{}", out.text);
+        assert!(!out.text.contains("successfully"), "{}", out.text);
+        assert_eq!(out.json, json!({ "id": id, "queued": true }));
+    }
+
+    /// A create naming a `UID` the address book already holds, queued or
+    /// applied, is refused with its code and queues nothing: the owner
+    /// would park it at drain (pimdir STORAGE §15.3), so accepting it
+    /// would report a card no sync ever creates.
+    #[test]
+    fn a_create_naming_a_held_uid_is_refused() {
+        use pimalaya_cli::error::code_of;
+
+        let (dir, mut backend) = store();
+        backend.create_card("book", JANE.to_vec()).unwrap();
+
+        let err = backend.create_card("book", JANE.to_vec()).unwrap_err();
+        assert_eq!(code_of(&err), Some(ErrorCode::ItemDuplicate), "{err:#}");
+        assert_eq!(pending(&backend), 1);
+
+        drain(&dir);
+        let roe = String::from_utf8(JANE.to_vec())
+            .unwrap()
+            .replace("Jane Doe", "Jane Roe");
+        let before = objects(&dir);
+        let err = backend.create_card("book", roe.into_bytes()).unwrap_err();
+        assert_eq!(code_of(&err), Some(ErrorCode::ItemDuplicate), "{err:#}");
+        assert_eq!(pending(&backend), 0);
+        assert_eq!(objects(&dir), before, "a refused create leaves no body");
+        assert_eq!(backend.list_cards("book", 0, None).unwrap().cards.len(), 1);
+    }
+
+    /// Every file of the store's blob tree, sorted.
+    fn objects(dir: &tempfile::TempDir) -> Vec<PathBuf> {
+        fn walk(path: &Path, out: &mut Vec<PathBuf>) {
+            for entry in fs::read_dir(path).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else {
+                    out.push(path);
+                }
+            }
+        }
+
+        let mut out = Vec::new();
+        walk(&dir.path().join("objects"), &mut out);
+        out.sort();
+        out
+    }
+
+    /// Writes `body` as the card `jane.vcf` of `collection`, as a sync
+    /// pulling it from the server leaves it: stored, hydrated and clean.
+    fn pulled(dir: &tempfile::TempDir, collection: &str, body: &[u8]) {
+        use io_pimdir::{
+            change::PimdirWriteOp,
+            collection::PimdirCollectionId,
+            object::PimdirObject,
+            placement::{PimdirBase, PimdirHandle, PimdirPlacement, PimdirStatus},
+        };
+
+        let mut store = PimdirStore::open(dir.path())
+            .unwrap()
+            .for_source("carddav")
+            .unwrap();
+        let hash = store.hash(body);
+        let derived = contact::derive(body);
+        store
+            .write(vec![
+                PimdirWriteOp::StoreObject {
+                    object: PimdirObject {
+                        hash: hash.clone(),
+                        size: body.len(),
+                    },
+                    body: Some(body.to_vec()),
+                },
+                PimdirWriteOp::UpsertPlacement(PimdirPlacement {
+                    collection: PimdirCollectionId::from(collection),
+                    handle: PimdirHandle("jane.vcf".into()),
+                    link_id: Some(derived.link_id),
+                    object: Some(hash.clone()),
+                    level: PimdirLevel::Full,
+                    summary: derived.summary,
+                    sort_key: Default::default(),
+                    flags: PimdirFlags::default(),
+                    status: PimdirStatus::Clean,
+                    conflict_revision: None,
+                    server_object_id: None,
+                    conflict_object: None,
+                    base: Some(PimdirBase {
+                        flags: PimdirFlags::default(),
+                        revision: None,
+                        object: Some(hash),
+                    }),
+                    origin: None,
+                }),
+            ])
+            .unwrap();
+    }
+
+    /// A queued edit names the body it was made against (pimdir STORAGE
+    /// §15.3): a server change a sync brings in before the drain parks the
+    /// edit, rather than being overwritten without a merge.
+    #[test]
+    fn an_edit_whose_body_a_sync_replaced_is_parked() {
+        let (dir, mut backend) = store();
+        pulled(&dir, "book", JANE);
+        let id = backend.list_cards("book", 0, None).unwrap().cards[0]
+            .id
+            .clone();
+        let read = backend.get_card("book", &id).unwrap();
+        let rename = |name: &str| {
+            String::from_utf8(JANE.to_vec())
+                .unwrap()
+                .replace("Jane Doe", name)
+                .into_bytes()
+        };
+
+        backend
+            .update_card("book", &id, rename("Jane Roe"), read.etag.as_deref())
+            .unwrap();
+        pulled(&dir, "book", &rename("Jane Poe"));
+
+        let mut owner = PimdirStore::open(dir.path())
+            .unwrap()
+            .for_source("carddav")
+            .unwrap();
+        let report = owner.drain().unwrap();
+        assert_eq!((report.applied, report.parked), (0, 1), "{report:?}");
+        assert_eq!(
+            backend.get_card("book", &id).unwrap().contents,
+            rename("Jane Poe")
+        );
+    }
+
+    /// A queued delete names the body it was decided over (pimdir STORAGE
+    /// §15.3): a server change a sync brings in before the drain parks the
+    /// delete, rather than removing a body nobody read.
+    #[test]
+    fn a_delete_whose_body_a_sync_replaced_is_parked() {
+        let (dir, mut backend) = store();
+        pulled(&dir, "book", JANE);
+        let id = backend.list_cards("book", 0, None).unwrap().cards[0]
+            .id
+            .clone();
+        let read = backend.get_card("book", &id).unwrap();
+        let renamed = String::from_utf8(JANE.to_vec())
+            .unwrap()
+            .replace("Jane Doe", "Jane Poe")
+            .into_bytes();
+
+        backend
+            .delete_card("book", &id, read.etag.as_deref())
+            .unwrap();
+        pulled(&dir, "book", &renamed);
+
+        let mut owner = PimdirStore::open(dir.path())
+            .unwrap()
+            .for_source("carddav")
+            .unwrap();
+        let report = owner.drain().unwrap();
+        assert_eq!((report.applied, report.parked), (0, 1), "{report:?}");
+        assert_eq!(backend.get_card("book", &id).unwrap().contents, renamed);
+
+        let status = backend.raw().status().unwrap();
+        assert_eq!(status.parked.len(), 1, "{:?}", status.parked);
+        assert_eq!(status.parked[0].kind, "remove");
+    }
+
+    /// A write over a conflicted card states no resolution, so the owner
+    /// parks it (pimdir STORAGE §15.2, §15.3) rather than settle a
+    /// conflict nobody decided: the card and its diverging body stay.
+    #[test]
+    fn a_write_over_a_conflicted_card_is_parked() {
+        use io_pimdir::{
+            change::PimdirWriteOp,
+            collection::PimdirCollectionId,
+            object::PimdirObject,
+            placement::{PimdirBase, PimdirHandle, PimdirPlacement, PimdirStatus},
+        };
+
+        let (dir, mut backend) = store();
+        let rename = |name: &str| {
+            String::from_utf8(JANE.to_vec())
+                .unwrap()
+                .replace("Jane Doe", name)
+                .into_bytes()
+        };
+        // The card as `source` holds it under `handle`, in sync with its
+        // own server at `revision`.
+        let pull = |source: &str, handle: &str, body: &[u8], revision: &str| {
+            let mut store = PimdirStore::open(dir.path())
+                .unwrap()
+                .for_source(source)
+                .unwrap();
+            let hash = store.hash(body);
+            let derived = contact::derive(body);
+            store
+                .write(vec![
+                    PimdirWriteOp::StoreObject {
+                        object: PimdirObject {
+                            hash: hash.clone(),
+                            size: body.len(),
+                        },
+                        body: Some(body.to_vec()),
+                    },
+                    PimdirWriteOp::UpsertPlacement(PimdirPlacement {
+                        collection: PimdirCollectionId::from("book"),
+                        handle: PimdirHandle(handle.into()),
+                        link_id: Some(derived.link_id),
+                        object: Some(hash.clone()),
+                        level: PimdirLevel::Full,
+                        summary: derived.summary,
+                        sort_key: Default::default(),
+                        flags: PimdirFlags::default(),
+                        status: PimdirStatus::Clean,
+                        conflict_revision: None,
+                        server_object_id: None,
+                        conflict_object: None,
+                        base: Some(PimdirBase {
+                            flags: PimdirFlags::default(),
+                            revision: Some(revision.into()),
+                            object: Some(hash),
+                        }),
+                        origin: None,
+                    }),
+                ])
+                .unwrap()
+        };
+
+        // NOTE: two sources hold the card and each pulls another edit of
+        // it, so the second meets a divergence nobody decided.
+        pull("phone", "1", JANE, "v1");
+        pull("carddav", "jane.vcf", JANE, "e1");
+        pull("phone", "1", &rename("Jane Roe"), "v2");
+        let written = pull("carddav", "jane.vcf", &rename("Jane Poe"), "e2");
+        assert_eq!(written.conflicted.len(), 1, "no conflict to write over");
+
+        let id = backend.list_cards("book", 0, None).unwrap().cards[0]
+            .id
+            .clone();
+        let read = backend.get_card("book", &id).unwrap();
+        assert_eq!(read.contents, rename("Jane Roe"));
+
+        backend
+            .update_card("book", &id, rename("Jane Zoe"), read.etag.as_deref())
+            .unwrap();
+        backend
+            .delete_card("book", &id, read.etag.as_deref())
+            .unwrap();
+
+        let mut owner = PimdirStore::open(dir.path())
+            .unwrap()
+            .for_source("carddav")
+            .unwrap();
+        let report = owner.drain().unwrap();
+        assert_eq!((report.applied, report.parked), (0, 2), "{report:?}");
+        assert_eq!(
+            backend.get_card("book", &id).unwrap().contents,
+            rename("Jane Roe")
+        );
+
+        let status = backend.raw().status().unwrap();
+        let parked: Vec<_> = status.parked.iter().map(|row| &row.kind).collect();
+        assert_eq!(parked, ["update", "remove"]);
+    }
+
+    /// A guarded edit the owner parks, its body replaced by a sync before
+    /// the drain, shows in `pimdir status` with its row and the reason it
+    /// never applied, and only in the status of the account it targets.
+    #[test]
+    fn status_shows_the_parked_edit_of_the_account_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = |account: &str| Opened::new(dir.path(), Some(account)).unwrap();
+        let rename = |name: &str| {
+            String::from_utf8(JANE.to_vec())
+                .unwrap()
+                .replace("Jane Doe", name)
+                .into_bytes()
+        };
+
+        for (account, book) in [("work", "work/book"), ("home", "home/book")] {
+            synced(dir.path(), Some(account), book);
+            pulled(&dir, book, JANE);
+
+            let mut backend = open(account);
+            let id = backend.list_cards(book, 0, None).unwrap().cards[0]
+                .id
+                .clone();
+            let read = backend.get_card(book, &id).unwrap();
+            backend
+                .update_card(book, &id, rename("Jane Roe"), read.etag.as_deref())
+                .unwrap();
+            pulled(&dir, book, &rename("Jane Poe"));
+        }
+        let mut owner = PimdirStore::open(dir.path())
+            .unwrap()
+            .for_source("carddav")
+            .unwrap();
+        assert_eq!(owner.drain().unwrap().parked, 2);
+        drop(owner);
+
+        let status = open("work").raw().status().unwrap();
+        assert_eq!(status.account.as_deref(), Some("work"));
+        assert_eq!(status.accounts, ["home", "work"]);
+        let books: Vec<_> = status
+            .addressbooks
             .iter()
-            .map(|account| account.as_deref().unwrap_or("<ungrouped>"))
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
+            .map(|book| (book.id.as_str(), book.total, book.hydrated, book.queued))
+            .collect();
+        assert_eq!(books, [("work/book", 1, 1, 0)]);
 
-    if let Some(account) = &configured {
-        if !accounts.is_empty() && !accounts.contains(&configured) {
-            let message = format!(
-                "The pimdir store holds no account `{account}` ({}); fix `pimdir.account`",
-                names(&accounts),
-            );
-            return Err(CodedError::new(ErrorCode::StoreAccountUnknown, message).into());
-        }
+        assert_eq!(status.parked.len(), 1, "{:?}", status.parked);
+        let parked = &status.parked[0];
+        assert_eq!(parked.collection, "work/book");
+        assert_eq!(parked.kind, "update");
+        assert!(
+            parked.error.contains("body replaced since it was read"),
+            "{}",
+            parked.error
+        );
 
-        return Ok(configured);
+        let text = status.to_string();
+        let handle: PimdirActionHandle = parked.handle.parse().unwrap();
+        assert_eq!(handle.id, parked.row);
+        assert!(handle.store.is_some(), "{handle:?}");
+        let parked_line = [parked.handle.as_str(), "update", "work/book"];
+        let mut lines = text.lines();
+        let found = lines.any(|line| line.split_whitespace().take(3).eq(parked_line));
+        assert!(found, "{text}");
+        assert!(text.contains(&parked.error), "{text}");
+
+        let json = serde_json::to_value(&status).unwrap();
+        assert_eq!(json["parked"][0]["collection"], "work/book");
+        assert_eq!(json["parked"][0]["row"], parked.row);
+        assert_eq!(json["parked"][0]["handle"], parked.handle);
     }
 
-    let accounts = accounts_of(Some(CARD_KIND))?;
+    /// An update applied, then refused for good by the server it was
+    /// pushed to, reads applied on its card with the refusal in `pimdir
+    /// queue show`, and lists in `pimdir status` (pimdir STORAGE §15.4).
+    #[test]
+    fn a_refused_push_shows_on_its_row_and_in_the_status() {
+        use io_pimdir::{
+            change::{PimdirChangeKey, PimdirWriteOp},
+            collection::PimdirCollectionId,
+            placement::PimdirHandle,
+        };
 
-    match accounts.as_slice() {
-        [] | [_] => Ok(accounts.into_iter().next().flatten()),
-        _ => {
-            let message = format!(
-                "The pimdir store holds several accounts of contacts ({}); name one with \
-                 `pimdir.account`",
-                names(&accounts),
-            );
-            Err(CodedError::new(ErrorCode::StoreAccountAmbiguous, message).into())
+        let (dir, mut backend) = store();
+        pulled(&dir, "book", JANE);
+        let id = backend.list_cards("book", 0, None).unwrap().cards[0]
+            .id
+            .clone();
+        let renamed = String::from_utf8(JANE.to_vec())
+            .unwrap()
+            .replace("Jane Doe", "Jane Roe")
+            .into_bytes();
+        backend.update_card("book", &id, renamed, None).unwrap();
+        drain(&dir);
+        PimdirStore::open(dir.path())
+            .unwrap()
+            .for_source("carddav")
+            .unwrap()
+            .write(vec![PimdirWriteOp::RefusePlacement {
+                collection: PimdirCollectionId::from("book"),
+                handle: PimdirHandle("jane.vcf".into()),
+                key: PimdirChangeKey::from("892471aec94fc225"),
+                reason: String::from("403 Forbidden"),
+            }])
+            .unwrap();
+
+        // The update is the first row this store queued.
+        let row = backend.raw().named(&PimdirActionHandle::from(1)).unwrap();
+        let PimdirActionStatus::Applied {
+            applied_at,
+            collection,
+            seq,
+            refusals,
+        } = backend.raw().queue_row(1).unwrap()
+        else {
+            panic!("row 1 is not applied");
+        };
+        let show =
+            PimdirQueueShowOutput::applied(&row, applied_at, collection, seq, refusals, None);
+        let json = serde_json::to_value(&show).unwrap();
+        assert_eq!(json["state"], "applied", "{json}");
+        assert_eq!(json["itemId"], id.as_str(), "{json}");
+        assert_eq!(json["refusals"][0]["source"], "carddav", "{json}");
+        assert_eq!(json["refusals"][0]["collection"], "book", "{json}");
+        assert_eq!(json["refusals"][0]["reason"], "403 Forbidden", "{json}");
+        assert!(
+            show.to_string().contains("Refused by carddav in book at "),
+            "{show}"
+        );
+
+        let status = backend.raw().status().unwrap();
+        let json = serde_json::to_value(&status).unwrap();
+        assert_eq!(json["refused"][0]["addressbookId"], "book", "{json}");
+        assert_eq!(json["refused"][0]["itemId"], id.as_str(), "{json}");
+        assert_eq!(json["refused"][0]["source"], "carddav", "{json}");
+        assert_eq!(json["refused"][0]["reason"], "403 Forbidden", "{json}");
+        let text = status.to_string();
+        let row = [id.as_str(), "book", "carddav", "403"];
+        let found = text
+            .lines()
+            .any(|line| line.split_whitespace().take(4).eq(row));
+        assert!(found, "{text}");
+        assert!(text.contains("held until the card is edited"), "{text}");
+    }
+
+    /// A composed card refused as a duplicate keeps its composer file,
+    /// named in the error, as any failed write does: the edit is not lost
+    /// to a success that never was.
+    #[cfg(unix)]
+    #[test]
+    fn a_composed_duplicate_keeps_its_file() {
+        use clap::Parser;
+        use pimalaya_cli::error::code_of;
+
+        use crate::shared::card::add::CardAddCommand;
+
+        let (_dir, mut backend) = store();
+        backend.create_card("book", JANE.to_vec()).unwrap();
+        let jane = String::from_utf8(JANE.to_vec()).unwrap();
+        let mut out = Captured::default();
+
+        let err = CardAddCommand::parse_from([
+            "add",
+            "-k",
+            "book",
+            "-i",
+            "--composer",
+            // NOTE: a suffix glued to `-i` is what GNU and BSD sed both
+            // read as in-place.
+            "sed -i.bak s/Doe/Roe/",
+            &jane,
+        ])
+        .execute(&mut out, &mut backend.client)
+        .unwrap_err();
+        assert_eq!(code_of(&err), Some(ErrorCode::ItemDuplicate), "{err:#}");
+
+        let message = err.to_string();
+        let path = message
+            .split('"')
+            .nth(1)
+            .unwrap_or_else(|| panic!("no composer file named in: {message}"));
+        let kept = fs::read_to_string(path).unwrap();
+        fs::remove_file(path).unwrap();
+        fs::remove_file(format!("{path}.bak")).unwrap();
+        assert!(kept.contains("FN:Jane Roe"), "{kept}");
+        assert_eq!(pending(&backend), 1);
+    }
+
+    /// A root holding no store, a database declaring tables at
+    /// `user_version` 0 (another program's) and a write a syncing source
+    /// does not support (pimdir STORAGE §15.6) each carry the code
+    /// io-pimdir names, and none asks to delete anything.
+    #[test]
+    fn a_store_refusal_carries_its_code() {
+        use io_pimdir::capability::{self, PimdirCapability, PimdirSupport};
+        use pimalaya_cli::error::code_of;
+
+        let empty = tempfile::tempdir().unwrap();
+        let err = match Opened::new(empty.path(), None) {
+            Ok(_) => panic!("a root holding no store opened"),
+            Err(err) => err,
+        };
+        assert_eq!(code_of(&err), Some(ErrorCode::StoreUncreated), "{err:#}");
+        assert!(!format!("{err:#}").contains("delete"), "{err:#}");
+
+        // NOTE: SQLite keeps `PRAGMA user_version` big-endian at offset 60
+        // of the database header.
+        let (foreign, _) = store();
+        let mut db = OpenOptions::new()
+            .write(true)
+            .open(foreign.path().join("pimdir.db"))
+            .unwrap();
+        Seek::seek(&mut db, SeekFrom::Start(60)).unwrap();
+        Write::write_all(&mut db, &0u32.to_be_bytes()).unwrap();
+        drop(db);
+        let err = match Opened::new(foreign.path(), None) {
+            Ok(_) => panic!("a foreign database opened"),
+            Err(err) => err,
+        };
+        assert_eq!(code_of(&err), Some(ErrorCode::StoreForeign), "{err:#}");
+        assert!(!format!("{err:#}").contains("delete"), "{err:#}");
+
+        let (dir, mut backend) = store();
+        let declaration: Vec<PimdirCapability> = capability::CONTACTS
+            .iter()
+            .map(|name| PimdirCapability {
+                collection: None,
+                name: name.to_string(),
+                support: match *name == capability::CONTACTS_CARD_ADD {
+                    true => PimdirSupport::None,
+                    false => PimdirSupport::Full,
+                },
+                detail: None,
+            })
+            .collect();
+        PimdirStore::open(dir.path())
+            .unwrap()
+            .declare("carddav", &declaration)
+            .unwrap();
+
+        let err = backend.create_card("book", JANE.to_vec()).unwrap_err();
+        assert_eq!(code_of(&err), Some(ErrorCode::Unsupported), "{err:#}");
+        assert!(format!("{err:#}").contains(capability::CONTACTS_CARD_ADD));
+        assert_eq!(pending(&backend), 0);
+    }
+
+    /// Rewrites, in the closed store at `root`, every occurrence of `from`
+    /// into `to`, a string of the same length, so each record keeps its
+    /// size. The store is opened and closed as its owner first, so its
+    /// write-ahead log is checkpointed into pimdir.db and gone.
+    fn rewrite(root: &Path, from: &str, to: &str) {
+        assert_eq!(from.len(), to.len());
+        drop(PimdirStore::open(root).unwrap());
+        assert!(!root.join("pimdir.db-wal").exists());
+
+        let path = root.join("pimdir.db");
+        let mut db = fs::read(&path).unwrap();
+        let (from, to) = (from.as_bytes(), to.as_bytes());
+        let mut found = false;
+        for at in 0..=db.len() - from.len() {
+            if &db[at..at + from.len()] == from {
+                db[at..at + from.len()].copy_from_slice(to);
+                found = true;
+            }
         }
+        assert!(found, "no {from:?} in the store");
+        fs::write(&path, db).unwrap();
+    }
+
+    /// Marks the closed store at `root` with the format version `marker`,
+    /// as the sync engine that wrote it would have.
+    fn remark(root: &Path, marker: &str) {
+        let db = rusqlite::Connection::open(root.join("pimdir.db")).unwrap();
+        db.execute("UPDATE store_meta SET format_version = ?1", [marker])
+            .unwrap();
+    }
+
+    /// A store of another format version, here a draft-11 one a 0.x sync
+    /// engine wrote, carries `store-version` in io-pimdir's one wording,
+    /// cardamum named: drained by its engine, then set aside, never removed.
+    #[test]
+    fn a_store_of_an_earlier_version_is_drained_then_set_aside() {
+        use pimalaya_cli::error::code_of;
+
+        let (dir, backend) = store();
+        drop(backend);
+        remark(dir.path(), "storage-draft-11");
+
+        let err = match Opened::new(dir.path(), None) {
+            Ok(_) => panic!("a store of another version opened"),
+            Err(err) => err,
+        };
+        assert_eq!(code_of(&err), Some(ErrorCode::StoreVersion), "{err:#}");
+        let message = format!("{err:#}");
+        assert!(message.contains("storage-draft-11"), "{message}");
+        assert!(message.contains(FORMAT_VERSION), "{message}");
+        assert!(message.contains("earlier sync engine"), "{message}");
+        assert!(message.contains("cardamum reads"), "{message}");
+        assert!(message.contains("until nothing is queued"), "{message}");
+        assert!(message.contains("move its directory aside"), "{message}");
+        assert!(!message.contains("delete"), "{message}");
+    }
+
+    /// A store a later sync engine wrote asks for a later cardamum.
+    #[test]
+    fn a_store_of_a_later_version_asks_for_a_later_cardamum() {
+        use pimalaya_cli::error::code_of;
+
+        let (dir, backend) = store();
+        drop(backend);
+        remark(dir.path(), "storage-v2");
+
+        let err = match Opened::new(dir.path(), None) {
+            Ok(_) => panic!("a store of another version opened"),
+            Err(err) => err,
+        };
+        assert_eq!(code_of(&err), Some(ErrorCode::StoreVersion), "{err:#}");
+        let message = format!("{err:#}");
+        assert!(message.contains("later sync engine"), "{message}");
+        assert!(message.contains("upgrade cardamum"), "{message}");
+    }
+
+    /// A store another user can read is refused before anything opens,
+    /// with `store-exposed` (pimdir STORAGE §18).
+    #[cfg(unix)]
+    #[test]
+    fn a_store_others_can_read_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use pimalaya_cli::error::code_of;
+
+        let (dir, backend) = store();
+        drop(backend);
+        fs::set_permissions(dir.path(), Permissions::from_mode(0o755)).unwrap();
+
+        let err = match Opened::new(dir.path(), None) {
+            Ok(_) => panic!("a store others can read opened"),
+            Err(err) => err,
+        };
+        assert_eq!(code_of(&err), Some(ErrorCode::StoreExposed), "{err:#}");
+    }
+
+    /// A queued action whose payload misses its version, as only another
+    /// program writes one, fails no `pimdir status`: it counts as no
+    /// queued creation (`pimdir queue list` names it), and shows parked
+    /// once the owner's drain parks it.
+    #[test]
+    fn a_malformed_queued_action_is_parked_by_the_drain() {
+        let (dir, mut backend) = store();
+        backend.create_card("book", JANE.to_vec()).unwrap();
+        drop(backend);
+        rewrite(dir.path(), "\"v\":1", "\"w\":1");
+
+        let backend = Opened::new(dir.path(), None).unwrap();
+        let status = backend.raw().status().unwrap();
+        assert_eq!(status.addressbooks[0].queued, 0, "{status:?}");
+        assert!(status.parked.is_empty(), "{status:?}");
+
+        drain(&dir);
+        let status = backend.raw().status().unwrap();
+        assert_eq!(status.parked.len(), 1);
+    }
+
+    /// A queued creation lists in the queue by its row, the link id the
+    /// write reported and its full name, shows `pending`, and cancelling
+    /// it drops it from the queue, after which its row reads `unknown`.
+    #[test]
+    fn a_queued_card_lists_in_the_queue_until_cancelled() {
+        let (_dir, mut backend) = store();
+        let link_id = backend.create_card("book", JANE.to_vec()).unwrap();
+
+        let queued = backend.raw().pending_rows(None).unwrap().0;
+        assert_eq!(queued.len(), 1, "{queued:?}");
+        assert_eq!(queued[0].collection, "book");
+        assert_eq!(queued[0].kind, "add");
+        assert_eq!(queued[0].link_id.as_deref(), Some(link_id.as_str()));
+        assert_eq!(queued[0].item_id, None);
+        assert_eq!(queued[0].full_name.as_deref(), Some("Jane Doe"));
+        assert_eq!((queued[0].attempts, queued[0].unconfirmed), (0, false));
+        assert_eq!(queued[0].error, None);
+        assert_eq!(backend.raw().pending_rows(Some("book")).unwrap().0.len(), 1);
+
+        let row = queued[0].id;
+        let status = backend.raw().queue_row(row).unwrap();
+        assert!(
+            matches!(&status, PimdirActionStatus::Pending { kind, .. } if kind == "add"),
+            "{status:?}"
+        );
+
+        assert_eq!(backend.raw().cancel_queued(row).unwrap(), "add");
+        assert!(backend.raw().pending_rows(None).unwrap().0.is_empty());
+        assert_eq!(pending(&backend), 0);
+        let gone = backend.raw().queue_row(row).unwrap();
+        assert!(matches!(gone, PimdirActionStatus::Unknown), "{gone:?}");
+
+        let err = backend.raw().cancel_queued(row).unwrap_err().to_string();
+        assert!(err.contains("No queued action with row"), "{err}");
+    }
+
+    /// A row handle naming this store follows its row as the bare id does;
+    /// one naming another store reads `reset` and is not cancelled, under
+    /// `store-reset`, the row left queued.
+    #[test]
+    fn a_row_handle_is_followed_in_its_own_store_alone() {
+        use io_pimdir::{
+            client::producer::PimdirActionStatus,
+            codec::{PimdirActionHandle, PimdirStoreIdentity},
+        };
+        use pimalaya_cli::error::code_of;
+
+        let (_dir, backend) = store();
+        let link_id = contact::derive(JANE).link_id;
+        let handle = backend
+            .session()
+            .producer(PimDomain::Contact)
+            .unwrap()
+            .enqueue_with_body("book", JANE, |hash| PimdirAction::Add {
+                link_id: Some(link_id),
+                flags: PimdirFlags::default(),
+                object: Some(hash),
+                supersedes: None,
+            })
+            .unwrap()
+            .handle;
+        assert!(handle.store.is_some(), "{handle:?}");
+
+        let parsed: PimdirActionHandle = handle.to_string().parse().unwrap();
+        let status = backend.raw().queue_row(&parsed).unwrap();
+        assert!(
+            matches!(status, PimdirActionStatus::Pending { .. }),
+            "{status:?}"
+        );
+
+        let elsewhere = PimdirActionHandle {
+            id: handle.id,
+            store: Some(PimdirStoreIdentity {
+                store_id: String::from("0123456789abcdef0123456789abcdef"),
+                incarnation: 1,
+            }),
+        };
+        let status = backend.raw().queue_row(&elsewhere).unwrap();
+        assert!(matches!(status, PimdirActionStatus::Reset), "{status:?}");
+        let err = backend.raw().cancel_queued(&elsewhere).unwrap_err();
+        assert_eq!(code_of(&err), Some(ErrorCode::StoreReset), "{err:#}");
+        assert_eq!(pending(&backend), 1);
+
+        assert_eq!(backend.raw().cancel_queued(&parsed).unwrap(), "add");
+        assert_eq!(pending(&backend), 0);
+    }
+
+    /// `queue show` and `queue cancel` print the row with its handle beside
+    /// it, as `queue list` does: a bare id named under this store's
+    /// identity, a handle as given, in the JSON and in the text.
+    #[test]
+    fn show_and_cancel_print_the_row_with_its_handle() {
+        use clap::Parser;
+
+        use crate::pimdir::queue::{
+            cancel::PimdirQueueCancelCommand, show::PimdirQueueShowCommand,
+        };
+
+        let (_dir, mut backend) = store();
+        backend.create_card("book", JANE.to_vec()).unwrap();
+        let row = backend.raw().pending_rows(None).unwrap().0[0].id;
+        let named = handle(&backend.raw().store_identity().unwrap(), row);
+        let bare = row.to_string();
+
+        for given in [bare.as_str(), named.as_str()] {
+            let mut out = Captured::default();
+            PimdirQueueShowCommand::parse_from(["show", given])
+                .execute(&mut out, &backend.raw())
+                .unwrap();
+            assert_eq!(out.json["row"], row, "{}", out.json);
+            assert_eq!(out.json["handle"], named.as_str(), "{}", out.json);
+            assert_eq!(out.json["state"], "pending", "{}", out.json);
+            assert!(
+                out.text.starts_with(&format!("Row {named} ")),
+                "{}",
+                out.text
+            );
+        }
+
+        let mut out = Captured::default();
+        PimdirQueueCancelCommand::parse_from(["cancel", "-y", &bare])
+            .execute(&mut out, &backend.raw())
+            .unwrap();
+        assert_eq!(
+            out.json,
+            json!({
+                "row": row,
+                "handle": named,
+                "kind": "add",
+                "unconfirmed": false,
+            })
+        );
+        assert!(out.text.contains(&format!("(row {named})")), "{}", out.text);
+        assert_eq!(pending(&backend), 0);
+    }
+
+    /// A row the sync applied reads `applied` with the card it created,
+    /// the id `card read` takes, and is no longer cancelled.
+    #[test]
+    fn an_applied_creation_names_its_card_and_is_not_cancelled() {
+        let (dir, mut backend) = store();
+        backend.create_card("book", JANE.to_vec()).unwrap();
+        let row = backend.raw().pending_rows(None).unwrap().0[0].id;
+        drain(&dir);
+
+        let id = backend.list_cards("book", 0, None).unwrap().cards[0]
+            .id
+            .clone();
+        match backend.raw().queue_row(row).unwrap() {
+            PimdirActionStatus::Applied { seq, .. } => {
+                assert_eq!(seq.map(|seq| seq.to_string()), Some(id));
+            }
+            status => panic!("{status:?}"),
+        }
+
+        let err = backend.raw().cancel_queued(row).unwrap_err().to_string();
+        assert_eq!(err, format!("Row {row} was applied already"));
+    }
+
+    /// A parked row lists among the parked ones with its kind, in the
+    /// address book named and in every one, and an unknown address book
+    /// is refused.
+    #[test]
+    fn a_parked_row_lists_with_its_kind() {
+        let (dir, mut backend) = store();
+        pulled(&dir, "book", JANE);
+        let id = backend.list_cards("book", 0, None).unwrap().cards[0]
+            .id
+            .clone();
+        let read = backend.get_card("book", &id).unwrap();
+        backend
+            .delete_card("book", &id, read.etag.as_deref())
+            .unwrap();
+        let renamed = String::from_utf8(JANE.to_vec())
+            .unwrap()
+            .replace("Jane Doe", "Jane Poe")
+            .into_bytes();
+        pulled(&dir, "book", &renamed);
+        drain(&dir);
+
+        let parked = backend.raw().parked_rows(None).unwrap();
+        assert_eq!(parked.len(), 1, "{parked:?}");
+        assert_eq!(parked[0].kind, "remove");
+        assert_eq!(parked[0].collection, "book");
+        assert!(!parked[0].unconfirmed);
+        assert_eq!(parked[0].link_id, None);
+        assert_eq!(parked[0].item_id.as_deref(), Some(id.as_str()));
+        assert_eq!(parked[0].full_name.as_deref(), Some("Jane Poe"));
+        assert!(parked[0].error.is_some(), "{parked:?}");
+        assert_eq!(backend.raw().parked_rows(Some("book")).unwrap().len(), 1);
+
+        let err = backend.raw().parked_rows(Some("nope")).unwrap_err();
+        assert_eq!(
+            code_of::<ErrorCode>(&err),
+            Some(ErrorCode::AddressbookNotFound),
+        );
+
+        assert_eq!(backend.raw().cancel_queued(parked[0].id).unwrap(), "remove");
+        assert!(backend.raw().parked_rows(None).unwrap().is_empty());
+    }
+
+    /// A pending creation and a parked update print one row, the family's
+    /// (pimalaya-cli's output.md, scenario "A pending creation and a parked
+    /// update"): every key, the `add` with its link id and no card, the
+    /// `update` with the card it updates and why it was parked.
+    #[test]
+    fn a_pending_creation_and_a_parked_update_share_the_row() {
+        use crate::pimdir::queue::list::PimdirQueueListOutput;
+
+        const ANN: &[u8] =
+            b"BEGIN:VCARD\r\nVERSION:4.0\r\nUID:urn:uuid:c2\r\nFN:Ann Lee\r\nEND:VCARD\r\n";
+
+        let (dir, mut backend) = store();
+        pulled(&dir, "book", JANE);
+        let id = backend.list_cards("book", 0, None).unwrap().cards[0]
+            .id
+            .clone();
+        let read = backend.get_card("book", &id).unwrap();
+        let rename = |name: &str| {
+            String::from_utf8(JANE.to_vec())
+                .unwrap()
+                .replace("Jane Doe", name)
+                .into_bytes()
+        };
+        backend
+            .update_card("book", &id, rename("Jane Roe"), read.etag.as_deref())
+            .unwrap();
+        pulled(&dir, "book", &rename("Jane Poe"));
+        drain(&dir);
+        let link_id = backend.create_card("book", ANN.to_vec()).unwrap();
+
+        let output = PimdirQueueListOutput {
+            account: String::from("perso"),
+            addressbook: None,
+            actions: backend.raw().pending_rows(None).unwrap().0,
+            parked: backend.raw().parked_rows(None).unwrap(),
+            errors: Vec::new(),
+        };
+        let json = serde_json::to_value(&output).unwrap();
+        let (add, update) = (&json["actions"][0], &json["parked"][0]);
+
+        let keys = [
+            "row",
+            "handle",
+            "kind",
+            "collection",
+            "linkId",
+            "itemId",
+            "producer",
+            "queuedAt",
+            "attempts",
+            "unconfirmed",
+            "error",
+            "fullName",
+        ];
+        for row in [add, update] {
+            let mut printed: Vec<&str> = row
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            printed.sort_unstable();
+            let mut expected = keys.to_vec();
+            expected.sort_unstable();
+            assert_eq!(printed, expected, "{row}");
+        }
+
+        assert_eq!(add["kind"], "add", "{add}");
+        assert_eq!(add["linkId"], link_id.as_str(), "{add}");
+        assert_eq!(add["itemId"], serde_json::Value::Null, "{add}");
+        assert_eq!(add["error"], serde_json::Value::Null, "{add}");
+        assert_eq!(add["fullName"], "Ann Lee", "{add}");
+
+        assert_eq!(update["kind"], "update", "{update}");
+        assert_eq!(update["linkId"], serde_json::Value::Null, "{update}");
+        assert_eq!(update["itemId"], id.as_str(), "{update}");
+        assert!(update["error"].is_string(), "{update}");
+        assert_eq!(update["fullName"], "Jane Roe", "{update}");
+
+        let handle: PimdirActionHandle = add["handle"].as_str().unwrap().parse().unwrap();
+        assert_eq!(add["row"], handle.id, "{add}");
+        assert_eq!(handle.store, Some(backend.raw().store_identity().unwrap()));
+        assert!(matches!(
+            backend.raw().queue_row(handle.clone()).unwrap(),
+            PimdirActionStatus::Pending { .. }
+        ));
+        backend.raw().cancel_queued(handle).unwrap();
+        assert!(backend.raw().pending_rows(None).unwrap().0.is_empty());
+    }
+
+    /// Every pending row lists, of every kind: an update and a removal of
+    /// stored cards beside a creation, each shown as listed.
+    #[test]
+    fn every_pending_row_lists_whatever_its_kind() {
+        let (dir, mut backend) = store();
+        pulled(&dir, "book", JANE);
+        let id = backend.list_cards("book", 0, None).unwrap().cards[0]
+            .id
+            .clone();
+        let renamed = String::from_utf8(JANE.to_vec())
+            .unwrap()
+            .replace("Jane Doe", "Jane Roe")
+            .into_bytes();
+        backend.update_card("book", &id, renamed, None).unwrap();
+        backend.delete_card("book", &id, None).unwrap();
+
+        let (rows, errors) = backend.raw().pending_rows(None).unwrap();
+        assert!(errors.is_empty(), "{errors:?}");
+        let kinds: Vec<&str> = rows.iter().map(|row| row.kind.as_str()).collect();
+        assert_eq!(kinds, ["update", "remove"], "{rows:?}");
+        assert_eq!(rows[1].item_id.as_deref(), Some(id.as_str()));
+
+        let handle = backend
+            .raw()
+            .named(&PimdirActionHandle::from(rows[1].id))
+            .unwrap();
+        let listed = backend.raw().listed_row(&handle, "book").unwrap();
+        assert_eq!(
+            serde_json::to_value(&listed).unwrap(),
+            serde_json::to_value(&rows[1]).unwrap()
+        );
+    }
+
+    /// A pending row that does not decode is an item error naming it by
+    /// its handle and its address book, coded `action-malformed`, the
+    /// other rows of that address book listed.
+    #[test]
+    fn an_undecodable_pending_row_is_an_item_error() {
+        const ANN: &[u8] =
+            b"BEGIN:VCARD\r\nVERSION:4.0\r\nUID:urn:uuid:c2\r\nFN:Ann Lee\r\nEND:VCARD\r\n";
+
+        let (dir, mut backend) = store();
+        backend.create_card("book", JANE.to_vec()).unwrap();
+        let bad = backend.raw().pending_rows(None).unwrap().0[0]
+            .handle
+            .clone();
+        drop(backend);
+        rewrite(dir.path(), "\"v\":1", "\"w\":1");
+
+        let mut backend = Opened::new(dir.path(), None).unwrap();
+        backend.create_card("book", ANN.to_vec()).unwrap();
+
+        let (rows, errors) = backend.raw().pending_rows(None).unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].full_name.as_deref(), Some("Ann Lee"));
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].id.as_deref(), Some(bad.as_str()));
+        assert_eq!(errors[0].code, Some(ErrorCode::ActionMalformed));
+        assert!(errors[0].error.contains("`book`"), "{errors:?}");
+        assert!(errors[0].error.contains(&bad), "{errors:?}");
+    }
+
+    /// A `set-property` another program queues on a card lists as any row,
+    /// naming the card it changes, and `queue show` and `queue cancel`
+    /// take it.
+    #[test]
+    fn a_set_property_row_names_its_card() {
+        use clap::Parser;
+        use io_pimdir::client::producer::PimdirProducer;
+
+        use crate::pimdir::queue::{
+            cancel::PimdirQueueCancelCommand, show::PimdirQueueShowCommand,
+        };
+
+        let (dir, mut backend) = store();
+        pulled(&dir, "book", JANE);
+        let id = backend.list_cards("book", 0, None).unwrap().cards[0]
+            .id
+            .clone();
+        let action = PimdirAction::SetProperty {
+            seq: id.parse().unwrap(),
+            key: String::from(LABEL),
+            add: vec![String::from("vip")],
+            remove: Vec::new(),
+        };
+        PimdirProducer::open(dir.path(), "labeller")
+            .unwrap()
+            .enqueue("book", &action, None)
+            .unwrap();
+
+        let (rows, errors) = backend.raw().pending_rows(None).unwrap();
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        let json = serde_json::to_value(&rows[0]).unwrap();
+        assert_eq!(json["kind"], "set-property", "{json}");
+        assert_eq!(json["itemId"], id.as_str(), "{json}");
+        assert_eq!(json["fullName"], "Jane Doe", "{json}");
+        assert_eq!(json["linkId"], serde_json::Value::Null, "{json}");
+        let row = rows[0].id.to_string();
+
+        let mut out = Captured::default();
+        PimdirQueueShowCommand::parse_from(["show", &row])
+            .execute(&mut out, &backend.raw())
+            .unwrap();
+        assert_eq!(out.json["kind"], "set-property", "{}", out.json);
+        assert_eq!(out.json["state"], "pending", "{}", out.json);
+
+        let mut out = Captured::default();
+        PimdirQueueCancelCommand::parse_from(["cancel", "-y", &row])
+            .execute(&mut out, &backend.raw())
+            .unwrap();
+        assert_eq!(out.json["kind"], "set-property", "{}", out.json);
+        assert_eq!(pending(&backend), 0);
     }
 }

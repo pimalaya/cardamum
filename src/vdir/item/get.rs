@@ -6,14 +6,17 @@ use core::fmt;
 
 use anyhow::Result;
 use clap::Parser;
-use io_vdir::item::VdirItemKind;
+use io_vdir::{client::VdirRun, item::VdirItemKind};
 use pimalaya_cli::{output::Bytes, printer::Printer};
 use schemars::JsonSchema;
 use serde::Serialize;
 
 use crate::{
     shared::card::read::{CardContents, CardEncoding},
-    vdir::{client::VdirClient, item::input::kind_str},
+    vdir::{
+        client::{VdirClient, error},
+        item::input::kind_str,
+    },
 };
 
 /// Read the raw bytes of the given item.
@@ -32,9 +35,9 @@ pub struct VdirItemGetCommand {
 }
 
 impl VdirItemGetCommand {
-    pub fn execute(self, printer: &mut impl Printer, client: VdirClient) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, mut client: VdirClient) -> Result<()> {
         let path = client.collection_path(&self.collection)?;
-        let item = client.get_item(path, &self.id)?;
+        let item = client.app.vdir_item_get(&path, &self.id).map_err(error)?;
         let contents = CardContents::new(item.contents);
 
         // NOTE: an item that is not UTF-8 goes out as its bytes in text,
@@ -81,12 +84,15 @@ impl fmt::Display for VdirItemGetOutput {
 mod tests {
     use std::fs;
 
+    use io_vdir::{path::VdirPath, pim::VdirPimSession};
     use pimalaya_cli::printer::CapturePrinter;
     use serde_json::json;
     use tempfile::TempDir;
 
-    use super::VdirItemGetCommand;
-    use crate::{config::VdirConfig, vdir::client::VdirClient};
+    use crate::{
+        app::App,
+        vdir::{client::VdirClient, item::get::VdirItemGetCommand},
+    };
 
     /// An item prints as stored beside its `encoding`, its bytes as text
     /// when they are UTF-8 and as base64 otherwise, where one that is not
@@ -99,15 +105,19 @@ mod tests {
         fs::write(root.path().join("book/b.vcf"), b"FN:Ad\xe9\r\n").unwrap();
 
         let get = |id: &str| {
-            let config = VdirConfig {
-                root: root.path().display().to_string(),
+            let session = VdirPimSession {
+                root: VdirPath::from(root.path().display().to_string()),
             };
             let cmd = VdirItemGetCommand {
                 collection: String::from("book"),
                 id: id.to_owned(),
             };
             let mut printer = CapturePrinter::default();
-            cmd.execute(&mut printer, VdirClient::new(config)).unwrap();
+            let client = VdirClient {
+                app: &mut App::local(),
+                session: &session,
+            };
+            cmd.execute(&mut printer, client).unwrap();
             printer.into_single().unwrap()
         };
 

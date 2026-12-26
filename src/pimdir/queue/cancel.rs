@@ -16,8 +16,8 @@ use schemars::JsonSchema;
 use serde::Serialize;
 
 use crate::{
-    error::ErrorCode,
-    pimdir::backend::{PimdirBackend, uncancellable},
+    error::code::ErrorCode,
+    pimdir::client::{PimdirClient, uncancellable},
 };
 
 /// Cancel one queued or parked action, by the row id `queue list` prints,
@@ -52,8 +52,8 @@ pub struct PimdirQueueCancelCommand {
 
 impl PimdirQueueCancelCommand {
     /// Retracts the queued action the row id names.
-    pub fn execute(self, printer: &mut impl Printer, backend: &PimdirBackend) -> Result<()> {
-        let (named, unconfirmed) = match backend.queue_row(&self.id)? {
+    pub fn execute(self, printer: &mut impl Printer, client: &PimdirClient) -> Result<()> {
+        let (named, unconfirmed) = match client.queue_row(&self.id)? {
             PimdirActionStatus::Pending { kind, .. } | PimdirActionStatus::Parked { kind, .. } => {
                 (kind, false)
             }
@@ -85,8 +85,8 @@ impl PimdirQueueCancelCommand {
             bail!("Cancellation aborted");
         }
 
-        let handle = backend.named(&self.id)?;
-        let kind = backend.cancel_queued(&self.id)?;
+        let handle = client.named(&self.id)?;
+        let kind = client.cancel_queued(&self.id)?;
         printer.out(PimdirQueueCancelOutput {
             row: handle.id,
             handle: handle.to_string(),
@@ -129,7 +129,9 @@ impl fmt::Display for PimdirQueueCancelOutput {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use serde_json::json;
+
+    use crate::pimdir::queue::cancel::*;
 
     /// Cancelling an unconfirmed row drops it from the queue and undoes
     /// nothing its performer sent (pimdir STORAGE §15.2), so the output
@@ -146,7 +148,7 @@ mod tests {
         let json = serde_json::to_value(&cancelled).unwrap();
         assert_eq!(
             json,
-            serde_json::json!({
+            json!({
                 "row": 9,
                 "handle": "e2646df031cd876334410c4df14ebd86.1.9",
                 "kind": "add",

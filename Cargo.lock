@@ -806,7 +806,7 @@ dependencies = [
 [[package]]
 name = "io-gpeople"
 version = "0.9.1"
-source = "git+https://github.com/pimalaya/io-gpeople?branch=coroutine-v2#29a4b0e1fd0dd79cbb9913272d9675522648d377"
+source = "git+https://github.com/pimalaya/io-gpeople?branch=coroutine-v2#1c8f0a49a63977de290f019cf3af549d6e871a80"
 dependencies = [
  "base64-codec",
  "io-free",
@@ -919,7 +919,7 @@ dependencies = [
 [[package]]
 name = "io-oauth"
 version = "0.8.0"
-source = "git+https://github.com/pimalaya/io-oauth?branch=coroutine-v2#54c316a2ebc81271ad729e22b1f6f41eff1573e7"
+source = "git+https://github.com/pimalaya/io-oauth?branch=coroutine-v2#99c85892c99f0b287c0dfa88f5ed7b62421fd636"
 dependencies = [
  "base64-codec",
  "getrandom 0.4.3",
@@ -955,7 +955,7 @@ dependencies = [
 [[package]]
 name = "io-pim-backends"
 version = "0.1.0"
-source = "git+https://github.com/pimalaya/io-pim-backends?branch=master#7bb76287690ce22c57f92622303e54cbe60a3d46"
+source = "git+https://github.com/pimalaya/io-pim-backends?branch=master#58c7fe3d920a057815f13e5bb8ab1a1fb5f7c78b"
 dependencies = [
  "io-free",
  "io-gpeople",
@@ -1091,7 +1091,7 @@ dependencies = [
 [[package]]
 name = "io-webdav"
 version = "0.14.0"
-source = "git+https://github.com/pimalaya/io-webdav?branch=coroutine-v2#802b42a7340efe62001bec3547df50631dff728e"
+source = "git+https://github.com/pimalaya/io-webdav?branch=coroutine-v2#1c05799041c821b62f992996a51fb3f9b5c6d65f"
 dependencies = [
  "io-free",
  "io-http",

@@ -763,7 +763,7 @@ dependencies = [
 [[package]]
 name = "io-env"
 version = "0.1.0"
-source = "git+https://github.com/pimalaya/io-env?branch=master#89ceaa031558a14da2c2226d8c41995983e1a51e"
+source = "git+https://github.com/pimalaya/io-env?branch=master#f859d7741185ac2d403f36c936294f2a81d0e8c5"
 dependencies = [
  "io-free",
 ]
@@ -771,7 +771,7 @@ dependencies = [
 [[package]]
 name = "io-env-std"
 version = "0.1.0"
-source = "git+https://github.com/pimalaya/io-env-std?branch=master#21064c73db546d6209cc08eb29115d203c2be502"
+source = "git+https://github.com/pimalaya/io-env-std?branch=master#098abb6ec142eeb44a99fd7c859b404645de5ce7"
 dependencies = [
  "gethostname",
  "io-env",
@@ -782,12 +782,12 @@ dependencies = [
 [[package]]
 name = "io-free"
 version = "0.1.0"
-source = "git+https://github.com/pimalaya/io-free?branch=master#1d9f95f58ca6794785e0e0cbd3f7a885db403be5"
+source = "git+https://github.com/pimalaya/io-free?branch=master#2b6c38eac2506d8989aca6d1cd994dd6986d8a8b"
 
 [[package]]
 name = "io-fs"
 version = "0.1.0"
-source = "git+https://github.com/pimalaya/io-fs?branch=master#d8c9027c99e250c7ba520e3705300170626be274"
+source = "git+https://github.com/pimalaya/io-fs?branch=master#0914e7f04308b30b198b960cbe779a07e04a11f6"
 dependencies = [
  "io-free",
 ]
@@ -795,7 +795,7 @@ dependencies = [
 [[package]]
 name = "io-fs-std"
 version = "0.1.0"
-source = "git+https://github.com/pimalaya/io-fs-std?branch=master#def374deef691241fbcc3e5d661f07560bc26960"
+source = "git+https://github.com/pimalaya/io-fs-std?branch=master#6ba4e28d7817bb63ae174a7f491842369228e9b2"
 dependencies = [
  "io-free",
  "io-fs",
@@ -806,7 +806,7 @@ dependencies = [
 [[package]]
 name = "io-gpeople"
 version = "0.9.1"
-source = "git+https://github.com/pimalaya/io-gpeople?branch=coroutine-v2#fb96dd00d4cb698675cd66d25663fc07175a15c3"
+source = "git+https://github.com/pimalaya/io-gpeople?branch=coroutine-v2#29a4b0e1fd0dd79cbb9913272d9675522648d377"
 dependencies = [
  "base64-codec",
  "io-free",
@@ -824,7 +824,7 @@ dependencies = [
 [[package]]
 name = "io-http"
 version = "0.9.0"
-source = "git+https://github.com/pimalaya/io-http?branch=coroutine-v2#dc189e8d636ff1cda6570cb0da4f0b8db8eb224e"
+source = "git+https://github.com/pimalaya/io-http?branch=coroutine-v2#1629568ee2cd1adb336f0397a3900c9ebe1f9858"
 dependencies = [
  "base64-codec",
  "httparse",
@@ -840,7 +840,7 @@ dependencies = [
 [[package]]
 name = "io-jmap"
 version = "0.11.1"
-source = "git+https://github.com/pimalaya/io-jmap?branch=coroutine-v2#2fe9c417b63a48bdd5ca029f34cd61e3953fd195"
+source = "git+https://github.com/pimalaya/io-jmap?branch=coroutine-v2#e174063d698b24f59b2bdcc3792a181e2c35c013"
 dependencies = [
  "base64-codec",
  "blake3",
@@ -862,7 +862,7 @@ dependencies = [
 [[package]]
 name = "io-msgraph"
 version = "0.11.1"
-source = "git+https://github.com/pimalaya/io-msgraph?branch=coroutine-v2#838d1df9eb5d505d21b1da1185e6101fa2e97920"
+source = "git+https://github.com/pimalaya/io-msgraph?branch=coroutine-v2#80da0cf2a4aca627846e632f4ce4343b2770d079"
 dependencies = [
  "base64-codec",
  "chrono",
@@ -882,7 +882,7 @@ dependencies = [
 [[package]]
 name = "io-net"
 version = "0.1.0"
-source = "git+https://github.com/pimalaya/io-net?branch=master#bf68dae7a010327039eb2e5775cdb9aadcd791a9"
+source = "git+https://github.com/pimalaya/io-net?branch=master#0f97a92d90a4729e8025904fd48b141738e3d796"
 dependencies = [
  "io-free",
 ]
@@ -890,7 +890,7 @@ dependencies = [
 [[package]]
 name = "io-net-std"
 version = "0.1.0"
-source = "git+https://github.com/pimalaya/io-net-std?branch=master#e49e49049892ce833e4fe24588e8b6a390a34567"
+source = "git+https://github.com/pimalaya/io-net-std?branch=master#5ef464d78468737592a5bd16f725957ab3acaaac"
 dependencies = [
  "io-env",
  "io-free",
@@ -911,7 +911,7 @@ dependencies = [
 [[package]]
 name = "io-notify"
 version = "0.1.0"
-source = "git+https://github.com/pimalaya/io-notify?branch=master#efc474e8a581733bd6480768508b17bce42f8ad4"
+source = "git+https://github.com/pimalaya/io-notify?branch=master#6e04360a39a0763474eab7b7593101c551fee283"
 dependencies = [
  "io-free",
 ]
@@ -919,7 +919,7 @@ dependencies = [
 [[package]]
 name = "io-oauth"
 version = "0.8.0"
-source = "git+https://github.com/pimalaya/io-oauth?branch=coroutine-v2#b1922bc4f383f0c794cd1260f38662cc2afe5362"
+source = "git+https://github.com/pimalaya/io-oauth?branch=coroutine-v2#54c316a2ebc81271ad729e22b1f6f41eff1573e7"
 dependencies = [
  "base64-codec",
  "getrandom 0.4.3",
@@ -940,7 +940,7 @@ dependencies = [
 [[package]]
 name = "io-pim"
 version = "0.1.0"
-source = "git+https://github.com/pimalaya/io-pim?branch=master#9d419b2fc720468434dfbc0116d672d2fa62639d"
+source = "git+https://github.com/pimalaya/io-pim?branch=master#bea2a4d861861467e09f57bdca1649a9152f968f"
 dependencies = [
  "chrono",
  "io-free",
@@ -955,7 +955,7 @@ dependencies = [
 [[package]]
 name = "io-pim-backends"
 version = "0.1.0"
-source = "git+https://github.com/pimalaya/io-pim-backends?branch=master#a09dcdfa865890dfd44876990edec9f8a19d6a74"
+source = "git+https://github.com/pimalaya/io-pim-backends?branch=master#e6b7dc7a286f52249ebac9dc57639f1dbb4a3f6e"
 dependencies = [
  "io-free",
  "io-gpeople",
@@ -970,7 +970,7 @@ dependencies = [
 [[package]]
 name = "io-pimdir"
 version = "1.0.0"
-source = "git+https://github.com/pimalaya/io-pimdir?branch=coroutine-v2#06e1ad5c9194f2b7ea3a07683a3cf6f77b0edbda"
+source = "git+https://github.com/pimalaya/io-pimdir?branch=coroutine-v2#ea8cf34fc45e6e64511094f365840f1c13e5c557"
 dependencies = [
  "blake3",
  "chrono",
@@ -995,7 +995,7 @@ dependencies = [
 [[package]]
 name = "io-process"
 version = "0.1.0"
-source = "git+https://github.com/pimalaya/io-process?branch=master#45da1220f3d4d97a6bf76e5031d0a748c657645e"
+source = "git+https://github.com/pimalaya/io-process?branch=master#dbc34201377abd064efc709e77babca92f5df197"
 dependencies = [
  "io-free",
 ]
@@ -1003,7 +1003,7 @@ dependencies = [
 [[package]]
 name = "io-process-std"
 version = "0.1.0"
-source = "git+https://github.com/pimalaya/io-process-std?branch=master#64fabdf853f11d1bd774e3b1e801b094a76de36c"
+source = "git+https://github.com/pimalaya/io-process-std?branch=master#e5149623aaeeb4869d0b2f3d03f2092e01845aa3"
 dependencies = [
  "io-free",
  "io-process",
@@ -1013,7 +1013,7 @@ dependencies = [
 [[package]]
 name = "io-random"
 version = "0.1.0"
-source = "git+https://github.com/pimalaya/io-random?branch=master#a12633e497894ab885ab61605505eddd7592e7b6"
+source = "git+https://github.com/pimalaya/io-random?branch=master#9b68e8591bbe0475b0860e6f8bc7d771485ab8fc"
 dependencies = [
  "io-free",
 ]
@@ -1021,7 +1021,7 @@ dependencies = [
 [[package]]
 name = "io-random-std"
 version = "0.1.0"
-source = "git+https://github.com/pimalaya/io-random-std?branch=master#2696c5e4f5b8e768cc13b0ce7bb4f9461c9708c0"
+source = "git+https://github.com/pimalaya/io-random-std?branch=master#34fc7d584702eb149e8088356e79edae26976fb7"
 dependencies = [
  "getrandom 0.4.3",
  "io-free",
@@ -1032,7 +1032,7 @@ dependencies = [
 [[package]]
 name = "io-sasl"
 version = "0.3.0"
-source = "git+https://github.com/pimalaya/io-sasl?branch=coroutine-v2#183834693d7721172fbe35d4bd0618d2941750ce"
+source = "git+https://github.com/pimalaya/io-sasl?branch=coroutine-v2#8daac2f2d787fbdc89b9e347d83c599f9f9c0f8e"
 dependencies = [
  "base64-codec",
  "hmac",
@@ -1048,7 +1048,7 @@ dependencies = [
 [[package]]
 name = "io-socks"
 version = "0.1.0"
-source = "git+https://github.com/pimalaya/io-socks?branch=master#bae377d17731f213a56805cc1f420c8911eae4e5"
+source = "git+https://github.com/pimalaya/io-socks?branch=master#f65fba6bf5606c9caa6a8d976b03bf32a38acd27"
 dependencies = [
  "io-free",
  "io-net",
@@ -1059,7 +1059,7 @@ dependencies = [
 [[package]]
 name = "io-time"
 version = "0.1.0"
-source = "git+https://github.com/pimalaya/io-time?branch=master#d1a98e32938edd9b2d24ba7782874e5c2f6fa124"
+source = "git+https://github.com/pimalaya/io-time?branch=master#d8c82562506af158540662bf785f60129a9ef510"
 dependencies = [
  "io-free",
 ]
@@ -1067,7 +1067,7 @@ dependencies = [
 [[package]]
 name = "io-time-std"
 version = "0.1.0"
-source = "git+https://github.com/pimalaya/io-time-std?branch=master#61e71dd496553dd1e2892a9b30d2dc279f9e2a48"
+source = "git+https://github.com/pimalaya/io-time-std?branch=master#75d5a25a0e49f9edcd1df56af726fb0039af4a53"
 dependencies = [
  "io-free",
  "io-time",
@@ -1077,7 +1077,7 @@ dependencies = [
 [[package]]
 name = "io-vdir"
 version = "0.3.0"
-source = "git+https://github.com/pimalaya/io-vdir?branch=coroutine-v2#ec2e5a42f3a9e83e3d483f8790c8b6407a2fdddf"
+source = "git+https://github.com/pimalaya/io-vdir?branch=coroutine-v2#4695d6292b281a62563cb8036b315b88081f6cc4"
 dependencies = [
  "io-free",
  "io-fs",
@@ -1091,7 +1091,7 @@ dependencies = [
 [[package]]
 name = "io-webdav"
 version = "0.14.0"
-source = "git+https://github.com/pimalaya/io-webdav?branch=coroutine-v2#116154805961073be18299e18858b5e68ff19985"
+source = "git+https://github.com/pimalaya/io-webdav?branch=coroutine-v2#802b42a7340efe62001bec3547df50631dff728e"
 dependencies = [
  "io-free",
  "io-http",
@@ -1477,7 +1477,7 @@ dependencies = [
 [[package]]
 name = "pimalaya-config"
 version = "0.6.0"
-source = "git+https://github.com/pimalaya/config?branch=coroutine-v2#a6cdb3e08bb593d84e895510a9efb4a3978cecc5"
+source = "git+https://github.com/pimalaya/config?branch=coroutine-v2#1ef2b05b846115db72c99f0db970ddcf433f42bf"
 dependencies = [
  "io-env",
  "io-free",

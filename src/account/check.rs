@@ -14,7 +14,7 @@ use anyhow::Result;
 #[cfg(feature = "vdir")]
 use anyhow::bail;
 use clap::Parser;
-#[cfg(any(feature = "msgraph", feature = "gpeople"))]
+#[cfg(any(feature = "jmap", feature = "msgraph", feature = "gpeople"))]
 use io_pim::{capability::PimCapability, collection::PimCollectionListParams, run::PimRun};
 #[cfg(feature = "pimdir")]
 use io_pimdir::client::pim::PimdirItemDomain;
@@ -36,7 +36,7 @@ use crate::client::endpoint;
 use crate::client::opened;
 #[cfg(network)]
 use crate::config::AccountConfig;
-#[cfg(any(feature = "carddav", feature = "msgraph", feature = "gpeople"))]
+#[cfg(network)]
 use crate::error::pim::report;
 #[cfg(feature = "pimdir")]
 use crate::pimdir::{client::PimdirClient, error::failure};
@@ -148,7 +148,7 @@ fn connect(client: &mut Client, backend: Backend) -> Result<()> {
         #[cfg(feature = "carddav")]
         Backend::Carddav => connect_carddav(client),
         #[cfg(feature = "jmap")]
-        Backend::Jmap => client.open(backend),
+        Backend::Jmap => list_addressbooks(client, backend),
         #[cfg(feature = "msgraph")]
         Backend::Msgraph => list_addressbooks(client, backend),
         #[cfg(feature = "gpeople")]
@@ -208,9 +208,10 @@ fn connect_pimdir(client: &mut Client) -> Result<()> {
     PimdirClient { session }.probe()
 }
 
-/// Opens `backend`, whose opening sends nothing, and lists its address
-/// books, proving the token works.
-#[cfg(any(feature = "msgraph", feature = "gpeople"))]
+/// Opens `backend` and lists its address books, proving the token and
+/// the API work: opening Graph or People sends nothing, and a JMAP
+/// session may name an API out of reach.
+#[cfg(any(feature = "jmap", feature = "msgraph", feature = "gpeople"))]
 fn list_addressbooks(client: &mut Client, backend: Backend) -> Result<()> {
     client.open(backend)?;
 

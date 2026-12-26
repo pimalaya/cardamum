@@ -955,7 +955,7 @@ dependencies = [
 [[package]]
 name = "io-pim-backends"
 version = "0.1.0"
-source = "git+https://github.com/pimalaya/io-pim-backends?branch=master#e6b7dc7a286f52249ebac9dc57639f1dbb4a3f6e"
+source = "git+https://github.com/pimalaya/io-pim-backends?branch=master#7bb76287690ce22c57f92622303e54cbe60a3d46"
 dependencies = [
  "io-free",
  "io-gpeople",
